@@ -25,6 +25,13 @@
         "icon": "settings",
         "entry": "src/projects-panel.tsx",
         "ui": "components"
+      },
+      {
+        "id": "loomwright-runs",
+        "title": "Runs",
+        "icon": "activity",
+        "entry": "src/runs-panel.tsx",
+        "ui": "components"
       }
     ],
     "hooks": [
@@ -62,6 +69,15 @@
         "type": "integer",
         "default": 60,
         "minimum": 15,
+        "maximum": 3600
+      },
+      {
+        "key": "statusRefreshSeconds",
+        "title": "Runs refresh (seconds)",
+        "description": "How often the Runs panel re-runs Loomwright's lane-status and status line while it is open.",
+        "type": "integer",
+        "default": 60,
+        "minimum": 30,
         "maximum": 3600
       },
       {

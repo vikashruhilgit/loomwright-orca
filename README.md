@@ -23,6 +23,9 @@ panel and kept in the plugin's own storage, which agents may read but not change
 | `src/project.ts` | Project settings: validation, the forced "ask", reading branch protection and the bot list. Pure. |
 | `src/projects-panel.tsx` | "Set up project": read the repo from GitHub, choose the rule, save; set-up projects; bots already serving a repo. |
 | `src/settings-guard.ts` | Refuses agent writes to the plugin's settings store (both hooks call it). Pure. |
+| `src/loomwright.ts` | Finds the installed Loomwright; turns `lane-status --json` into runs, lanes, steps, warnings and the machine line. Pure. |
+| `src/runs-worker.ts`, `src/runs-protocol.ts` | `runs.status`: runs Loomwright's `lane-status --json` and `status-line.sh` in each Loomwright checkout (read-only). [docs/RUNS.md](docs/RUNS.md). |
+| `src/runs-panel.tsx` | "Runs": warnings first, then each project's run, waves, lanes and steps; refreshes while open. |
 | `src/orca-cli.ts` | `orca bot list --json` from the worker (read-only). |
 | `src/merge.ts` | The merge decision table for the `pr-merge` bot: PR state + project settings → merge / ask-owner / fix / wait / stop. Pure. |
 | `src/handoff.ts` | The dev bot → `pr-merge` handoff body and the replies (`merged`, `fix-needed`, `waiting-owner`). Pure. |
@@ -33,10 +36,10 @@ Requests (also callable as `orca plugin dev request . <name> --data '<json>'`):
 `claim.take {repo, pr, holder?, kind?, leaseMinutes?}`, `claim.renew {repo, pr, holder?, leaseMinutes?}`,
 `claim.release {repo, pr, holder?}`, `claim.check {repo, pr}`, `claim.list {repo?}`, `claim.context`,
 `project.list`, `project.get {repo}`, `project.probe {repo, baseBranch?}`, `project.save {repo, baseBranch, mergeRule, …}`,
-`project.remove {repo}`, `project.bots`.
+`project.remove {repo}`, `project.bots`, `runs.status {force?}`.
 
 Settings: `holderId` (default `orca-bot@<hostname>`), `leaseMinutes` (30), `refreshSeconds` (60),
-`ghPath` (gh on PATH, then Homebrew's).
+`ghPath` (gh on PATH, then Homebrew's), `statusRefreshSeconds` (60, at least 30).
 
 ## Develop
 
