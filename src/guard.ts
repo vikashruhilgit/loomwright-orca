@@ -228,6 +228,10 @@ export type GuardInput = {
   /** This Orca's own holder id: its agents may write to PRs it holds. */
   localHolder: string
   now: number
+  /** Optional: writes whose resolved repo (null when unknown) this returns false for are let
+   *  through without matching any claim. The Claude Code hook scopes itself to its owners with
+   *  it; the Orca worker leaves it out and guards every repo it watches. */
+  inScope?: (repo: string | null) => boolean
 }
 
 export type GuardDecision = { deny: string; target: WriteTarget; claim: IndexedClaim } | null
@@ -262,6 +266,7 @@ export function decide(input: GuardInput): GuardDecision {
     const repo = target.repo ?? context.repo
     const branch = target.pr === null ? (target.branch ?? context.branch) : null
     if (target.pr === null && !branch) continue
+    if (input.inScope && !input.inScope(repo)) continue
     // Unknown repo: match the PR number or branch in every repo the worker watches. That can
     // refuse a write to a same-numbered PR elsewhere; the reason names the repo it matched.
     const match = live.find(

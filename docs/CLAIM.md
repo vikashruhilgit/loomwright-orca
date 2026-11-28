@@ -121,7 +121,8 @@ Limits, stated plainly:
 - Only agents in Orca **terminals** are hooked. An Orca chat / structured worker session
   (`ORCA_STRUCTURED_SESSION=1`), bots included, fires no plugin hook (probed: only
   `agent.status.changed`), so the plugin cannot refuse its commands. The Claude Code hook below
-  covers those sessions, and the Orca-side fix is drafted in [orca-request.md](orca-request.md).
+  covers those sessions, and the Orca-side fix is tracked in
+  [#3](https://github.com/vikashruhilgit/loomwright-orca/issues/3).
 - Repos opened only in the panel are watched until the worker restarts; the repos of this
   machine's local worktrees are always watched.
 
@@ -138,8 +139,10 @@ path.
 [`hooks/claim-guard`](../hooks/claim-guard/README.md) is a Claude Code `PreToolUse` hook on `Bash`
 that applies the same rules (it runs `src/guard.ts`, compiled) in every Claude Code session it is
 installed for, Orca structured sessions and bots included. It reads claims from GitHub itself,
-reusing them for at most 15 s. It **fails closed**: a PR write whose claims cannot be read is
-refused. A session names itself with `LOOMWRIGHT_CLAIM_HOLDER` in its environment, or the
+reusing them for at most 15 s. It guards only repos whose owner is in `LOOMWRIGHT_CLAIM_OWNERS`
+(default `vikashruhilgit`). A write to any other repo, or to one it cannot resolve, is allowed
+without a GitHub call. Within that scope it **fails closed**: a PR write whose claims cannot be
+read is refused. A session names itself with `LOOMWRIGHT_CLAIM_HOLDER` in its environment, or the
 command declares it with the env prefix above.
 
 ## Live test

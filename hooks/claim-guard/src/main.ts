@@ -3,6 +3,7 @@
 //
 // Environment (the session's own, which the hook inherits):
 //   LOOMWRIGHT_CLAIM_HOLDER         who this session is; its own claims never block it
+//   LOOMWRIGHT_CLAIM_OWNERS         repo owners to guard, comma/space separated (default vikashruhilgit)
 //   LOOMWRIGHT_CLAIM_GUARD=off      turn the guard off for this session
 //   LOOMWRIGHT_CLAIM_CACHE_SECONDS  how long GitHub reads are reused (default 15, 0 = never)
 //   LOOMWRIGHT_CLAIM_CACHE_DIR      where they are kept (default <tmpdir>/loomwright-claim-guard)
@@ -13,7 +14,7 @@ import { homedir, tmpdir } from 'node:os'
 import { ghClient, ghRunner, gitRunner, listLabeledPrs, parseGitHubRemote } from '../../../src/gh'
 import { CLAIM_LABEL, isValidHolder } from '../../../src/claim'
 import { findWrites } from '../../../src/guard'
-import { cached, denyOutput, evaluate, type CacheStore, type HookDeps, type HookPayload } from './core'
+import { cached, denyOutput, evaluate, parseOwners, type CacheStore, type HookDeps, type HookPayload } from './core'
 
 declare const process: {
   env: Record<string, string | undefined>
@@ -79,6 +80,7 @@ function realDeps(env: Record<string, string | undefined>): HookDeps {
     comments: (repo, pr) =>
       cached(store, `comments-${repo.toLowerCase()}-${pr}`, ttlMs, Date.now(), () => github.listComments(repo, pr)),
     holder: holder && isValidHolder(holder) ? holder : null,
+    owners: parseOwners(env.LOOMWRIGHT_CLAIM_OWNERS),
     now: () => Date.now()
   }
 }

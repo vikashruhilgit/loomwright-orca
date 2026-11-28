@@ -4,7 +4,7 @@
 import { assert, test } from 'orca/testing'
 import { claimCommentBody, isoSeconds, type IssueComment } from '../../../src/claim'
 import type { CommandContext } from '../../../src/guard'
-import { cached, denyOutput, evaluate, type CacheStore, type HookDeps, type LabeledPr } from './core'
+import { cached, DEFAULT_OWNERS, denyOutput, evaluate, ownedBy, parseOwners, type CacheStore, type HookDeps, type LabeledPr } from './core'
 
 const NOW = Date.parse('2026-11-28T12:00:00Z')
 const REPO = 'acme/widgets'
@@ -42,7 +42,7 @@ function world(over: Partial<World> = {}): World {
   }
 }
 
-function deps(w: World, holder: string | null = null): HookDeps {
+function deps(w: World, holder: string | null = null, owners: readonly string[] = ['acme']): HookDeps {
   return {
     async gitContext(path) {
       w.calls.push(`git ${path}`)
@@ -59,6 +59,7 @@ function deps(w: World, holder: string | null = null): HookDeps {
       return w.comments[`${repo}#${pr}`] ?? []
     },
     holder,
+    owners,
     now: () => NOW
   }
 }
@@ -169,4 +170,63 @@ test('cache: reuses a fresh entry, refetches a stale one, never caches an error'
     throw new Error('x')
   }).catch(() => undefined)
   assert.equal(entries.has('bad'), false)
+})
+
+test('owners: default vikashruhilgit, LOOMWRIGHT_CLAIM_OWNERS overrides, matched case-insensitively', () => {
+  assert.deepEqual(DEFAULT_OWNERS, ['vikashruhilgit'])
+  assert.deepEqual(parseOwners(undefined), ['vikashruhilgit'])
+  assert.deepEqual(parseOwners('  '), ['vikashruhilgit'])
+  assert.deepEqual(parseOwners('acme, VikashRuhilGit other'), ['acme', 'VikashRuhilGit', 'other'])
+  assert.equal(ownedBy(['vikashruhilgit'], 'VikashRuhilGit/studio-sandbox'), true)
+  assert.equal(ownedBy(['vikashruhilgit'], 'vendsy/hub'), false)
+  assert.equal(ownedBy(['vikashruhilgit'], null), false)
+})
+
+test("scope: another owner's PR write or push is allowed without any GitHub call, even mid-outage", async () => {
+  // acme/widgets#42 is claimed by someone else and GitHub is down; the guard only covers vikashruhilgit.
+  const w = world({ fail: 'HTTP 502' })
+  for (const command of [
+    'gh pr comment 42 -b hi',
+    'git push',
+    'git push origin feat/x',
+    'gh pr merge 42 -R acme/widgets --squash',
+    'gh pr review https://github.com/acme/widgets/pull/42 --approve',
+    'git push https://github.com/acme/widgets.git HEAD:feat/x',
+    'gh api -X POST repos/acme/widgets/issues/42/comments -f body=hi'
+  ]) {
+    const result = await evaluate(bash(command), deps(w, null, DEFAULT_OWNERS))
+    assert.equal(result.decision, 'allow', command)
+  }
+  assert.deepEqual(w.calls.filter((call) => !call.startsWith('git ')), [], 'never calls GitHub')
+})
+
+test('scope: a write whose repo cannot be resolved is allowed without a GitHub call', async () => {
+  const w = world({ fail: 'HTTP 502' })
+  for (const command of ['gh pr comment 42 -b hi', 'git push origin main']) {
+    const result = await evaluate(bash(command, '/not/a/checkout'), deps(w, null, DEFAULT_OWNERS))
+    assert.equal(result.decision, 'allow', command)
+  }
+  assert.deepEqual(w.calls.filter((call) => !call.startsWith('git ')), [])
+})
+
+test('scope: an owned repo is guarded and an out-of-scope write in the same command is skipped', async () => {
+  const ours = 'vikashruhilgit/studio-sandbox'
+  const w = world({
+    checkouts: { '/w/x': { repo: ours, branch: 'feat/x', path: '/w/x' } },
+    labeled: { [ours]: [{ number: 42, title: 'X', headRefName: 'feat/x' }] },
+    comments: { [`${ours}#42`]: [marker('loomwright@ci')] }
+  })
+  const owned = deps(w, null, DEFAULT_OWNERS)
+  assert.equal((await evaluate(bash('gh pr comment 42 -b hi'), owned)).decision, 'deny')
+  assert.equal((await evaluate(bash('git push'), owned)).decision, 'deny')
+  // Same PR number in a foreign repo: not matched against our claim, and not read.
+  w.calls.length = 0
+  assert.equal((await evaluate(bash('gh pr comment 42 -R acme/widgets -b hi'), owned)).decision, 'allow')
+  assert.ok(!w.calls.some((call) => call.includes('acme/widgets')))
+  // Unresolvable repo next to an owned write: the owned write still decides.
+  assert.equal((await evaluate(bash('cd /nowhere && gh pr comment 42 -b x; cd /w/x && git push'), owned)).decision, 'deny')
+  assert.equal((await evaluate(bash('cd /nowhere && gh pr comment 42 -b x'), owned)).decision, 'allow')
+  // Outage on an owned repo still fails closed.
+  w.fail = 'HTTP 502'
+  assert.equal((await evaluate(bash('gh pr comment 42 -b hi'), owned)).decision, 'deny')
 })

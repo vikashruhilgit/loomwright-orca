@@ -1,12 +1,19 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
+exports.DEFAULT_OWNERS = void 0;
+exports.parseOwners = parseOwners;
+exports.ownedBy = ownedBy;
 exports.evaluate = evaluate;
 exports.denyOutput = denyOutput;
 exports.cached = cached;
 // The Claude Code PreToolUse half of the claim guard: decides one Bash tool call from GitHub
 // directly, so it works in every Claude Code session — Orca terminal, Orca chat / structured
 // worker, Orca bot, or plain `claude` — where the plugin's agent.tool.before hook does not reach
-// (Orca hooks terminal agents only; see docs/orca-request.md).
+// (Orca hooks terminal agents only; see vikashruhilgit/loomwright-orca#3).
+//
+// It guards only repos whose owner is in `owners` (default vikashruhilgit, env
+// LOOMWRIGHT_CLAIM_OWNERS). A write to any other repo, or one whose repo cannot be resolved, is
+// allowed at once without calling GitHub, so a GitHub outage cannot block work elsewhere.
 //
 // Which commands write to which PR, and whether a claim refuses them, is NOT decided here: that
 // is src/guard.ts (`findWrites`, `decide`), the same code the Orca worker runs, so the two cannot
@@ -14,6 +21,19 @@ exports.cached = cached;
 // claims on the repos it touches — and turns the answer into a hook decision.
 const claim_1 = require("../../../src/claim");
 const guard_1 = require("../../../src/guard");
+exports.DEFAULT_OWNERS = ['vikashruhilgit'];
+/** LOOMWRIGHT_CLAIM_OWNERS: comma- or space-separated owners. Unset or blank: the default. */
+function parseOwners(value) {
+    const owners = (value ?? '').split(/[\s,]+/).map((o) => o.trim()).filter(Boolean);
+    return owners.length > 0 ? owners : [...exports.DEFAULT_OWNERS];
+}
+/** Whether the guard applies to `repo` (`owner/name`). An unknown repo is not ours to guard. */
+function ownedBy(owners, repo) {
+    if (!repo || !repo.includes('/'))
+        return false;
+    const owner = repo.slice(0, repo.indexOf('/')).toLowerCase();
+    return owners.some((o) => o.toLowerCase() === owner);
+}
 const MARKER = '<!-- loomwright-claim v1';
 function commandOf(payload) {
     if (payload.tool_name !== 'Bash')
@@ -84,7 +104,7 @@ async function evaluate(payload, deps) {
         const repos = new Map();
         for (const target of writes) {
             const repo = repoOf(target);
-            if (!repo)
+            if (!repo || !ownedBy(deps.owners, repo))
                 continue;
             const key = repo.toLowerCase();
             if (!repos.has(key))
@@ -92,10 +112,10 @@ async function evaluate(payload, deps) {
             if (target.pr !== null)
                 repos.get(key).prs.add(target.pr);
         }
-        // No GitHub repo anywhere in sight (not a checkout, no -R, no PR URL): there is no claim
-        // to look up, and `gh`/`git push` there cannot reach a claimed PR by name either.
+        // Nothing in scope: every write goes to another owner's repo, or to one that cannot be
+        // resolved (not a checkout, no -R, no PR URL). Allowed without a GitHub call.
         if (repos.size === 0)
-            return { decision: 'allow', why: 'no GitHub repo for the write' };
+            return { decision: 'allow', why: 'no write to a guarded owner' };
         const claims = [];
         for (const { name, prs } of repos.values())
             claims.push(...(await liveClaims(deps, name, prs)));
@@ -105,7 +125,8 @@ async function evaluate(payload, deps) {
             contextOfPath: (path) => byPath.get(path) ?? null,
             claims,
             localHolder: deps.holder ?? '',
-            now: deps.now()
+            now: deps.now(),
+            inScope: (repo) => ownedBy(deps.owners, repo)
         });
         if (!denied)
             return { decision: 'allow', why: `checked ${[...repos.values()].map((r) => r.name).join(', ')}` };

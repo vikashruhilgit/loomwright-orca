@@ -17,7 +17,13 @@ function hook(command: string, env: Record<string, string> = {}) {
     input: payload,
     encoding: 'utf8',
     timeout: 20_000,
-    env: { ...process.env, LOOMWRIGHT_CLAIM_CACHE_SECONDS: '0', LOOMWRIGHT_CLAIM_GH: '/nonexistent/gh', ...env }
+    env: {
+      ...process.env,
+      LOOMWRIGHT_CLAIM_OWNERS: '',
+      LOOMWRIGHT_CLAIM_CACHE_SECONDS: '0',
+      LOOMWRIGHT_CLAIM_GH: '/nonexistent/gh',
+      ...env
+    }
   })
 }
 
@@ -27,8 +33,14 @@ test('compiled hook: a non-write prints nothing and exits 0', () => {
   assert.equal(run.stdout, '')
 })
 
+test("compiled hook: another owner's PR write is allowed without calling gh (gh is broken here)", () => {
+  const run = hook('gh pr comment 3 -R acme/widgets -b hi && git push https://github.com/acme/widgets.git HEAD:x')
+  assert.equal(run.status, 0)
+  assert.equal(run.stdout, '')
+})
+
 test('compiled hook: a PR write it cannot check is denied in the PreToolUse shape (fails closed)', () => {
-  const run = hook('gh pr comment 3 -R acme/widgets -b hi')
+  const run = hook('gh pr comment 3 -R vikashruhilgit/studio-sandbox -b hi')
   assert.equal(run.status, 0)
   const out = JSON.parse(run.stdout) as { hookSpecificOutput: Record<string, string> }
   assert.equal(out.hookSpecificOutput.hookEventName, 'PreToolUse')
@@ -37,7 +49,7 @@ test('compiled hook: a PR write it cannot check is denied in the PreToolUse shap
 })
 
 test('compiled hook: LOOMWRIGHT_CLAIM_GUARD=off lets everything through', () => {
-  const run = hook('gh pr comment 3 -R acme/widgets -b hi', { LOOMWRIGHT_CLAIM_GUARD: 'off' })
+  const run = hook('gh pr comment 3 -R vikashruhilgit/studio-sandbox -b hi', { LOOMWRIGHT_CLAIM_GUARD: 'off' })
   assert.equal(run.status, 0)
   assert.equal(run.stdout, '')
 })

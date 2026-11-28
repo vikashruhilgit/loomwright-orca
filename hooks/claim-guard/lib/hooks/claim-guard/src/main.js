@@ -5,6 +5,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 //
 // Environment (the session's own, which the hook inherits):
 //   LOOMWRIGHT_CLAIM_HOLDER         who this session is; its own claims never block it
+//   LOOMWRIGHT_CLAIM_OWNERS         repo owners to guard, comma/space separated (default vikashruhilgit)
 //   LOOMWRIGHT_CLAIM_GUARD=off      turn the guard off for this session
 //   LOOMWRIGHT_CLAIM_CACHE_SECONDS  how long GitHub reads are reused (default 15, 0 = never)
 //   LOOMWRIGHT_CLAIM_CACHE_DIR      where they are kept (default <tmpdir>/loomwright-claim-guard)
@@ -76,6 +77,7 @@ function realDeps(env) {
         labeledPrs: (repo) => (0, core_1.cached)(store, `pulls-${repo.toLowerCase()}`, ttlMs, Date.now(), () => (0, gh_1.listLabeledPrs)(run, repo, claim_1.CLAIM_LABEL)),
         comments: (repo, pr) => (0, core_1.cached)(store, `comments-${repo.toLowerCase()}-${pr}`, ttlMs, Date.now(), () => github.listComments(repo, pr)),
         holder: holder && (0, claim_1.isValidHolder)(holder) ? holder : null,
+        owners: (0, core_1.parseOwners)(env.LOOMWRIGHT_CLAIM_OWNERS),
         now: () => Date.now()
     };
 }

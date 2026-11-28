@@ -2,7 +2,8 @@
 
 The Orca plugin's guard (`agent.tool.before`) only reaches Claude Code agents in Orca
 **terminals**. Orca chat / structured sessions, bots among them, run Claude Code with no plugin
-hook (`ORCA_STRUCTURED_SESSION=1`; see [../../docs/orca-request.md](../../docs/orca-request.md)).
+hook (`ORCA_STRUCTURED_SESSION=1`; the Orca-side fix is tracked in
+[#3](https://github.com/vikashruhilgit/loomwright-orca/issues/3)).
 This hook closes that gap from Claude Code's side. It is a `PreToolUse` command hook on `Bash`
 that refuses a command writing to a PR someone else holds a live claim on
 ([docs/CLAIM.md](../../docs/CLAIM.md)). Once it is in `~/.claude/settings.json`, it runs in every
@@ -10,6 +11,13 @@ Claude Code session on the machine: Orca terminal, Orca chat / structured worker
 plain `claude`.
 
 ## What it decides, and from what
+
+- **Scope: repos of the owners in `LOOMWRIGHT_CLAIM_OWNERS` only** (comma or space separated,
+  case-insensitive, default `vikashruhilgit`). The owner is resolved from the write itself: `-R`,
+  a PR URL, a GitHub push URL, or the `origin` remote of the checkout the command runs in. A write
+  to any other owner's repo, or one whose repo cannot be resolved, is **allowed at once, without
+  calling GitHub**. So a GitHub outage, or a logged-out `gh`, can never block work outside those
+  repos.
 
 - **Which commands are PR writes** comes from `src/guard.ts` (`findWrites` and `decide`), the same
   code the Orca worker runs: `gh pr merge|close|reopen|edit|comment|review|ready|lock|unlock|update-branch`,
@@ -32,14 +40,15 @@ difference (`build.sh --check`). The hook therefore cannot drift from `src/guard
 
 ## Fails closed
 
-If a command is a PR write and its claims cannot be read (gh missing or logged out, GitHub
+If a command is a PR write to a guarded owner's repo and its claims cannot be read (gh missing or logged out, GitHub
 down, a timeout), the command is **refused**. The reason says why, and that the guard fails
 closed. The reasons for this choice:
 
 - The hook exists for unattended bots, where the harm it prevents is a write onto a PR another
   automation holds.
 - A refused write can be retried, and in a GitHub outage the write would mostly fail anyway.
-- Commands that are not PR writes never touch GitHub, so an outage does not stop them.
+- Commands that are not PR writes, and writes to repos outside the guarded owners, never touch
+  GitHub, so an outage does not stop them.
 
 There are limits, stated plainly:
 
@@ -91,6 +100,7 @@ command names that checkout's `lib/`.
 
 | Variable | Meaning |
 | --- | --- |
+| `LOOMWRIGHT_CLAIM_OWNERS` | Repo owners to guard, comma or space separated (default `vikashruhilgit`). |
 | `LOOMWRIGHT_CLAIM_GUARD_LOG` | Append one line per PR-write decision (allow/deny + reason) to this file. |
 | `LOOMWRIGHT_CLAIM_CACHE_DIR` | Cache directory (default `<tmpdir>/loomwright-claim-guard`). |
 | `LOOMWRIGHT_CLAIM_GH` | Path to `gh` (default `gh` on PATH, then Homebrew's). |
@@ -112,3 +122,9 @@ is now closed and its branch deleted.
     reason. The remote branch stayed at its old commit.
   - `LOOMWRIGHT_CLAIM_HOLDER=rival@claim-guard-probe gh pr comment 28 …` went through.
   - After `claim.release`, the same comment and push both went through.
+- **Re-run after owner scoping** (same day, `vikashruhilgit/studio-sandbox#29`, now closed and its
+  branch deleted), in the same structured worker: `gh pr comment 29 …` and `git -C <clone> push`
+  were refused while `rival@claim-guard-probe` held the PR, and the remote stayed at `674dddb`.
+  After release, both went through and the remote moved to `be4a174`. Writes to other owners'
+  repos are covered by `core.test.ts` and `e2e.test.ts`, the latter with a `gh` that cannot run.
+  Nothing outside studio-sandbox was written to.

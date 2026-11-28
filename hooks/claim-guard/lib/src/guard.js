@@ -262,6 +262,8 @@ function decide(input) {
         const branch = target.pr === null ? (target.branch ?? context.branch) : null;
         if (target.pr === null && !branch)
             continue;
+        if (input.inScope && !input.inScope(repo))
+            continue;
         // Unknown repo: match the PR number or branch in every repo the worker watches. That can
         // refuse a write to a same-numbered PR elsewhere; the reason names the repo it matched.
         const match = live.find((entry) => (repo === null || entry.repo.toLowerCase() === repo.toLowerCase()) &&
