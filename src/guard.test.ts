@@ -146,3 +146,21 @@ test('an unknown repo matches the PR number in any watched repo', () => {
   assert.ok(decision)
   assert.equal(decide(input('git push', { context: { repo: null, branch: null, path: null } })), null)
 })
+
+test("merge-step --apply is a write to its PR: the holder's own merge goes, nobody else's", () => {
+  const line = 'node /c/loomwright-orca/cli/lib/cli/src/merge-step.js --repo acme/widgets --pr 42 --apply'
+  const [target] = findWrites(line)
+  assert.equal(target.tool, 'merge-step')
+  assert.equal(target.repo, 'acme/widgets')
+  assert.equal(target.pr, 42)
+  // Without --apply it only reads; another PR's number is another PR.
+  assert.deepEqual(findWrites(line.replace(' --apply', '')), [])
+  assert.equal(findWrites('node merge-step.js --repo=acme/widgets --pr=42 --apply')[0].pr, 42)
+  const held = [claim({ holder: 'pr-merge', kind: 'orca-bot' })]
+  assert.ok(decide(input(line, { claims: held })), 'a session that is not pr-merge is refused')
+  assert.equal(decide(input(`LOOMWRIGHT_CLAIM_HOLDER=pr-merge ${line}`, { claims: held })), null)
+  assert.equal(decide(input(line, { claims: held, localHolder: 'pr-merge' })), null)
+  assert.ok(decide(input(`LOOMWRIGHT_CLAIM_HOLDER=pr-merge ${line}`)), 'pr-merge may not merge a PR the dev bot holds')
+  assert.equal(decide(input(line.replace('--pr 42', '--pr 43'), { claims: held })), null)
+  assert.equal(findWrites('/usr/local/bin/node ./merge-step.js --pr 1 --repo a/b --apply')[0].tool, 'merge-step')
+})

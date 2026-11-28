@@ -1,7 +1,7 @@
 # Per-project settings
 
 Each GitHub repo the bots work on is set up once in the **Projects** panel. The settings say how
-the merge bot (`pr-merge`, a later piece) may merge that repo's PRs. They are kept in the plugin's
+the merge bot (`pr-merge`, [HANDOFF.md](HANDOFF.md)) may merge that repo's PRs. They are kept in the plugin's
 own storage, never in the repo, so an agent working the repo cannot rewrite its own merge rule.
 
 ## What is stored
@@ -23,6 +23,9 @@ One entry per repo, key `project:<owner>/<repo>` (lower-cased), in Orca's storag
 | `savedAt` | When it was saved. | |
 
 ## Where it is on disk
+
+`cli/lib/cli/src/merge-step.js` reads the settings from the `storage.json` described here, read-only
+([HANDOFF.md](HANDOFF.md#where-merge-step-reads-the-settings)).
 
 Orca keeps a plugin's storage in `<Orca user data>/plugins-data/<plugin key>/storage.json`. The
 key is `loomwright-orca`, prefixed by its source when Orca loads it from a folder:

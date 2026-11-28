@@ -3,6 +3,12 @@
 // is the contract other tools (Loomwright) implement; keep the two in step.
 
 export const CLAIM_LABEL = 'loomwright:claimed'
+/** Loomwright adds it after releasing its claim when its trusted auto-merge parks a PR, so the
+ *  `pr-merge` bot can pick the PR up; whoever takes the claim next removes it (docs/CLAIM.md). */
+export const PARKED_LABEL = 'loomwright:parked'
+/** Soft cap on a lease: holders take or renew for at most this long (readers do not enforce it;
+ *  a crashed holder blocks a PR for at most this long). */
+export const MAX_LEASE_MINUTES = 120
 export const CLAIM_KINDS = ['orca-bot', 'loomwright'] as const
 export type ClaimKind = (typeof CLAIM_KINDS)[number]
 
@@ -100,6 +106,9 @@ export type TakeResult =
 export type RenewResult =
   | { ok: true; claim: Claim }
   | { ok: false; reason: 'not-held' | 'expired' | 'held'; heldBy?: Claim }
+export type HandoverResult =
+  | { ok: true; claim: Claim; removed: number }
+  | { ok: false; reason: 'not-held' | 'held' | 'lost-race'; heldBy?: Claim }
 export type ReleaseResult = { released: boolean; removed: number; labelRemoved: boolean }
 
 export type ClaimOptions = {
@@ -246,4 +255,53 @@ export async function releaseClaim(
     labelRemoved = true
   }
   return { released: mine.length > 0, removed: mine.length, labelRemoved }
+}
+
+/**
+ * Moves a live claim from `from` to `to` with no gap and never two holders:
+ *
+ * 1. `from` must be the live holder, else refuse (`not-held`, or `held` naming the holder).
+ * 2. Post `to`'s marker. `from`'s marker is older, so `from` still holds the PR.
+ * 3. Re-read: `from` must still hold it and `to`'s marker must be the next live one; else delete
+ *    the new marker and refuse (`lost-race`).
+ * 4. Delete `from`'s markers. `to`'s marker, already live, is now the earliest: `to` holds it.
+ * 5. Re-read: `to` must hold it (`lost-race` otherwise, which only a clock jump can cause).
+ *
+ * At every instant exactly one of the two is the holder, because resolution picks the earliest
+ * live marker. The caller acts as `from` (the guard lets it write its own markers); `to` learns
+ * of the handover by message and confirms with check before acting.
+ */
+export async function handoverClaim(
+  options: ClaimOptions,
+  input: { repo: string; pr: number; from: string; to: string; toKind: ClaimKind; leaseMs: number }
+): Promise<HandoverResult> {
+  const { github, now } = options
+  const { repo, pr, from, to } = input
+  if (from === to) throw new Error('handover to the same holder: use renew')
+  const before = claimsFrom(await github.listComments(repo, pr))
+  const held = winner(before, now())
+  if (!held) return { ok: false, reason: 'not-held' }
+  if (held.holder !== from) return { ok: false, reason: 'held', heldBy: held }
+
+  const marker: Marker = { holder: to, kind: input.toKind, leaseUntil: isoSeconds(now() + input.leaseMs) }
+  const mine = await github.createComment(repo, pr, claimCommentBody(marker))
+
+  const mid = claimsFrom(await github.listComments(repo, pr))
+  const t = now()
+  const live = mid.filter((claim) => isLive(claim, t))
+  const firstOther = live.find((claim) => claim.holder !== from)
+  if (live[0]?.holder !== from || !firstOther || firstOther.commentId !== mine.id) {
+    await github.deleteComment(repo, mine.id)
+    const heldBy = live.find((claim) => claim.commentId !== mine.id && claim.holder !== from) ?? live[0]
+    return { ok: false, reason: 'lost-race', heldBy }
+  }
+
+  const fromMarkers = mid.filter((claim) => claim.holder === from)
+  for (const claim of fromMarkers) await github.deleteComment(repo, claim.commentId)
+
+  const after = claimsFrom(await github.listComments(repo, pr))
+  const won = winner(after, now())
+  if (!won || won.commentId !== mine.id) return { ok: false, reason: 'lost-race', heldBy: won ?? undefined }
+  await github.addLabel(repo, pr, CLAIM_LABEL)
+  return { ok: true, claim: won, removed: fromMarkers.length }
 }

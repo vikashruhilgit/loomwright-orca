@@ -1,0 +1,242 @@
+"use strict";
+// The PR claim protocol, with no Orca or Node dependency: the marker format, lease expiry and the
+// take / renew / release / check operations over a small GitHub client interface. docs/CLAIM.md
+// is the contract other tools (Loomwright) implement; keep the two in step.
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.TRUSTED_ASSOCIATIONS = exports.CLAIM_KINDS = exports.MAX_LEASE_MINUTES = exports.PARKED_LABEL = exports.CLAIM_LABEL = void 0;
+exports.isoSeconds = isoSeconds;
+exports.isValidHolder = isValidHolder;
+exports.isClaimKind = isClaimKind;
+exports.serializeMarker = serializeMarker;
+exports.claimCommentBody = claimCommentBody;
+exports.parseMarker = parseMarker;
+exports.isLive = isLive;
+exports.claimsFrom = claimsFrom;
+exports.winner = winner;
+exports.checkClaim = checkClaim;
+exports.takeClaim = takeClaim;
+exports.renewClaim = renewClaim;
+exports.releaseClaim = releaseClaim;
+exports.handoverClaim = handoverClaim;
+exports.CLAIM_LABEL = 'loomwright:claimed';
+/** Loomwright adds it after releasing its claim when its trusted auto-merge parks a PR, so the
+ *  `pr-merge` bot can pick the PR up; whoever takes the claim next removes it (docs/CLAIM.md). */
+exports.PARKED_LABEL = 'loomwright:parked';
+/** Soft cap on a lease: holders take or renew for at most this long (readers do not enforce it;
+ *  a crashed holder blocks a PR for at most this long). */
+exports.MAX_LEASE_MINUTES = 120;
+exports.CLAIM_KINDS = ['orca-bot', 'loomwright'];
+/** Author associations whose marker comments count. Anyone can comment on a public PR; only
+ *  people with write access to the repo can claim it. */
+exports.TRUSTED_ASSOCIATIONS = ['OWNER', 'MEMBER', 'COLLABORATOR'];
+const HOLDER_RE = /^[A-Za-z0-9._:@/+-]{1,100}$/;
+const MARKER_RE = /<!-- loomwright-claim v1 holder=(\S+) kind=(\S+) lease_until=(\S+) -->/;
+/** An ISO-8601 UTC timestamp at second precision, e.g. `2026-11-28T12:00:00Z`. */
+function isoSeconds(ms) {
+    return new Date(Math.floor(ms / 1000) * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
+}
+function isValidHolder(holder) {
+    return HOLDER_RE.test(holder);
+}
+function isClaimKind(kind) {
+    return exports.CLAIM_KINDS.includes(kind);
+}
+/** The marker line alone. Throws on a holder or kind the format cannot carry. */
+function serializeMarker(marker) {
+    if (!isValidHolder(marker.holder))
+        throw new Error(`invalid holder id: ${marker.holder}`);
+    if (!isClaimKind(marker.kind))
+        throw new Error(`invalid claim kind: ${marker.kind}`);
+    if (Number.isNaN(Date.parse(marker.leaseUntil))) {
+        throw new Error(`invalid lease_until: ${marker.leaseUntil}`);
+    }
+    return `<!-- loomwright-claim v1 holder=${marker.holder} kind=${marker.kind} lease_until=${marker.leaseUntil} -->`;
+}
+/** The whole comment body: the marker first, then a line for people reading the PR. */
+function claimCommentBody(marker) {
+    return (`${serializeMarker(marker)}\n` +
+        `🔒 Claimed by \`${marker.holder}\` (${marker.kind}) until ${marker.leaseUntil}. ` +
+        'Other automation should leave this PR alone until the claim is released or the lease expires. ' +
+        'Contract: https://github.com/vikashruhilgit/loomwright-orca/blob/main/docs/CLAIM.md');
+}
+/** The first marker in a comment body, or null when it has none or it is malformed. */
+function parseMarker(body) {
+    const match = MARKER_RE.exec(body);
+    if (!match)
+        return null;
+    const [, holder, kind, leaseUntil] = match;
+    if (!isValidHolder(holder) || !isClaimKind(kind))
+        return null;
+    if (Number.isNaN(Date.parse(leaseUntil)))
+        return null;
+    return { holder, kind, leaseUntil };
+}
+function isLive(marker, nowMs) {
+    return Date.parse(marker.leaseUntil) > nowMs;
+}
+/** Every counting marker on the PR, earliest-created first (comment id breaks a same-second tie). */
+function claimsFrom(comments) {
+    const claims = [];
+    for (const comment of comments) {
+        if (!exports.TRUSTED_ASSOCIATIONS.includes(comment.authorAssociation))
+            continue;
+        const marker = parseMarker(comment.body);
+        if (!marker)
+            continue;
+        claims.push({
+            ...marker,
+            commentId: comment.id,
+            createdAt: comment.createdAt,
+            author: comment.author
+        });
+    }
+    return claims.sort(compareClaims);
+}
+function compareClaims(a, b) {
+    const byTime = Date.parse(a.createdAt) - Date.parse(b.createdAt);
+    return byTime !== 0 ? byTime : a.commentId - b.commentId;
+}
+/** The claim that holds the PR now: the earliest-created live marker, or null. */
+function winner(claims, nowMs) {
+    return claims.find((claim) => isLive(claim, nowMs)) ?? null;
+}
+async function checkClaim(options, repo, pr) {
+    const claims = claimsFrom(await options.github.listComments(repo, pr));
+    const now = options.now();
+    const held = winner(claims, now);
+    if (held)
+        return { status: 'held', claim: held };
+    return { status: 'free', expired: claims.filter((claim) => !isLive(claim, now)) };
+}
+async function takeClaim(options, input) {
+    const { github, now } = options;
+    const { repo, pr, holder, kind } = input;
+    const before = claimsFrom(await github.listComments(repo, pr));
+    const current = winner(before, now());
+    if (current && current.holder !== holder) {
+        return { ok: false, reason: 'held', heldBy: current };
+    }
+    if (current && current.holder === holder) {
+        // Taking what you already hold is a renew: one marker, edited in place.
+        const renewed = await renewClaim(options, { repo, pr, holder, leaseMs: input.leaseMs });
+        if (renewed.ok)
+            return { ok: true, claim: renewed.claim, replacedExpired: 0, renewed: true };
+        if (renewed.heldBy)
+            return { ok: false, reason: 'lost-race', heldBy: renewed.heldBy };
+    }
+    // Free. Expired markers are replaced: delete them (best effort; they no longer count anyway).
+    const expired = before.filter((claim) => !isLive(claim, now()));
+    let replacedExpired = 0;
+    for (const claim of expired) {
+        try {
+            await github.deleteComment(repo, claim.commentId);
+            replacedExpired += 1;
+        }
+        catch {
+            // Someone else's comment we may not delete; it is expired, so it is ignored.
+        }
+    }
+    const marker = { holder, kind, leaseUntil: isoSeconds(now() + input.leaseMs) };
+    const mine = await github.createComment(repo, pr, claimCommentBody(marker));
+    // Race: re-read. The earliest-created live marker wins; a loser deletes its own and refuses.
+    const after = claimsFrom(await github.listComments(repo, pr));
+    const won = winner(after, now());
+    if (!won || won.commentId !== mine.id) {
+        await github.deleteComment(repo, mine.id);
+        const heldBy = won ?? after.find((claim) => claim.commentId !== mine.id);
+        if (heldBy)
+            return { ok: false, reason: 'lost-race', heldBy };
+        // Our comment did not read back (e.g. the token's association is not trusted): fail loud.
+        throw new Error(`claim comment ${mine.id} on ${repo}#${pr} did not read back as a counting marker; ` +
+            'is the GitHub account an owner, member or collaborator of the repo?');
+    }
+    await github.addLabel(repo, pr, exports.CLAIM_LABEL);
+    return {
+        ok: true,
+        claim: { ...marker, commentId: mine.id, createdAt: won.createdAt, author: won.author },
+        replacedExpired,
+        renewed: false
+    };
+}
+async function renewClaim(options, input) {
+    const { github, now } = options;
+    const claims = claimsFrom(await github.listComments(input.repo, input.pr));
+    const held = winner(claims, now());
+    if (held && held.holder !== input.holder)
+        return { ok: false, reason: 'held', heldBy: held };
+    if (!held) {
+        // An expired claim is not revived: a renew could otherwise win a race against someone who
+        // took the PR while it was free. Take it again instead.
+        const mineExpired = claims.some((claim) => claim.holder === input.holder);
+        return { ok: false, reason: mineExpired ? 'expired' : 'not-held' };
+    }
+    const leaseUntil = isoSeconds(now() + input.leaseMs);
+    await github.updateComment(input.repo, held.commentId, claimCommentBody({ holder: held.holder, kind: held.kind, leaseUntil }));
+    // Duplicates of our own marker (a retried take) are folded into the one we keep.
+    for (const extra of claims) {
+        if (extra.holder === input.holder && extra.commentId !== held.commentId) {
+            await github.deleteComment(input.repo, extra.commentId).catch(() => undefined);
+        }
+    }
+    return { ok: true, claim: { ...held, leaseUntil } };
+}
+async function releaseClaim(options, input) {
+    const { github, now } = options;
+    const claims = claimsFrom(await github.listComments(input.repo, input.pr));
+    const mine = claims.filter((claim) => claim.holder === input.holder);
+    for (const claim of mine)
+        await github.deleteComment(input.repo, claim.commentId);
+    const others = claims.filter((claim) => claim.holder !== input.holder && isLive(claim, now()));
+    let labelRemoved = false;
+    if (others.length === 0) {
+        await github.removeLabel(input.repo, input.pr, exports.CLAIM_LABEL);
+        labelRemoved = true;
+    }
+    return { released: mine.length > 0, removed: mine.length, labelRemoved };
+}
+/**
+ * Moves a live claim from `from` to `to` with no gap and never two holders:
+ *
+ * 1. `from` must be the live holder, else refuse (`not-held`, or `held` naming the holder).
+ * 2. Post `to`'s marker. `from`'s marker is older, so `from` still holds the PR.
+ * 3. Re-read: `from` must still hold it and `to`'s marker must be the next live one; else delete
+ *    the new marker and refuse (`lost-race`).
+ * 4. Delete `from`'s markers. `to`'s marker, already live, is now the earliest: `to` holds it.
+ * 5. Re-read: `to` must hold it (`lost-race` otherwise, which only a clock jump can cause).
+ *
+ * At every instant exactly one of the two is the holder, because resolution picks the earliest
+ * live marker. The caller acts as `from` (the guard lets it write its own markers); `to` learns
+ * of the handover by message and confirms with check before acting.
+ */
+async function handoverClaim(options, input) {
+    const { github, now } = options;
+    const { repo, pr, from, to } = input;
+    if (from === to)
+        throw new Error('handover to the same holder: use renew');
+    const before = claimsFrom(await github.listComments(repo, pr));
+    const held = winner(before, now());
+    if (!held)
+        return { ok: false, reason: 'not-held' };
+    if (held.holder !== from)
+        return { ok: false, reason: 'held', heldBy: held };
+    const marker = { holder: to, kind: input.toKind, leaseUntil: isoSeconds(now() + input.leaseMs) };
+    const mine = await github.createComment(repo, pr, claimCommentBody(marker));
+    const mid = claimsFrom(await github.listComments(repo, pr));
+    const t = now();
+    const live = mid.filter((claim) => isLive(claim, t));
+    const firstOther = live.find((claim) => claim.holder !== from);
+    if (live[0]?.holder !== from || !firstOther || firstOther.commentId !== mine.id) {
+        await github.deleteComment(repo, mine.id);
+        const heldBy = live.find((claim) => claim.commentId !== mine.id && claim.holder !== from) ?? live[0];
+        return { ok: false, reason: 'lost-race', heldBy };
+    }
+    const fromMarkers = mid.filter((claim) => claim.holder === from);
+    for (const claim of fromMarkers)
+        await github.deleteComment(repo, claim.commentId);
+    const after = claimsFrom(await github.listComments(repo, pr));
+    const won = winner(after, now());
+    if (!won || won.commentId !== mine.id)
+        return { ok: false, reason: 'lost-race', heldBy: won ?? undefined };
+    await github.addLabel(repo, pr, exports.CLAIM_LABEL);
+    return { ok: true, claim: won, removed: fromMarkers.length };
+}

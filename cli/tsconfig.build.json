@@ -1,0 +1,22 @@
+{
+  "//": "Compiles the bot CLIs (merge-step, claim-step) and the src/ modules they share with the Orca worker to CommonJS in lib/, committed so a bot runs them on plain node with no build step. CI rebuilds and fails on any difference: see build.sh.",
+  "compilerOptions": {
+    "strict": true,
+    "target": "ES2022",
+    "lib": ["ES2022"],
+    "module": "commonjs",
+    "moduleResolution": "node10",
+    "rootDir": "..",
+    "outDir": "lib",
+    "types": [],
+    "newLine": "lf",
+    "skipLibCheck": true
+  },
+  "files": [
+    "src/merge-step.ts",
+    "src/claim-step.ts",
+    "../src/node-shim.d.ts",
+    "../hooks/claim-guard/src/node-shim.d.ts",
+    "src/node-shim.d.ts"
+  ]
+}
