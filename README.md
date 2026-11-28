@@ -4,6 +4,10 @@ PR claims shared between Orca bots and Loomwright drains (`/review-pr`, `/automa
 never both work one PR. A claim is a marker comment plus the `loomwright:claimed` label on the PR,
 so Loomwright can honour it without Orca. The contract is [docs/CLAIM.md](docs/CLAIM.md).
 
+The dev bot → `pr-merge` handoff, the merge decision and the commands the bots run are in
+[docs/HANDOFF.md](docs/HANDOFF.md); a draft SOUL for the `pr-merge` bot is in
+[docs/bots/pr-merge.md](docs/bots/pr-merge.md).
+
 Per-project merge settings (merge rule, method, checks, dev bot) are set up in the **Projects**
 panel and kept in the plugin's own storage, which agents may read but not change:
 [docs/PROJECTS.md](docs/PROJECTS.md).
@@ -20,6 +24,9 @@ panel and kept in the plugin's own storage, which agents may read but not change
 | `src/projects-panel.tsx` | "Set up project": read the repo from GitHub, choose the rule, save; set-up projects; bots already serving a repo. |
 | `src/settings-guard.ts` | Refuses agent writes to the plugin's settings store (both hooks call it). Pure. |
 | `src/orca-cli.ts` | `orca bot list --json` from the worker (read-only). |
+| `src/merge.ts` | The merge decision table for the `pr-merge` bot: PR state + project settings → merge / ask-owner / fix / wait / stop. Pure. |
+| `src/handoff.ts` | The dev bot → `pr-merge` handoff body and the replies (`merged`, `fix-needed`, `waiting-owner`). Pure. |
+| `cli/` | `merge-step.js` (decide, and `--apply` to merge as the claim holder) and `claim-step.js` (take / renew / release / handover for bots), compiled to `cli/lib/`. [docs/HANDOFF.md](docs/HANDOFF.md). |
 | `hooks/claim-guard/` | The same guard as a Claude Code `PreToolUse` hook, for sessions Orca's plugin hooks do not reach (chat / structured workers, bots). [README](hooks/claim-guard/README.md). |
 
 Requests (also callable as `orca plugin dev request . <name> --data '<json>'`):
@@ -40,4 +47,5 @@ orca plugin test .                                   # unit tests; the live test
 LOOMWRIGHT_LIVE_PR=<n> orca plugin test .            # + live round-trip on vikashruhilgit/studio-sandbox#<n>
 npx -p typescript@5.6.3 tsc -p .                     # types, after `orca plugin types .`
 hooks/claim-guard/build.sh                           # rebuild the hook's lib/ after changing src/ (CI checks it)
+cli/build.sh                                         # rebuild the bot CLIs' lib/ after changing src/ or cli/src (CI checks it)
 ```

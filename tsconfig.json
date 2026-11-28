@@ -3,6 +3,7 @@
   "include": [
     "src",
     "live",
-    "hooks/claim-guard/src"
+    "hooks/claim-guard/src",
+    "cli/src"
   ]
 }

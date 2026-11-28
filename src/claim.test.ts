@@ -2,6 +2,7 @@
 import { assert, test } from 'orca/testing'
 import {
   CLAIM_LABEL,
+  handoverClaim,
   checkClaim,
   claimCommentBody,
   claimsFrom,
@@ -206,4 +207,80 @@ test('release keeps the label while another live claim is on the PR', async () =
   const released = await releaseClaim(options, { repo: REPO, pr: 8, holder: 'mine' })
   assert.equal(released.labelRemoved, false)
   assert.deepEqual(gh.labels(REPO, 8), [CLAIM_LABEL])
+})
+
+// --- Handover (dev bot → pr-merge and back; docs/HANDOFF.md) ------------------------------------
+
+test('handover: the new marker lands before the old one goes, so there is never a gap or two holders', async () => {
+  const { gh, options } = setup()
+  await takeClaim(options, { repo: REPO, pr: 5, holder: 'sandbox-dev', kind: 'orca-bot', leaseMs: 30 * MIN })
+  const holders: (string | null)[] = []
+  // Snapshot the resolved holder after every write the handover makes.
+  const observe = async () => {
+    const checked = await checkClaim({ github: { ...gh, listComments: async (r, p) => gh.comments(r, p) }, now: options.now }, REPO, 5)
+    holders.push(checked.status === 'held' ? checked.claim.holder : null)
+  }
+  const github = {
+    ...gh,
+    createComment: async (r: string, p: number, b: string) => {
+      const c = await gh.createComment(r, p, b)
+      await observe()
+      return c
+    },
+    deleteComment: async (r: string, id: number) => {
+      await gh.deleteComment(r, id)
+      await observe()
+    }
+  }
+  const result = await handoverClaim({ github, now: options.now }, {
+    repo: REPO, pr: 5, from: 'sandbox-dev', to: 'pr-merge', toKind: 'orca-bot', leaseMs: 60 * MIN
+  })
+  assert.equal(result.ok, true)
+  assert.deepEqual(holders, ['sandbox-dev', 'pr-merge'])
+  const left = gh.comments(REPO, 5)
+  assert.equal(left.length, 1)
+  assert.equal(parseMarker(left[0].body)?.holder, 'pr-merge')
+  assert.equal(parseMarker(left[0].body)?.leaseUntil, '2026-11-28T13:00:00Z')
+  assert.deepEqual(gh.labels(REPO, 5), [CLAIM_LABEL])
+})
+
+test('handover refuses unless the caller holds the PR, and writes nothing', async () => {
+  const { gh, options } = setup()
+  const free = await handoverClaim(options, { repo: REPO, pr: 6, from: 'sandbox-dev', to: 'pr-merge', toKind: 'orca-bot', leaseMs: MIN })
+  assert.deepEqual(free, { ok: false, reason: 'not-held' })
+  gh.seed(REPO, 6, marker('loomwright@ci', gh.clock.now + 10 * MIN))
+  const other = await handoverClaim(options, { repo: REPO, pr: 6, from: 'sandbox-dev', to: 'pr-merge', toKind: 'orca-bot', leaseMs: MIN })
+  assert.equal(other.ok, false)
+  if (!other.ok) {
+    assert.equal(other.reason, 'held')
+    assert.equal(other.heldBy?.holder, 'loomwright@ci')
+  }
+  assert.ok(!gh.calls.some((c) => c.startsWith('create') || c.startsWith('delete')))
+  await assert.rejects(handoverClaim(options, { repo: REPO, pr: 6, from: 'a', to: 'a', toKind: 'orca-bot', leaseMs: MIN }))
+})
+
+test('handover: a rival marker that lands between ours and the re-read wins; ours is deleted and the caller keeps the PR', async () => {
+  const { gh, options } = setup()
+  await takeClaim(options, { repo: REPO, pr: 8, holder: 'sandbox-dev', kind: 'orca-bot', leaseMs: 30 * MIN })
+  gh.clock.now += 1000
+  gh.afterNextCreate = () => {
+    gh.seed(REPO, 8, marker('rival', gh.clock.now + 30 * MIN), { at: gh.clock.now - 500 })
+  }
+  const result = await handoverClaim(options, { repo: REPO, pr: 8, from: 'sandbox-dev', to: 'pr-merge', toKind: 'orca-bot', leaseMs: 30 * MIN })
+  assert.equal(result.ok, false)
+  if (!result.ok) {
+    assert.equal(result.reason, 'lost-race')
+    assert.equal(result.heldBy?.holder, 'rival')
+  }
+  const holders = gh.comments(REPO, 8).map((c) => parseMarker(c.body)?.holder)
+  assert.deepEqual(holders, ['sandbox-dev', 'rival'])
+})
+
+test('handover back (fix-needed): pr-merge → dev bot uses the same operation', async () => {
+  const { gh, options } = setup()
+  await takeClaim(options, { repo: REPO, pr: 4, holder: 'pr-merge', kind: 'orca-bot', leaseMs: 30 * MIN })
+  const back = await handoverClaim(options, { repo: REPO, pr: 4, from: 'pr-merge', to: 'sandbox-dev', toKind: 'orca-bot', leaseMs: 30 * MIN })
+  assert.equal(back.ok, true)
+  const checked = await checkClaim(options, REPO, 4)
+  assert.equal(checked.status === 'held' && checked.claim.holder, 'sandbox-dev')
 })

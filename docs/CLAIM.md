@@ -13,6 +13,20 @@ implementation and `src/claim.test.ts` its executable spec.
   Tools find candidate PRs with the label (this plugin lists open PRs carrying it), then read the
   comments. A PR with a marker but no label is still claimed for anyone who reads its comments.
 
+## The parked label
+
+**`loomwright:parked`** says "Loomwright's trusted auto-merge parked this PR instead of merging
+it; the `pr-merge` bot should pick it up" ([HANDOFF.md](HANDOFF.md#5-loomwright-projects-parked-prs)).
+
+- **Loomwright adds it** after releasing its claim on a trusted-auto-merge park: release first,
+  then the label, so a reader that sees the label finds the PR free.
+- **`pr-merge` removes it** when it takes the claim (`claim-step.js take` removes it after every
+  successful take).
+- **Loomwright removes it too** if it re-takes the claim itself (a new drain round).
+
+Like `loomwright:claimed`, it is a signal for finding PRs, never a claim: a parked PR is taken
+through the marker protocol like any other.
+
 ## Marker format
 
 Exactly one line, anywhere in the comment body (this plugin writes it as the first line):
@@ -55,7 +69,7 @@ Order every counting marker by comment `created_at`, ties broken by the lower co
 
 ## Operations
 
-All four start by reading every comment on the PR (`GET /repos/{o}/{r}/issues/{n}/comments`,
+All of them start by reading every comment on the PR (`GET /repos/{o}/{r}/issues/{n}/comments`,
 paginated).
 
 **check** → the holder (`holder`, `kind`, `lease_until`, comment id), or `free` (plus any
@@ -74,12 +88,22 @@ expired markers).
 expired → refuse (`expired`); take again instead, so a late renew can never beat someone who
 took the PR while it was free.
 
+**handover(from, to, lease)** — the live holder `from` moves the claim to `to` with no gap and
+never two holders: post `to`'s marker (`from`'s, older, still wins), re-read (`from` must still
+hold it and `to`'s marker must be the next live one, else delete it and refuse `lost-race`),
+delete `from`'s markers, re-read (`to` now holds it). Not the holder → refuse (`not-held` /
+`held`). Used for the dev bot → `pr-merge` handoff and back ([HANDOFF.md](HANDOFF.md)).
+
 **release(holder)** — delete every marker comment of yours. If no other live marker remains,
 remove the label (a 404 means it was already gone).
 
 ## Behaviour expected of a holder
 
 - Renew well before `lease_until` (this plugin defaults to 30-minute leases; renew at half-life).
+- **Soft lease cap: 120 minutes.** Take and renew for at most 120 minutes at a time, so a crashed
+  holder blocks a PR for at most two hours. It is soft: readers do not enforce it (a marker with a
+  longer lease still counts), but `claim-step.js` refuses `--lease-minutes` above 120. Work that
+  runs longer renews.
 - Re-check before each destructive step (push, merge, review). Resolution is recomputed by every
   reader on every read, so if two takers both briefly believed they won (eventual consistency),
   the loser finds out on its next check or renew.
@@ -94,8 +118,10 @@ has live:
 - **`terminal.send`**: text Orca, the CLI or a plugin sends to a terminal (not a person typing).
 
 It recognises `gh pr merge|close|reopen|edit|comment|review|ready|lock|unlock|update-branch`,
-`gh api` non-GET calls to `repos/{o}/{r}/pulls|issues/{n}…`, and `git push` (the destination
-branch, or the workspace's current branch, mapped to its PR). It lets a command through when the
+`gh api` non-GET calls to `repos/{o}/{r}/pulls|issues/{n}…`, `git push` (the destination
+branch, or the workspace's current branch, mapped to its PR), and
+`node …/merge-step.js --repo o/r --pr N --apply` (the `pr-merge` bot's merge, whose `gh pr merge`
+runs inside node; [HANDOFF.md](HANDOFF.md#4-merge-step---apply-who-may-merge-and-which-sha)). It lets a command through when the
 live holder is this Orca's own holder id, or when the command declares the holder with an env
 prefix:
 

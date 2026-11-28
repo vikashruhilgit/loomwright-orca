@@ -6,7 +6,7 @@ import { isLive, type Claim } from './claim'
 
 /** What a command targets. `null` fields are "the current one" (repo of the cwd, its branch). */
 export type WriteTarget = {
-  tool: 'gh pr' | 'gh api' | 'git push'
+  tool: 'gh pr' | 'gh api' | 'git push' | 'merge-step'
   repo: string | null
   pr: number | null
   branch: string | null
@@ -165,6 +165,29 @@ function parseGitPush(args: string[]): Omit<WriteTarget, 'cwd' | 'declaredHolder
   return { tool: 'git push', repo, pr: null, branch: dst === '' || dst === 'HEAD' ? null : dst }
 }
 
+/** `node …/merge-step.js --repo o/r --pr N --apply`: the pr-merge bot's merge (docs/HANDOFF.md).
+ *  Its `gh pr merge` runs inside node, out of the guard's sight, so the call itself counts as a
+ *  write to that PR. Without `--apply` it only reads. */
+function parseMergeStep(args: string[]): Omit<WriteTarget, 'cwd' | 'declaredHolder' | 'command'> | null {
+  const at = args.findIndex((a) => /(?:^|[/\\])merge-step\.js$/.test(a))
+  if (at < 0) return null
+  const rest = args.slice(at + 1)
+  if (!rest.includes('--apply')) return null
+  let repo: string | null = null
+  let pr: number | null = null
+  for (let i = 0; i < rest.length; i += 1) {
+    const [flag, inline] = rest[i].includes('=') ? [rest[i].slice(0, rest[i].indexOf('=')), rest[i].slice(rest[i].indexOf('=') + 1)] : [rest[i], null]
+    const value = inline ?? rest[i + 1] ?? ''
+    if (flag === '--repo') repo = value || null
+    else if (flag === '--pr') pr = /^\d+$/.test(value) ? Number(value) : null
+    else continue
+    if (inline === null) i += 1
+  }
+  // An unreadable PR number still names the repo's PRs: match nothing rather than guess, but
+  // merge-step refuses a missing --pr itself.
+  return pr === null ? null : { tool: 'merge-step', repo, pr, branch: null }
+}
+
 /** Every PR write the command line would make, in order. */
 export function findWrites(line: string): WriteTarget[] {
   const targets: WriteTarget[] = []
@@ -205,6 +228,8 @@ export function findWrites(line: string): WriteTarget[] {
         j += 1
       }
       if (rest[j] === 'push') found = parseGitPush(rest.slice(j + 1))
+    } else if (program && /(?:^|\/)node(?:\.exe)?$/.test(program)) {
+      found = parseMergeStep(rest)
     }
     if (found) targets.push({ ...found, cwd: commandCwd, declaredHolder, command: words.join(' ') })
   }

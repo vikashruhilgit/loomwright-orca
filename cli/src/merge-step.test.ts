@@ -1,0 +1,204 @@
+// merge-step against a fake gh and the in-memory GitHub: the decision it prints, and the guarded
+// apply (claim holder only, evaluated SHA only, project method and branch deletion).
+import { assert, test } from 'orca/testing'
+import { claimCommentBody, isoSeconds, parseMarker } from '../../src/claim'
+import { fakeGitHub } from '../../src/fake-github'
+import type { GhRunner } from '../../src/gh'
+import { mergeStep, parseArgs, type MergeStepArgs } from './merge-step-core'
+
+const REPO = 'acme/widgets'
+const SHA = 'a'.repeat(40)
+const NEW_SHA = 'b'.repeat(40)
+const MERGED = 'c'.repeat(40)
+
+const storedProject = (over: Record<string, unknown> = {}) => ({
+  repo: REPO,
+  baseBranch: 'main',
+  mergeRule: 'auto-when-green',
+  effectiveRule: 'auto-when-green',
+  forcedBy: null,
+  mergeMethod: 'squash',
+  deleteBranch: true,
+  requiredChecks: 'all',
+  loomwright: false,
+  devBot: 'widgets-dev',
+  askVia: 'orca-item',
+  protection: null,
+  savedAt: '2026-11-28T12:00:00Z',
+  ...over
+})
+
+type World = {
+  view: Record<string, unknown>
+  /** The head the second read (just before merging) sees. */
+  headAtMerge?: string
+  mergeError?: string
+  calls: string[][]
+}
+
+function world(over: Partial<Record<string, unknown>> = {}): World {
+  return {
+    view: {
+      number: 7,
+      url: `https://github.com/${REPO}/pull/7`,
+      state: 'OPEN',
+      isDraft: false,
+      mergeable: 'MERGEABLE',
+      mergeStateStatus: 'CLEAN',
+      reviewDecision: '',
+      statusCheckRollup: [{ __typename: 'CheckRun', name: 'ci', status: 'COMPLETED', conclusion: 'SUCCESS' }],
+      headRefOid: SHA,
+      headRefName: 'feat',
+      baseRefName: 'main',
+      ...over
+    },
+    calls: []
+  }
+}
+
+function runner(w: World): GhRunner {
+  return async (args) => {
+    w.calls.push(args)
+    if (args[0] === 'api' && args[1] === 'graphql') {
+      return JSON.stringify({ data: { repository: { pullRequest: { reviewThreads: { totalCount: 0, nodes: [] } } } } })
+    }
+    if (args[0] === 'pr' && args[1] === 'view') {
+      const fields = args[args.indexOf('--json') + 1]
+      if (fields === 'headRefOid,state') return JSON.stringify({ headRefOid: w.headAtMerge ?? w.view.headRefOid, state: 'OPEN' })
+      if (fields === 'state,mergeCommit') return JSON.stringify({ state: 'MERGED', mergeCommit: { oid: MERGED } })
+      return JSON.stringify(w.view)
+    }
+    if (args[0] === 'pr' && args[1] === 'merge') {
+      if (w.mergeError) throw new Error(w.mergeError)
+      return ''
+    }
+    throw new Error(`unexpected gh ${args.join(' ')}`)
+  }
+}
+
+function setup(over: { view?: Record<string, unknown>; project?: Record<string, unknown> | null; holder?: string | null } = {}) {
+  const gh = fakeGitHub()
+  const w = world(over.view)
+  const store = over.project === null ? {} : { [`project:${REPO}`]: storedProject(over.project) }
+  const deps = { run: runner(w), github: gh, readStore: () => ({ source: 'test-store', json: store }), now: () => gh.clock.now }
+  const claim = (holder: string) => gh.seed(REPO, 7, claimCommentBody({ holder, kind: 'orca-bot', leaseUntil: isoSeconds(gh.clock.now + 30 * 60_000) }))
+  const args = (a: Partial<MergeStepArgs> = {}): MergeStepArgs => ({
+    repo: REPO, pr: 7, apply: false, expectSha: null, fixRounds: 0, holder: over.holder === undefined ? 'pr-merge' : over.holder, ...a
+  })
+  return { gh, w, deps, claim, args }
+}
+
+const merges = (w: World) => w.calls.filter((c) => c[0] === 'pr' && c[1] === 'merge')
+
+test('prints the decision and the settings it used, and writes nothing without --apply', async () => {
+  const { w, deps, args } = setup()
+  const result = await mergeStep(args(), deps)
+  assert.equal(result.decision.decision, 'merge')
+  assert.equal(result.settingsSource, 'test-store')
+  assert.equal(result.project?.mergeMethod, 'squash')
+  assert.equal(result.headSha, SHA)
+  assert.equal(result.applied, undefined)
+  assert.deepEqual(merges(w), [])
+})
+
+test('--apply as the claim holder: merges the evaluated SHA with the method, deletes the branch, releases the claim', async () => {
+  const { gh, w, deps, claim, args } = setup({ project: { mergeMethod: 'rebase' } })
+  claim('pr-merge')
+  const result = await mergeStep(args({ apply: true }), deps)
+  assert.deepEqual(result.applied, { merged: true, mergeSha: MERGED, claimReleased: true })
+  assert.deepEqual(merges(w), [['pr', 'merge', '7', '-R', REPO, '--rebase', '--match-head-commit', SHA, '--delete-branch']])
+  assert.deepEqual(gh.comments(REPO, 7), [])
+})
+
+test('--apply without the branch deletion the project turned off', async () => {
+  const { w, deps, claim, args } = setup({ project: { deleteBranch: false, mergeMethod: 'merge' } })
+  claim('pr-merge')
+  await mergeStep(args({ apply: true }), deps)
+  assert.deepEqual(merges(w)[0].slice(5), ['--merge', '--match-head-commit', SHA])
+})
+
+test('--apply refuses when someone else holds the claim, nobody does, or no holder is given', async () => {
+  const held = setup()
+  held.claim('widgets-dev')
+  const a = await mergeStep(held.args({ apply: true }), held.deps)
+  assert.equal(a.applied?.merged === false && a.applied.refused, 'not-holder')
+  assert.match(a.applied?.merged === false ? a.applied.reason : '', /widgets-dev holds it/)
+  assert.deepEqual(merges(held.w), [])
+
+  const free = setup()
+  const b = await mergeStep(free.args({ apply: true }), free.deps)
+  assert.equal(b.applied?.merged === false && b.applied.refused, 'not-holder')
+
+  const anon = setup({ holder: null })
+  anon.claim('pr-merge')
+  const c = await mergeStep(anon.args({ apply: true }), anon.deps)
+  assert.equal(c.applied?.merged === false && c.applied.refused, 'no-holder')
+  assert.deepEqual(merges(anon.w), [])
+})
+
+test('stale SHA: a head that moved after evaluation is never merged', async () => {
+  const { w, deps, claim, args } = setup()
+  claim('pr-merge')
+  w.headAtMerge = NEW_SHA
+  const result = await mergeStep(args({ apply: true }), deps)
+  assert.equal(result.applied?.merged === false && result.applied.refused, 'stale-sha')
+  assert.deepEqual(merges(w), [])
+})
+
+test('stale SHA: the handoff SHA is not the head → ask-owner, nothing merged', async () => {
+  const { w, deps, claim, args } = setup()
+  claim('pr-merge')
+  const result = await mergeStep(args({ apply: true, expectSha: NEW_SHA }), deps)
+  assert.equal(result.decision.decision, 'ask-owner')
+  assert.match(result.decision.reason, /head moved since the handoff/)
+  assert.equal(result.applied?.merged === false && result.applied.refused, 'stale-sha')
+  assert.deepEqual(merges(w), [])
+  // The matching SHA merges.
+  const ok = await mergeStep(args({ apply: true, expectSha: SHA }), deps)
+  assert.equal(ok.applied?.merged, true)
+})
+
+test('stale SHA: GitHub refusing --match-head-commit in the last instant is reported as stale-sha', async () => {
+  const { w, deps, claim, args } = setup()
+  claim('pr-merge')
+  w.mergeError = 'gh pr merge 7 failed: GraphQL: Head branch was modified. Review and try the merge again. (mergePullRequest)'
+  const result = await mergeStep(args({ apply: true }), deps)
+  assert.equal(result.applied?.merged === false && result.applied.refused, 'stale-sha')
+})
+
+test('a decision other than merge is never applied', async () => {
+  const { w, deps, claim, args } = setup({ view: { mergeable: 'CONFLICTING', mergeStateStatus: 'DIRTY' } })
+  claim('pr-merge')
+  const result = await mergeStep(args({ apply: true }), deps)
+  assert.equal(result.decision.decision, 'fix')
+  assert.equal(result.applied?.merged === false && result.applied.refused, 'not-merge')
+  assert.deepEqual(merges(w), [])
+})
+
+test('an unset-up project → ask-owner without reading the PR', async () => {
+  const { w, deps, args } = setup({ project: null })
+  const result = await mergeStep(args({ apply: true }), deps)
+  assert.equal(result.decision.decision, 'ask-owner')
+  assert.match(result.decision.reason, /not set up/)
+  assert.deepEqual(w.calls, [])
+  const unreadable = await mergeStep(args(), { ...deps, readStore: () => ({ source: 'x', error: 'ENOENT' }) })
+  assert.match(unreadable.decision.reason, /store unreadable: ENOENT/)
+})
+
+test('parseArgs: flags, = forms, the holder from the environment, and bad input', () => {
+  const a = parseArgs(['--repo', REPO, '--pr=#7', '--apply', `--expect-sha=${SHA.toUpperCase()}`, '--fix-rounds', '1'], { LOOMWRIGHT_CLAIM_HOLDER: 'pr-merge' })
+  assert.deepEqual(a, { repo: REPO, pr: 7, apply: true, expectSha: SHA, fixRounds: 1, holder: 'pr-merge', store: null })
+  assert.equal(parseArgs(['--repo', REPO, '--pr', '7', '--holder', 'x'], { LOOMWRIGHT_CLAIM_HOLDER: 'pr-merge' }).holder, 'x')
+  assert.throws(() => parseArgs(['--pr', '7'], {}), /--repo/)
+  assert.throws(() => parseArgs(['--repo', REPO], {}), /--pr/)
+  assert.throws(() => parseArgs(['--repo', REPO, '--pr', '7', '--expect-sha', 'abc'], {}), /40-char/)
+  assert.throws(() => parseArgs(['--repo', REPO, '--pr', '7', '--nope'], {}), /unknown argument/)
+  assert.throws(() => parseArgs(['--repo', REPO, '--pr'], {}), /needs a value/)
+})
+
+test('the release after a merge leaves other holders alone (the marker check reads the real comments)', async () => {
+  const { gh, deps, claim, args } = setup()
+  claim('pr-merge')
+  await mergeStep(args({ apply: true }), deps)
+  assert.equal(gh.comments(REPO, 7).filter((c) => parseMarker(c.body)).length, 0)
+})

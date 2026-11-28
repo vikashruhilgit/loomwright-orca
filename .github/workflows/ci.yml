@@ -69,3 +69,6 @@ jobs:
 
       - name: claim-guard hook lib matches its sources (no drift from src/guard.ts)
         run: bash hooks/claim-guard/build.sh --check
+
+      - name: bot CLIs lib matches its sources (merge-step, claim-step)
+        run: bash cli/build.sh --check
