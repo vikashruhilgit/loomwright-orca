@@ -4,6 +4,7 @@
 // machine's workspaces, refreshed in the background (setting `refreshSeconds`) and right after
 // every take / renew / release it makes. Orca keeps a worker that lists hooks running while the
 // plugin is enabled, which is what keeps the index warm.
+import { execFile } from 'node:child_process'
 import { existsSync, readdirSync } from 'node:fs'
 import { homedir, hostname, platform } from 'node:os'
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
@@ -58,6 +59,7 @@ import {
   type RepoProbe
 } from './project'
 import type { BotList, ClaimList, ClaimRow, ProjectSaveResult } from './protocol'
+import { realRunsDeps, registerRuns, type RunsDeps } from './runs-worker'
 import { pluginsDataDir, settingsLineDenial, settingsStoreDir, settingsWriteDenial } from './settings-guard'
 
 /** What the worker reaches outside Orca; tests pass a fake. */
@@ -83,6 +85,8 @@ export type WorkerDeps = {
   timers: boolean
   /** The folder the settings guard protects, as shown in the panel. */
   storeDir: () => string
+  /** The Runs panel's `runs.status` (src/runs-worker.ts); absent: not registered. */
+  runs?: RunsDeps
 }
 
 export function realBackend(settings: { ghPath?: string }): Backend {
@@ -621,6 +625,8 @@ export function activateWith(orca: OrcaWorkerApi, deps: WorkerDeps): () => void 
 
   orca.panels.handle('project.bots', () => readBots())
 
+  if (deps.runs) registerRuns(orca, deps.runs)
+
   // --- Start -----------------------------------------------------------------------------------
 
   void loadSettings().then(() => {
@@ -643,6 +649,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     now: () => Date.now(),
     hostname: () => hostname().replace(/\.local$/, ''),
     timers: true,
+    runs: realRunsDeps({ execFile, readdir: readdirSync, exists: existsSync, home: homedir(), repoOfPath: (path) => repoOfPath(path, gitRunner()) }),
     storeDir: () => {
       const dataDir = pluginsDataDir(platform(), homedir(), process.env.APPDATA)
       let entries: string[] = []
