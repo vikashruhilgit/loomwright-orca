@@ -1,0 +1,29 @@
+{
+  "manifestVersion": 2,
+  "id": "loomwright-orca",
+  "name": "Loomwright",
+  "version": "0.1.0",
+  "description": "A sidebar panel and the worker that answers it.",
+  "engines": {
+    "orca": ">=1.4.246"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "loomwright-orca",
+        "title": "Loomwright",
+        "icon": "blocks",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "storage:own"
+    }
+  ]
+}
