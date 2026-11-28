@@ -273,3 +273,26 @@ settings built with `settle()` from the repo's real protection read and passed w
   and as `studio-sandbox-dev`, allowed as `pr-merge`; the same line without `--apply` allowed.
 
 #31–#33 were closed and their branches deleted.
+
+### Piece C: the dev bot's side (2026-11-28, studio-sandbox PR #34)
+
+Test dev bot `lwo-test-dev` (a holder id only, no bot created); settings built with `settle()` from
+the repo's live protection read (`ci` required, no review) and passed with `--store`:
+
+- `claim-step take` as `lwo-test-dev`, then `handoff-step` with the real `orca`: the send was
+  refused ("There is no bot named pr-merge on this computer …"), exit 1, `refused: send-failed`,
+  `restored: true`; the PR had one marker, `lwo-test-dev`'s (a new one: handed back, not kept).
+- `--round 4`: refused before any write ("pr-merge has already sent 2 fix rounds back").
+- `reply-step` on `fix-needed required check failed: ci (failure)`: `verified: true` (the claim is
+  `lwo-test-dev`'s) and the printed next step `handoff-step.js … --round 2`.
+- `handoff-step --round 2` with `LOOMWRIGHT_ORCA_BIN` set to a stand-in that records its argv and
+  answers `{"ok":true}`: exit 0, holder `pr-merge` (one marker); the stand-in got exactly
+  `orchestration send --to bot:pr-merge --type handoff --subject "handoff …#34" --body <v1 body,
+  round: 2> --json`.
+- As `pr-merge`: `parseHandoff` of that body, `claim-step check` (holder `pr-merge`), `merge-step
+  --expect-sha <head> --fix-rounds 1`: `merge`. The same with `--apply` as `lwo-test-dev` was
+  refused by the installed claim-guard hook before it ran; as `pr-merge` it merged (`11ee3df`,
+  squash), deleted the branch and released the claim (no comments, no labels left).
+- `reply-step` on `merged 11ee3df…`: `verified: true`, steps pull main (run: fast-forwarded to
+  `11ee3df`), ask the owner about the worktree (none given), `orca bot item done`. A `merged` with
+  another SHA: `verified: false`; a body that is not a reply: exit 2.
