@@ -3,14 +3,17 @@
 import { isValidHolder } from './claim'
 
 export const HANDOFF_HEADER = 'loomwright-handoff v1'
+/** `dev-bot: none`: the sender does not know the project's dev bot (a parked Loomwright PR). */
+export const NO_DEV_BOT = 'none'
 
 export type Handoff = {
   repo: string
   pr: number
   /** The project name, as the dev bot knows it (e.g. the repo name). */
   project: string
-  /** The dev bot's Orca bot name; it is also its claim holder id. */
-  devBot: string
+  /** The dev bot's Orca bot name; it is also its claim holder id. Null (`dev-bot: none`) when the
+   *  sender does not know it: pr-merge then takes it from the project's settings (replyRecipient). */
+  devBot: string | null
   /** The head SHA the dev bot handed off; pr-merge never merges another one. */
   head: string
   /** 1 on the first handoff, +1 after each fix-needed round. */
@@ -24,6 +27,8 @@ export type Reply =
 
 const REPO_RE = /^[A-Za-z0-9][A-Za-z0-9-]{0,38}\/[A-Za-z0-9_.-]{1,100}$/
 const SHA_RE = /^[0-9a-f]{40}$/
+/** The fields read. Other `key: value` lines (Loomwright adds `holder:` and `reason:` to a park's
+ *  handoff, for people) are skipped. */
 const FIELDS = ['repo', 'pr', 'project', 'dev-bot', 'head', 'round'] as const
 
 export function formatHandoff(h: Handoff): string {
@@ -34,7 +39,7 @@ export function formatHandoff(h: Handoff): string {
     `repo: ${h.repo}`,
     `pr: ${h.pr}`,
     `project: ${h.project}`,
-    `dev-bot: ${h.devBot}`,
+    `dev-bot: ${h.devBot ?? NO_DEV_BOT}`,
     `head: ${h.head}`,
     `round: ${h.round}`
   ].join('\n')
@@ -45,7 +50,7 @@ function handoffProblems(h: Handoff): string[] {
   if (!REPO_RE.test(h.repo)) out.push(`repo must be owner/name, got ${JSON.stringify(h.repo)}`)
   if (!Number.isInteger(h.pr) || h.pr <= 0) out.push(`pr must be a positive number, got ${h.pr}`)
   if (!/^[^\s].{0,99}$/.test(h.project) || /\n/.test(h.project)) out.push('project must be one line of 1-100 chars')
-  if (!isValidHolder(h.devBot)) out.push(`dev-bot must be a valid holder id (letters, digits, . _ : @ / + -), got ${JSON.stringify(h.devBot)}`)
+  if (h.devBot !== null && (!isValidHolder(h.devBot) || h.devBot.toLowerCase() === NO_DEV_BOT)) out.push(`dev-bot must be a valid holder id (letters, digits, . _ : @ / + -), got ${JSON.stringify(h.devBot)}`)
   if (!SHA_RE.test(h.head)) out.push('head must be a full 40-char lower-case SHA')
   if (!Number.isInteger(h.round) || h.round < 1) out.push(`round must be 1 or more, got ${h.round}`)
   return out
@@ -76,13 +81,23 @@ export function parseHandoff(body: string): Handoff {
     repo: seen.get('repo')!,
     pr: num(seen.get('pr')!.replace(/^#/, '')),
     project: seen.get('project')!,
-    devBot: seen.get('dev-bot')!,
+    devBot: seen.get('dev-bot')!.toLowerCase() === NO_DEV_BOT ? null : seen.get('dev-bot')!,
     head: seen.get('head')!.toLowerCase(),
     round: seen.has('round') ? num(seen.get('round')) : 1
   }
   const more = handoffProblems(handoff)
   if (more.length) throw new Error(`invalid handoff: ${more.join('; ')}`)
   return handoff
+}
+
+export type Recipient = { kind: 'bot'; bot: string } | { kind: 'owner'; reason: string }
+
+/** Who pr-merge answers: the dev bot the handoff names; else (`dev-bot: none`) the project's dev
+ *  bot from its settings (docs/PROJECTS.md `devBot`); else the owner, on a Needs you item. */
+export function replyRecipient(handoffDevBot: string | null, projectDevBot: string | null | undefined): Recipient {
+  if (handoffDevBot) return { kind: 'bot', bot: handoffDevBot }
+  if (projectDevBot && isValidHolder(projectDevBot) && projectDevBot.toLowerCase() !== NO_DEV_BOT) return { kind: 'bot', bot: projectDevBot }
+  return { kind: 'owner', reason: 'the handoff names no dev bot and the project settings name none' }
 }
 
 export function formatReply(reply: Reply): string {

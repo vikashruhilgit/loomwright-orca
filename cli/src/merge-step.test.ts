@@ -96,6 +96,7 @@ test('prints the decision and the settings it used, and writes nothing without -
   assert.equal(result.decision.decision, 'merge')
   assert.equal(result.settingsSource, 'test-store')
   assert.equal(result.project?.mergeMethod, 'squash')
+  assert.equal(result.project?.devBot, 'widgets-dev')
   assert.equal(result.headSha, SHA)
   assert.equal(result.applied, undefined)
   assert.deepEqual(merges(w), [])

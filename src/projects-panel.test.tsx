@@ -1,5 +1,5 @@
 // The Projects panel over a stand-in worker: read a repo, see what was read, the forced "ask",
-// adopt the serving bot, save, the next-step hook, and the typed bot name when bots are unreadable.
+// adopt the serving bot, save, the next steps as text to send, and the typed bot name when bots are unreadable.
 import { assert, mockHost, mount, test } from 'orca/testing'
 import { parseProtection, settle, type ProjectDraft, type ProjectSettings, type RepoProbe } from './project'
 import type { BotList, ProjectSaveResult } from './protocol'
@@ -82,10 +82,12 @@ test('set up a protected repo: shows what was read, forces ask, adopts the servi
   assert.equal(saves[0].mergeMethod, 'squash')
   assert.deepEqual(view.rowsOf({ type: 'Table' }), [LW])
   assert.match(view.summary().join('\n'), /Saved vikashruhilgit\/loomwright: ask before every merge/)
-  // The hook for the bot pieces: shown, not built.
-  assert.ok(view.find({ type: 'ListItem', text: /Dev bot: lw-dev/ }))
-  assert.ok(view.find({ type: 'ListItem', text: /Propose the shared pr-merge bot/ }))
-  assert.ok(view.find({ text: 'Propose dev bot / pr-merge bot' }))
+  // Next steps: the exact text to send, no button pretending to create a bot.
+  assert.ok(view.find({ type: 'Heading', text: 'Give lw-dev the loomwright-handoff skill' }))
+  assert.ok(view.find({ type: 'Code', text: /bash <checkout>\/skills\/loomwright-handoff\/install\.sh lw-dev/ }))
+  assert.ok(view.find({ type: 'Heading', text: 'Create the shared pr-merge bot' }))
+  assert.ok(view.find({ type: 'Code', text: /^orca bot create --offer --name pr-merge --purpose "/ }))
+  assert.equal(view.find({ text: /Propose dev bot/ }), null)
 
   await view.selectRows({ type: 'Table' }, [LW])
   await view.press({ text: `Remove ${LW}` })

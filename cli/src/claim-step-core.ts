@@ -1,6 +1,7 @@
 // The claim operations for bots, over any GitHubClient (claim-step.ts wires gh). Adds what the
-// handoff needs on top of src/claim.ts: the 120-minute lease cap, and removing the
-// `loomwright:parked` label when a take succeeds (docs/CLAIM.md).
+// handoff needs on top of src/claim.ts: the 120-minute lease cap, removing the
+// `loomwright:parked` label when a take succeeds, and `unpark` for a holder that got the claim
+// by handover (docs/CLAIM.md).
 import {
   checkClaim,
   handoverClaim,
@@ -13,7 +14,7 @@ import {
   type ClaimOptions
 } from '../../src/claim'
 
-export const CLAIM_OPS = ['check', 'take', 'renew', 'release', 'handover'] as const
+export const CLAIM_OPS = ['check', 'take', 'renew', 'release', 'handover', 'unpark'] as const
 export type ClaimOp = (typeof CLAIM_OPS)[number]
 export type ClaimArgs = { op: ClaimOp; repo: string; pr: number; holder: string | null; to: string | null; leaseMinutes: number }
 
@@ -79,6 +80,16 @@ export async function claimStep(args: ClaimArgs, options: ClaimOptions): Promise
       return { ...(await renewClaim(options, { repo, pr, holder, leaseMs })) }
     case 'release':
       return { ok: true, ...(await releaseClaim(options, { repo, pr, holder })) }
+    case 'unpark': {
+      // Loomwright hands a parked PR over to pr-merge, then labels it (docs/HANDOFF.md §5): the
+      // holder ends the park. Only the live holder may, so a label is never removed from a PR
+      // that someone else is about to pick up.
+      const claim = await checkClaim(options, repo, pr)
+      if (claim.status !== 'held') return { ok: false, reason: 'not-held' }
+      if (claim.claim.holder !== holder) return { ok: false, reason: 'held', heldBy: claim.claim }
+      await options.github.removeLabel(repo, pr, PARKED_LABEL)
+      return { ok: true, unparked: true, claim: claim.claim }
+    }
     case 'handover':
       return { ...(await handoverClaim(options, { repo, pr, from: holder, to: args.to!, toKind: 'orca-bot', leaseMs })) }
   }

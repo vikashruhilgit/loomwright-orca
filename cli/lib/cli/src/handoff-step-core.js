@@ -1,0 +1,246 @@
+"use strict";
+Object.defineProperty(exports, "__esModule", { value: true });
+exports.HANDOFF_LEASE_MINUTES = exports.MAX_ROUND = void 0;
+exports.parseHandoffArgs = parseHandoffArgs;
+exports.notReady = notReady;
+exports.handoffStep = handoffStep;
+exports.orcaSender = orcaSender;
+// What `node cli/lib/cli/src/handoff-step.js` does, with GitHub and the Orca send passed in so tests
+// can fake them: the dev bot's side of the handoff (docs/HANDOFF.md §1). In order:
+//
+//  1. ready?   the PR is open, not a draft, has no conflict, and every check it reports passed;
+//  2. claim    handoverClaim dev bot → pr-merge (posts pr-merge's marker, then deletes the dev
+//              bot's: no gap, never two holders);
+//  3. head     the head is still the SHA read in 1 (else hand the claim back);
+//  4. send     `orca orchestration send --to bot:pr-merge --type handoff` with the handoff body.
+//
+// If 3 or 4 fails, the claim is handed back to the dev bot the same way (pr-merge's marker is
+// live until the dev bot's new one is in place), so the PR is never left unclaimed. If even that
+// fails, pr-merge's marker stays live (the lease expires on its own) and the result says so.
+const claim_1 = require("../../src/claim");
+const handoff_1 = require("../../src/handoff");
+const merge_1 = require("../../src/merge");
+const project_1 = require("../../src/project");
+/** The highest round a dev bot hands off: pr-merge sends at most MAX_FIX_ROUNDS fixes back, so
+ *  round MAX_FIX_ROUNDS + 1 is the last handoff; after that the owner decides. */
+exports.MAX_ROUND = merge_1.MAX_FIX_ROUNDS + 1;
+exports.HANDOFF_LEASE_MINUTES = 60;
+function parseHandoffArgs(argv, env) {
+    const out = {
+        repo: '',
+        pr: 0,
+        project: '',
+        devBot: '',
+        round: 1,
+        to: project_1.PR_MERGE_BOT,
+        leaseMinutes: exports.HANDOFF_LEASE_MINUTES,
+        allowNoChecks: false
+    };
+    for (let i = 0; i < argv.length; i += 1) {
+        const arg = argv[i];
+        const [flag, inline] = arg.includes('=') ? [arg.slice(0, arg.indexOf('=')), arg.slice(arg.indexOf('=') + 1)] : [arg, null];
+        const value = () => {
+            if (inline !== null)
+                return inline;
+            const next = argv[++i];
+            if (next === undefined)
+                throw new Error(`${flag} needs a value`);
+            return next;
+        };
+        if (flag === '--repo')
+            out.repo = value();
+        else if (flag === '--pr')
+            out.pr = Number(value().replace(/^#/, ''));
+        else if (flag === '--project')
+            out.project = value().trim();
+        else if (flag === '--dev-bot')
+            out.devBot = value().trim();
+        else if (flag === '--round')
+            out.round = Number(value());
+        else if (flag === '--to')
+            out.to = value().trim();
+        else if (flag === '--lease-minutes')
+            out.leaseMinutes = Number(value());
+        else if (flag === '--allow-no-checks')
+            out.allowNoChecks = true;
+        else
+            throw new Error(`unknown argument ${arg}`);
+    }
+    if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(out.repo))
+        throw new Error('--repo owner/name is required');
+    if (!Number.isInteger(out.pr) || out.pr <= 0)
+        throw new Error('--pr <number> is required');
+    if (!out.project)
+        throw new Error('--project <name> is required');
+    const envHolder = (env.LOOMWRIGHT_CLAIM_HOLDER ?? '').trim();
+    if (!out.devBot)
+        out.devBot = envHolder;
+    if (!out.devBot || !(0, claim_1.isValidHolder)(out.devBot) || out.devBot.toLowerCase() === handoff_1.NO_DEV_BOT) {
+        throw new Error('--dev-bot <bot name> is required (letters, digits, . _ : @ / + -; not "none")');
+    }
+    // The claim guard reads LOOMWRIGHT_CLAIM_HOLDER; a different --dev-bot would hand over a claim
+    // the session is not known by.
+    if (envHolder && envHolder !== out.devBot)
+        throw new Error(`LOOMWRIGHT_CLAIM_HOLDER=${envHolder} but --dev-bot ${out.devBot}: they must be the same bot`);
+    if (!(0, claim_1.isValidHolder)(out.to) || out.to === out.devBot)
+        throw new Error('--to must be another bot name (default pr-merge)');
+    if (!Number.isInteger(out.round) || out.round < 1)
+        throw new Error('--round must be 1 or more');
+    if (!Number.isInteger(out.leaseMinutes) || out.leaseMinutes < 1 || out.leaseMinutes > claim_1.MAX_LEASE_MINUTES) {
+        throw new Error(`--lease-minutes must be 1-${claim_1.MAX_LEASE_MINUTES} (the soft lease cap)`);
+    }
+    return out;
+}
+/** Why the PR is not ready to hand off from the dev bot's side, or null when it is. pr-merge
+ *  still decides on its own (reviews, protection, the owner's rule); this only keeps a dev bot from
+ *  handing off work that is plainly not finished. */
+function notReady(pr, allowNoChecks) {
+    if (pr.state !== 'OPEN')
+        return `PR is ${pr.state.toLowerCase()}`;
+    if (pr.isDraft || pr.mergeStateStatus === 'DRAFT')
+        return 'PR is a draft: mark it ready for review first';
+    if (pr.mergeable === 'CONFLICTING' || pr.mergeStateStatus === 'DIRTY')
+        return `merge conflict with ${pr.baseRefName}: rebase or merge ${pr.baseRefName} first`;
+    const failed = pr.checks.filter((c) => c.state === 'fail');
+    if (failed.length)
+        return `checks failed: ${failed.map((c) => `${c.name} (${c.detail})`).join(', ')}`;
+    const pending = pr.checks.filter((c) => c.state === 'pending');
+    if (pending.length)
+        return `checks still running: ${pending.map((c) => `${c.name} (${c.detail})`).join(', ')}; hand off once they pass`;
+    if (pr.checks.length === 0 && !allowNoChecks)
+        return 'the PR reports no checks, so nothing says it is green (pass --allow-no-checks for a repo without CI)';
+    return null;
+}
+async function holderNow(deps, repo, pr) {
+    try {
+        const claim = await (0, claim_1.checkClaim)({ github: deps.github, now: deps.now }, repo, pr);
+        return claim.status === 'held' ? claim.claim.holder : null;
+    }
+    catch {
+        return null;
+    }
+}
+async function handoffStep(args, deps) {
+    const { repo, pr, round } = args;
+    const base = { repo, pr, round };
+    const options = { github: deps.github, now: deps.now };
+    const leaseMs = args.leaseMinutes * 60_000;
+    if (round > exports.MAX_ROUND) {
+        return {
+            ...base,
+            ok: false,
+            head: null,
+            holder: await holderNow(deps, repo, pr),
+            refused: 'not-ready',
+            reason: `round ${round}: pr-merge has already sent ${merge_1.MAX_FIX_ROUNDS} fix rounds back, so the owner decides; tell them instead of handing off again`
+        };
+    }
+    // 1. Ready, from the dev bot's side.
+    const view = (0, merge_1.parsePrView)(JSON.parse(await deps.run(['pr', 'view', String(pr), '-R', repo, '--json', merge_1.PR_VIEW_FIELDS])), 0);
+    const why = notReady(view, args.allowNoChecks);
+    if (why)
+        return { ...base, ok: false, head: view.headSha, holder: await holderNow(deps, repo, pr), refused: 'not-ready', reason: why };
+    // The body is built before any write, so a bad field can never strand a handed-over claim.
+    const handoff = { repo, pr, project: args.project, devBot: args.devBot, head: view.headSha, round };
+    const body = (0, handoff_1.formatHandoff)(handoff);
+    // Once pr-merge's marker holds the PR, any failure hands it back before exiting.
+    const giveBack = async (refused, reason) => {
+        let restored = false;
+        let restoreNote = '';
+        try {
+            const back = await (0, claim_1.handoverClaim)(options, { repo, pr, from: args.to, to: args.devBot, toKind: 'orca-bot', leaseMs });
+            restored = back.ok;
+            if (!back.ok)
+                restoreNote = `; handing the claim back failed (${back.reason}), so ${args.to}'s marker stays until its lease ends: tell the owner`;
+        }
+        catch (error) {
+            restoreNote = `; handing the claim back failed (${String(error.message).split('\n')[0]}), so ${args.to}'s marker stays until its lease ends: tell the owner`;
+        }
+        return {
+            ...base,
+            ok: false,
+            head: view.headSha,
+            holder: await holderNow(deps, repo, pr),
+            refused,
+            restored,
+            reason: `${reason}${restored ? `; the claim is back with ${args.devBot}` : restoreNote}`
+        };
+    };
+    // 2. Hand the claim over (it checks the dev bot is the live holder first).
+    let over;
+    try {
+        over = await (0, claim_1.handoverClaim)(options, { repo, pr, from: args.devBot, to: args.to, toKind: 'orca-bot', leaseMs });
+    }
+    catch (error) {
+        // A GitHub error part-way: if pr-merge's marker already won, hand it back; else the dev
+        // bot's older marker still holds the PR.
+        const reason = `handing the claim over failed: ${String(error.message).split('\n')[0]}`;
+        if ((await holderNow(deps, repo, pr)) === args.to)
+            return giveBack('claim', reason);
+        return { ...base, ok: false, head: view.headSha, holder: await holderNow(deps, repo, pr), refused: 'claim', reason };
+    }
+    if (!over.ok) {
+        const held = over.heldBy ? `${over.heldBy.holder} holds it until ${over.heldBy.leaseUntil}` : 'nobody holds it';
+        const hint = over.reason === 'not-held'
+            ? `take it first: claim-step.js take as ${args.devBot}`
+            : over.heldBy?.holder === args.to
+                ? `already handed over: ${args.to} has it, nothing to do`
+                : over.reason === 'lost-race'
+                    ? 'someone else wrote a marker at the same moment: check, then retry once'
+                    : 'tell the owner';
+        return {
+            ...base,
+            ok: false,
+            head: view.headSha,
+            holder: await holderNow(deps, repo, pr),
+            refused: 'claim',
+            reason: `${args.devBot} could not hand ${repo}#${pr} over (${over.reason}; ${held}): ${hint}`
+        };
+    }
+    // 3. The head must still be the SHA judged ready (the guard now refuses the dev bot's pushes).
+    let headNow;
+    try {
+        headNow = JSON.parse(await deps.run(['pr', 'view', String(pr), '-R', repo, '--json', 'headRefOid'])).headRefOid;
+    }
+    catch (error) {
+        return giveBack('head-moved', `could not re-read the head: ${String(error.message).split('\n')[0]}`);
+    }
+    if (headNow !== view.headSha) {
+        return giveBack('head-moved', `head moved while handing over: ${view.headSha.slice(0, 12)} → ${String(headNow).slice(0, 12)}; check it, then hand off again`);
+    }
+    // 4. Send the handoff.
+    let sent;
+    try {
+        sent = await deps.send({ to: args.to, subject: `handoff ${repo}#${pr}`, body });
+    }
+    catch (error) {
+        sent = { ok: false, detail: String(error.message).split('\n')[0] };
+    }
+    if (!sent.ok)
+        return { ...(await giveBack('send-failed', `the handoff to bot:${args.to} was not sent: ${sent.detail}`)), body };
+    return {
+        ...base,
+        ok: true,
+        head: view.headSha,
+        holder: over.claim.holder,
+        reason: `handed ${repo}#${pr} at ${view.headSha.slice(0, 12)} to ${args.to} (round ${round}); stop writing to the PR and wait for its reply`,
+        body,
+        sent: sent.detail
+    };
+}
+/** The Sender over `orca orchestration send --json`. */
+function orcaSender(run) {
+    return async ({ to, subject, body }) => {
+        const out = await run(['orchestration', 'send', '--to', `bot:${to}`, '--type', 'handoff', '--subject', subject, '--body', body, '--json']);
+        let parsed = {};
+        try {
+            parsed = JSON.parse(out);
+        }
+        catch {
+            return { ok: false, detail: `orca printed no JSON: ${out.slice(0, 200)}` };
+        }
+        if (parsed.ok !== true)
+            return { ok: false, detail: parsed.error?.message ?? 'orca said ok: false' };
+        return { ok: true, detail: `sent to bot:${to}` };
+    };
+}

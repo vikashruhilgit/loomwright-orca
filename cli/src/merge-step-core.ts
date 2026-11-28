@@ -36,7 +36,7 @@ export type MergeStepResult = {
   repo: string
   pr: number
   settingsSource: string
-  project: Pick<ProjectSettings, 'mergeRule' | 'effectiveRule' | 'mergeMethod' | 'deleteBranch' | 'requiredChecks' | 'baseBranch'> | null
+  project: Pick<ProjectSettings, 'mergeRule' | 'effectiveRule' | 'mergeMethod' | 'deleteBranch' | 'requiredChecks' | 'baseBranch' | 'devBot'> | null
   headSha: string | null
   decision: Decision
   applied?: Applied
@@ -97,7 +97,9 @@ export async function mergeStep(args: MergeStepArgs, deps: MergeStepDeps): Promi
     mergeMethod: project.mergeMethod,
     deleteBranch: project.deleteBranch,
     requiredChecks: project.requiredChecks,
-    baseBranch: project.baseBranch
+    baseBranch: project.baseBranch,
+    // Who pr-merge answers when a handoff says `dev-bot: none` (src/handoff.ts replyRecipient).
+    devBot: project.devBot ?? null
   }
 
   const state = await readPr(deps, repo, pr)

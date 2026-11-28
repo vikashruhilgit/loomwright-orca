@@ -7,6 +7,7 @@ import {
   Button,
   Callout,
   Card,
+  Code,
   Heading,
   Input,
   List,
@@ -25,7 +26,7 @@ import {
   type PanelContext,
   type TableRow
 } from 'orca'
-import type { AskVia, MergeMethod, MergeRule, NextStep, RepoProbe } from './project'
+import { nextStepGuide, type AskVia, type MergeMethod, type MergeRule, type NextStep, type RepoProbe } from './project'
 import type { BotList, ProjectList } from './protocol'
 
 type Tone = 'success' | 'warning' | 'danger' | 'neutral'
@@ -192,12 +193,6 @@ const PROJECT_COLUMNS = [
   { key: 'bot', label: 'Dev bot', hideBelow: 'md' as const }
 ]
 
-function nextText(step: NextStep): { title: string; description: string } {
-  if (step.kind === 'adopt-dev-bot') return { title: `Dev bot: ${step.bot}`, description: 'Adopt the existing bot for this project.' }
-  if (step.kind === 'propose-dev-bot') return { title: `Propose dev bot ${step.name}`, description: 'A Create bot card the owner presses.' }
-  return { title: `Propose the shared ${step.name} bot`, description: 'Once, for every project.' }
-}
-
 function SetUpForm() {
   const found = read(probe)
   const working = read(busy)
@@ -313,22 +308,30 @@ function NextCard() {
   const done = read(saved)
   if (!done) return null
   return (
-    <Card title="Next: bots for this project" description="Not built yet: Create bot cards come in a later piece. Nothing is created now.">
+    <Card title="Next: bots for this project" description="A plugin cannot create bots or change one. Each step is text to send to a bot; nothing happens until you do.">
       <Stack gap="sm">
         {done.notes.map((note) => (
           <Text key={note} size="sm">
             {note}
           </Text>
         ))}
-        <List label="Next steps">
-          {done.next.map((step) => {
-            const text = nextText(step)
-            return <ListItem key={step.kind} icon="bot" title={text.title} description={text.description} />
-          })}
-        </List>
-        <Button variant="ghost" disabled tooltip="Comes with the Create bot cards (pieces B and C)">
-          Propose dev bot / pr-merge bot
-        </Button>
+        {done.next.map((step) => {
+          const guide = nextStepGuide(step, done.repo)
+          return (
+            <Stack key={step.kind} gap="xs">
+              <Heading level={3}>{guide.title}</Heading>
+              <Text size="sm" muted>
+                {guide.description}
+              </Text>
+              {guide.lines.map((line) => (
+                <Stack key={line.where} gap="xs">
+                  <Text size="sm">{line.where}</Text>
+                  {line.text ? <Code block>{line.text}</Code> : null}
+                </Stack>
+              ))}
+            </Stack>
+          )
+        })}
       </Stack>
     </Card>
   )

@@ -1,4 +1,4 @@
-// `node cli/lib/cli/src/claim-step.js <check|take|renew|release|handover> --repo o/r --pr N
+// `node cli/lib/cli/src/claim-step.js <check|take|renew|release|handover|unpark> --repo o/r --pr N
 //    [--holder ID] [--to ID] [--lease-minutes M]`
 // The claim operations a bot runs from a shell (docs/CLAIM.md, docs/HANDOFF.md), printed as JSON.
 // The holder is --holder, else LOOMWRIGHT_CLAIM_HOLDER. Exit 0 on success, 1 on a refusal, 2 on

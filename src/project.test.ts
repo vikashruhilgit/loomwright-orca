@@ -7,6 +7,7 @@ import {
   draftProblems,
   effectiveRule,
   isRepo,
+  nextStepGuide,
   nextSteps,
   parseBotList,
   parseProtection,
@@ -195,4 +196,21 @@ test('next steps: adopt or propose a dev bot, and pr-merge once', () => {
   ])
   assert.deepEqual(nextSteps({ ...project, devBot: 'studio-dev' }, ['studio-dev', 'pr-merge']), [{ kind: 'adopt-dev-bot', bot: 'studio-dev' }])
   assert.deepEqual(nextSteps(project, null), [{ kind: 'propose-dev-bot', name: 'studio-sandbox-dev' }])
+})
+
+test('next step guides: exact text to send, bot creation only as an orca bot create --offer card', () => {
+  const repo = 'vikashruhilgit/studio-sandbox'
+  const adopt = nextStepGuide({ kind: 'adopt-dev-bot', bot: 'studio-dev' }, repo)
+  assert.equal(adopt.title, 'Give studio-dev the loomwright-handoff skill')
+  assert.match(adopt.lines[0].text!, /^Install the loomwright-handoff skill: run `bash <checkout>\/skills\/loomwright-handoff\/install\.sh studio-dev`/)
+  assert.match(adopt.lines[0].text!, /every PR you open on vikashruhilgit\/studio-sandbox/)
+
+  const create = nextStepGuide({ kind: 'propose-dev-bot', name: 'studio-sandbox-dev' }, repo)
+  assert.equal(create.lines[0].text, 'orca bot create --offer --name studio-sandbox-dev --purpose "I develop vikashruhilgit/studio-sandbox in child worktrees, take the PR claim on each PR I open, and hand ready PRs to pr-merge with the loomwright-handoff skill."')
+  assert.match(create.lines[1].text!, /install\.sh studio-sandbox-dev/)
+  assert.match(create.lines[0].where, /in its chat/)
+
+  const merge = nextStepGuide({ kind: 'propose-pr-merge-bot', name: 'pr-merge' }, repo)
+  assert.match(merge.lines[0].text!, /^orca bot create --offer --name pr-merge --purpose "[^"]+"$/)
+  assert.match(merge.lines[1].where, /docs\/bots\/pr-merge\.md/)
 })
