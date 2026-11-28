@@ -14,8 +14,8 @@ concurrency:
 
 env:
   # The Orca CLI is not published on its own. The Linux .deb ships the same CLI the desktop app
-  # runs (`app.asar.unpacked/out/cli/index.js`) with the plugin typings and test runtime beside
-  # it; it runs under plain Node. Pinned version and checksum: bump both together.
+  # runs (`resources/app.asar.unpacked/out/cli/index.js`) with the plugin typings, test runtime
+  # and its node_modules beside it; it runs under plain Node. Pinned version and checksum: bump both together.
   ORCA_VERSION: 1.4.280
   ORCA_DEB_SHA256: 1deb6f50cb59a40bb328e0c7502fc7f36c936be6aea3934c976bab175d56c6ea
 
@@ -35,7 +35,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/orca
-          key: orca-cli-${{ env.ORCA_VERSION }}-${{ env.ORCA_DEB_SHA256 }}
+          key: orca-cli-v2-${{ env.ORCA_VERSION }}-${{ env.ORCA_DEB_SHA256 }}
 
       - name: Fetch Orca CLI
         if: steps.orca-cache.outputs.cache-hit != 'true'
@@ -47,22 +47,22 @@ jobs:
           echo "${ORCA_DEB_SHA256}  $RUNNER_TEMP/$deb" | sha256sum -c -
           mkdir -p "$RUNNER_TEMP/deb" ~/orca
           dpkg-deb -x "$RUNNER_TEMP/$deb" "$RUNNER_TEMP/deb"
-          cp -R "$RUNNER_TEMP/deb/opt/Orca/resources/app.asar.unpacked" ~/orca/
-          cp -R "$RUNNER_TEMP/deb/opt/Orca/resources/plugins" ~/orca/ 2>/dev/null || true
+          # The CLI's dependencies (zod, ...) sit in resources/node_modules beside app.asar.unpacked.
+          cp -R "$RUNNER_TEMP/deb/opt/Orca/resources" ~/orca/resources
 
       - name: orca plugin types
-        run: node ~/orca/app.asar.unpacked/out/cli/index.js plugin types .
+        run: node ~/orca/resources/app.asar.unpacked/out/cli/index.js plugin types .
 
       - name: orca plugin validate
-        run: node ~/orca/app.asar.unpacked/out/cli/index.js plugin validate .
+        run: node ~/orca/resources/app.asar.unpacked/out/cli/index.js plugin validate .
 
       - name: orca plugin check
-        run: node ~/orca/app.asar.unpacked/out/cli/index.js plugin check .
+        run: node ~/orca/resources/app.asar.unpacked/out/cli/index.js plugin check .
 
       - name: orca plugin test (unit; live/ skips without LOOMWRIGHT_LIVE_PR)
         env:
           LOOMWRIGHT_LIVE_PR: ''
-        run: node ~/orca/app.asar.unpacked/out/cli/index.js plugin test .
+        run: node ~/orca/resources/app.asar.unpacked/out/cli/index.js plugin test .
 
       - name: tsc
         run: npx --yes -p typescript@5.6.3 tsc -p .

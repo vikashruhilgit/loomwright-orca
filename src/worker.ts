@@ -30,7 +30,7 @@ import {
   repoOfPath,
   type LabeledPr
 } from './gh'
-import { decide, type CommandContext, type IndexedClaim } from './guard'
+import { decide, findWrites, type CommandContext, type IndexedClaim } from './guard'
 import type { ClaimList, ClaimRow } from './protocol'
 
 /** What the worker reaches outside Orca; tests pass a fake. */
@@ -281,9 +281,17 @@ export function activateWith(orca: OrcaWorkerApi, deps: WorkerDeps): () => void 
     const command =
       input && typeof input === 'object' && !Array.isArray(input) ? input.command : undefined
     if (typeof command !== 'string') return undefined
+    const byId = workspaces.find((w) => w.id === event.workspaceId)
     const workspace =
-      workspaces.find((w) => w.id === event.workspaceId) ??
-      workspaces.find((w) => w.id === terminalWorkspace.get(event.terminalId ?? ''))
+      byId ?? workspaces.find((w) => w.id === terminalWorkspace.get(event.terminalId ?? ''))
+    if (findWrites(command).length > 0) {
+      // Which id the hook carries, and whether workspace.list knows it: see docs/CLAIM.md.
+      orca.log(
+        `agent.tool.before write: workspaceId=${event.workspaceId ?? 'null'} terminalId=${event.terminalId ?? 'none'} ` +
+          `matched=${byId ? 'workspace.list id' : workspace ? 'terminal map' : 'none'} repo=${workspace?.repo ?? 'unknown'} ` +
+          `branch=${workspace?.branch ?? 'unknown'}`
+      )
+    }
     return guard(command, contextOf(workspace))
   })
 

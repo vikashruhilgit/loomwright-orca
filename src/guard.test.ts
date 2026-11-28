@@ -117,6 +117,25 @@ test('never blocks the claim protocol itself', () => {
   assert.equal(decide(input(line)), null)
 })
 
+test('a cd or -C outside every workspace is unknown, not the agent\'s own workspace', () => {
+  // The agent's workspace is acme/widgets on feat/x; the push happens in an unknown clone.
+  const elsewhere = input('cd /tmp/clone && git push origin feat/x', {
+    context: { repo: 'acme/other', branch: 'main', path: '/w/other' }
+  })
+  assert.ok(decide(elsewhere), 'branch matched across watched repos')
+  assert.ok(decide(input('git -C /tmp/clone push origin feat/x', { context: { repo: 'acme/other', branch: 'main', path: '/w/other' } })))
+  // A relative cd stays inside the agent's workspace.
+  assert.equal(decide(input('cd sub && git push origin feat/x', { context: { repo: 'acme/other', branch: 'main', path: '/w/other' } })), null)
+})
+
+test('a GitHub URL remote names the repo for git push', () => {
+  const [push] = findWrites('git push https://github.com/acme/widgets.git feat/x')
+  assert.equal(push.repo, 'acme/widgets')
+  assert.equal(findWrites('git push git@github.com:acme/widgets.git HEAD:feat/x')[0].repo, 'acme/widgets')
+  assert.ok(decide(input('git push https://github.com/acme/widgets.git feat/x', { context: { repo: null, branch: null, path: null } })))
+  assert.equal(decide(input('git push https://github.com/acme/other.git feat/x')), null)
+})
+
 test('an unknown repo matches the PR number in any watched repo', () => {
   const decision = decide(input('gh pr merge 42', { context: { repo: null, branch: null, path: null } }))
   assert.ok(decision)

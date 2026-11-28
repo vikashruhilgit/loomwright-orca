@@ -159,7 +159,10 @@ function parseGitPush(args: string[]): Omit<WriteTarget, 'cwd' | 'declaredHolder
   let dst = refspec ?? ''
   if (dst.includes(':')) dst = dst.slice(dst.indexOf(':') + 1)
   dst = dst.replace(/^\+/, '').replace(/^refs\/heads\//, '')
-  return { tool: 'git push', repo: null, pr: null, branch: dst === '' || dst === 'HEAD' ? null : dst }
+  // A GitHub URL as the remote names the repo; a remote name (`origin`) is the cwd's repo.
+  const url = /github\.com[:/]([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/.exec(positional[0] ?? '')
+  const repo = url ? `${url[1]}/${url[2]}` : null
+  return { tool: 'git push', repo, pr: null, branch: dst === '' || dst === 'HEAD' ? null : dst }
 }
 
 /** Every PR write the command line would make, in order. */
@@ -229,6 +232,18 @@ export type GuardInput = {
 
 export type GuardDecision = { deny: string; target: WriteTarget; claim: IndexedClaim } | null
 
+const UNKNOWN: CommandContext = { repo: null, branch: null, path: null }
+
+/** `cd <dir>` / `git -C <dir>`: the workspace holding that dir. A dir outside every known
+ *  workspace is unknown (never the agent's own workspace), so it matches claims in any repo. */
+function contextForCwd(input: GuardInput, cwd: string): CommandContext {
+  const absolute =
+    cwd.startsWith('/') || /^[A-Za-z]:[\\/]/.test(cwd) || cwd.startsWith('~') || !input.context.path
+      ? cwd
+      : `${input.context.path.replace(/\/$/, '')}/${cwd}`
+  return input.contextOfPath(absolute) ?? UNKNOWN
+}
+
 /** The first write that a live claim held by someone else refuses, or null to let it run. */
 export function decide(input: GuardInput): GuardDecision {
   // The claim protocol's own writes (take / renew a marker) must never be blocked by the guard.
@@ -236,7 +251,7 @@ export function decide(input: GuardInput): GuardDecision {
   const live = input.claims.filter((entry) => isLive(entry.claim, input.now))
   if (live.length === 0) return null
   for (const target of findWrites(input.line)) {
-    const context = (target.cwd && input.contextOfPath(target.cwd)) || input.context
+    const context = target.cwd ? contextForCwd(input, target.cwd) : input.context
     const repo = target.repo ?? context.repo
     const branch = target.pr === null ? (target.branch ?? context.branch) : null
     if (target.pr === null && !branch) continue
