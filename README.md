@@ -12,6 +12,7 @@ so Loomwright can honour it without Orca. The contract is [docs/CLAIM.md](docs/C
 | `src/worker.ts` | `claim.*` requests for the panel, the `agent.tool.before` / `terminal.send` guard, background claim index. |
 | `src/protocol.ts` | The panel ↔ worker request contract. |
 | `src/panel.tsx` | Claims on the focused repo's PRs; take / check / release by PR number. |
+| `hooks/claim-guard/` | The same guard as a Claude Code `PreToolUse` hook, for sessions Orca's plugin hooks do not reach (chat / structured workers, bots). [README](hooks/claim-guard/README.md). |
 
 Requests (also callable as `orca plugin dev request . <name> --data '<json>'`):
 `claim.take {repo, pr, holder?, kind?, leaseMinutes?}`, `claim.renew {repo, pr, holder?, leaseMinutes?}`,
@@ -28,4 +29,5 @@ orca plugin check .
 orca plugin test .                                   # unit tests; the live test skips
 LOOMWRIGHT_LIVE_PR=<n> orca plugin test .            # + live round-trip on vikashruhilgit/studio-sandbox#<n>
 npx -p typescript@5.6.3 tsc -p .                     # types, after `orca plugin types .`
+hooks/claim-guard/build.sh                           # rebuild the hook's lib/ after changing src/ (CI checks it)
 ```

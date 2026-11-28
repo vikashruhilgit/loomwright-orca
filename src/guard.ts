@@ -237,11 +237,16 @@ const UNKNOWN: CommandContext = { repo: null, branch: null, path: null }
 /** `cd <dir>` / `git -C <dir>`: the workspace holding that dir. A dir outside every known
  *  workspace is unknown (never the agent's own workspace), so it matches claims in any repo. */
 function contextForCwd(input: GuardInput, cwd: string): CommandContext {
-  const absolute =
-    cwd.startsWith('/') || /^[A-Za-z]:[\\/]/.test(cwd) || cwd.startsWith('~') || !input.context.path
-      ? cwd
-      : `${input.context.path.replace(/\/$/, '')}/${cwd}`
-  return input.contextOfPath(absolute) ?? UNKNOWN
+  return input.contextOfPath(resolveCwd(cwd, input.context.path)) ?? UNKNOWN
+}
+
+/** The path `decide` looks a `cd <dir>` / `git -C <dir>` up by: relative dirs join the command's
+ *  own path; absolute, `~` and drive paths stay as written. Exported so the Claude Code hook can
+ *  resolve exactly the paths `decide` will ask `contextOfPath` for. */
+export function resolveCwd(cwd: string, basePath: string | null): string {
+  return cwd.startsWith('/') || /^[A-Za-z]:[\\/]/.test(cwd) || cwd.startsWith('~') || !basePath
+    ? cwd
+    : `${basePath.replace(/\/$/, '')}/${cwd}`
 }
 
 /** The first write that a live claim held by someone else refuses, or null to let it run. */

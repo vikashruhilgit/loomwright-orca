@@ -1,0 +1,16 @@
+{
+  "//": "Compiles the Claude Code hook (and the src/ modules it shares with the Orca worker) to CommonJS in lib/, which is committed so the hook runs on plain node with no build step. CI rebuilds and fails on any difference: see build.sh.",
+  "compilerOptions": {
+    "strict": true,
+    "target": "ES2022",
+    "lib": ["ES2022"],
+    "module": "commonjs",
+    "moduleResolution": "node10",
+    "rootDir": "../..",
+    "outDir": "lib",
+    "types": [],
+    "newLine": "lf",
+    "skipLibCheck": true
+  },
+  "files": ["src/main.ts", "src/settings-cli.ts", "../../src/node-shim.d.ts", "src/node-shim.d.ts"]
+}

@@ -66,3 +66,6 @@ jobs:
 
       - name: tsc
         run: npx --yes -p typescript@5.6.3 tsc -p .
+
+      - name: claim-guard hook lib matches its sources (no drift from src/guard.ts)
+        run: bash hooks/claim-guard/build.sh --check

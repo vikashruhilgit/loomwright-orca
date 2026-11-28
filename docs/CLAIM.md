@@ -119,8 +119,9 @@ Limits, stated plainly:
 - Agents on SSH/WSL hosts are not hooked by Orca yet; other agents than Claude Code only report
   tool calls, so their Bash calls cannot be refused (their `terminal.send` input still can).
 - Only agents in Orca **terminals** are hooked. An Orca chat / structured worker session
-  (`ORCA_STRUCTURED_SESSION=1`) runs its tools outside `agent.tool.before`, so its commands are
-  not refused (seen in the real-Orca run: a chat worker's `gh pr comment` went through).
+  (`ORCA_STRUCTURED_SESSION=1`), bots included, fires no plugin hook (probed: only
+  `agent.status.changed`), so the plugin cannot refuse its commands. The Claude Code hook below
+  covers those sessions, and the Orca-side fix is drafted in [orca-request.md](orca-request.md).
 - Repos opened only in the panel are watched until the worker restarts; the repos of this
   machine's local worktrees are always watched.
 
@@ -131,6 +132,15 @@ claim was live, and both went through after release; `orca terminal send` of the
 refused with `terminal.send denied by plugin local.loomwright-orca: …`. The hook's `workspaceId`
 is Orca's worktree id `<repoId>::<path>`, not a `workspace.list` id; the worker matches it by
 path.
+
+## Enforcement in any Claude Code session
+
+[`hooks/claim-guard`](../hooks/claim-guard/README.md) is a Claude Code `PreToolUse` hook on `Bash`
+that applies the same rules (it runs `src/guard.ts`, compiled) in every Claude Code session it is
+installed for, Orca structured sessions and bots included. It reads claims from GitHub itself,
+reusing them for at most 15 s. It **fails closed**: a PR write whose claims cannot be read is
+refused. A session names itself with `LOOMWRIGHT_CLAIM_HOLDER` in its environment, or the
+command declares it with the env prefix above.
 
 ## Live test
 
