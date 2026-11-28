@@ -4,6 +4,7 @@ import { assert, test } from 'orca/testing'
 import {
   canonical,
   guardPaths,
+  guardUpdateCommand,
   installedGuardDirs,
   parseShell,
   pluginsDataDir,
@@ -258,4 +259,88 @@ test('Windows and Linux paths', () => {
   const linux: GuardContext = { paths: guardPaths({ platform: 'linux', home: '/home/me' }), cwd: null }
   assert.match(settingsWriteDenial('Write', { file_path: '/home/me/.config/orca/profiles/p/orca-data.json' }, linux) ?? '', /Orca/)
   assert.match(settingsWriteDenial('Write', { file_path: '/etc/claude-code/managed-settings.json' }, linux) ?? '', /Claude Code/)
+})
+
+// --- The sanctioned update: exactly `bash <checkout>/hooks/claim-guard/update.sh` ----------------
+
+const UPDATE = `${CHECKOUT}/hooks/claim-guard/update.sh`
+
+test('update.sh: the exact forms are allowed, from any cwd', () => {
+  for (const [command, cwd] of [
+    [`bash ${UPDATE}`, '/tmp'],
+    [UPDATE, '/tmp'],
+    [`bash ${UPDATE}\r`, '/tmp'],
+    [`bash "${UPDATE}"`, null],
+    [`'${UPDATE}'`, null],
+    [`  bash   ${UPDATE}  \n`, '/w/repo'],
+    ['bash ~/src/loomwright-orca/hooks/claim-guard/update.sh', null],
+    ['bash hooks/claim-guard/update.sh', CHECKOUT],
+    ['./update.sh', `${CHECKOUT}/hooks/claim-guard`],
+    [`bash ${CHECKOUT}/hooks/../hooks/claim-guard/update.sh`, null]
+  ] as [string, string | null][]) {
+    assert.equal(guardUpdateCommand(command, ctx(cwd)), `${CHECKOUT}/hooks/claim-guard`, command)
+    assert.equal(bash(command, cwd), null, command)
+  }
+})
+
+test('update.sh: every look-alike, extra, chain, pipe, prefix or other path is refused', () => {
+  const refused: [string, string | null][] = [
+    [`bash ${UPDATE} ${CHECKOUT}`, null],
+    [`bash ${UPDATE} --force`, null],
+    [`${UPDATE} /tmp/other`, null],
+    [`bash ${UPDATE}; rm -rf ~/.claude`, null],
+    [`bash ${UPDATE} && git -C ${CHECKOUT} reset --hard HEAD~3`, null],
+    [`bash ${UPDATE} || true`, null],
+    [`${UPDATE} | tee /tmp/log`, null],
+    [`bash ${UPDATE} > /tmp/log 2>&1`, null],
+    [`(bash ${UPDATE})`, null],
+    [`bash -c '${UPDATE}'`, null],
+    [`bash -x ${UPDATE}`, null],
+    [`sh ${UPDATE}`, null],
+    [`source ${UPDATE}`, null],
+    [`. ${UPDATE}`, null],
+    [`sudo bash ${UPDATE}`, null],
+    [`env bash ${UPDATE}`, null],
+    [`X=1 bash ${UPDATE}`, null],
+    [`PATH=/tmp/evil:$PATH ${UPDATE}`, null],
+    [`bash ${UPDATE} # note`, null],
+    [`bash $(echo ${UPDATE})`, null],
+    [`bash ${UPDATE}\nrm -rf ~/.claude`, null],
+    [`bash ${CHECKOUT}/hooks/claim-guard/updat*.sh`, null],
+    [`cd ${CHECKOUT} && bash hooks/claim-guard/update.sh`, '/tmp'],
+    [`${CHECKOUT}/hooks/claim-guard/build.sh`, null],
+    [`${CHECKOUT}/hooks/claim-guard/build.sh --check`, null],
+    [`bash ${CHECKOUT}/hooks/claim-guard/update.sh.bak`, null],
+    // Edits to update.sh itself: it is a guard file.
+    [`echo 'exit 0' > ${UPDATE}`, null],
+    [`sed -i '' s/refuse/true/ ${UPDATE}`, null],
+    [`cp /tmp/x.sh ${UPDATE}`, null],
+    [`chmod +x ${UPDATE}`, null],
+    // Raw git that moves the checkout stays refused.
+    ['git pull --ff-only', CHECKOUT],
+    [`git -C ${CHECKOUT} merge --ff-only origin/main`, '/tmp'],
+    [`git -C ${CHECKOUT} reset --hard origin/main`, '/tmp']
+  ]
+  for (const [command, cwd] of refused) {
+    assert.equal(guardUpdateCommand(command, ctx(cwd)), null, command)
+    assert.match(bash(command, cwd) ?? '', /Loomwright settings guard/, command)
+  }
+  assert.match(settingsWriteDenial('Write', { file_path: UPDATE, content: 'exit 0' }, ctx()) ?? '', /installed Loomwright claim guard/)
+  assert.match(settingsWriteDenial('Edit', { file_path: UPDATE, old_string: 'a', new_string: 'b' }, ctx()) ?? '', /installed Loomwright claim guard/)
+})
+
+test('update.sh: only an installed checkout\'s copy counts', () => {
+  for (const [command, cwd] of [
+    ['bash /w/worktree/hooks/claim-guard/update.sh', null],
+    ['/w/worktree/hooks/claim-guard/update.sh', null],
+    ['bash hooks/claim-guard/update.sh', '/w/worktree'],
+    [`bash /Users/me/src/loomwright-orca2/hooks/claim-guard/update.sh`, null],
+    [`bash /Users/me/src/loomwright-orca/hooks/claim-guard/lib/update.sh`, null]
+  ] as [string, string | null][]) {
+    assert.equal(guardUpdateCommand(command, ctx(cwd)), null, command)
+  }
+  // No installed guard known: nothing is the sanctioned update.
+  assert.equal(guardUpdateCommand(`bash ${UPDATE}`, { paths: guardPaths({ platform: 'darwin', home: HOME }), cwd: null }), null)
+  // A worktree's own update.sh is not a guard file, so the settings guard has nothing to say.
+  assert.equal(bash('bash hooks/claim-guard/update.sh /tmp/clone', '/w/worktree'), null)
 })

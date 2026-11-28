@@ -106,7 +106,7 @@ These are read-only to agents in every repo, decided from the tool call alone wi
 | Claude Code settings | `~/.claude/settings.json`, `~/.claude/settings.local.json`, **any** `.claude/settings*.json` (every project's), the managed-settings folder (`/Library/Application Support/ClaudeCode`, `/etc/claude-code`) |
 | Orca's settings | `<Orca data>/profiles/` (holds Orca's live settings: the `settings` document in `profiles/<id>/profile-state.db`, SQLite, plus the pre-migration `orca-data.json`; read on this Mac 2026-11-28), `<Orca data>/orca-profile-index.json(.bak)`, `<Orca data>/plugins-data/plugin-kill-list.json`, `<Orca data>/plugins/plugins.lock.json`, Orca's agent-hook scripts `~/.orca/agent-hooks/` and `<Orca data>/agent-hooks/` (they carry `agent.tool.before` to this plugin) |
 | The plugin's store | `<Orca data>/plugins-data/[<source>.]loomwright-orca/` (projects, push approvals, the handoff log), matched by name under any root |
-| The installed guard | `<checkout>/hooks/claim-guard/` of every checkout a `# loomwright-claim-guard` entry in `~/.claude/settings.json` runs, plus the hook's own checkout, and git commands that rewrite such a checkout (`git pull/checkout/reset/stash/merge/rebase/…` in it) |
+| The installed guard | `<checkout>/hooks/claim-guard/` of every checkout a `# loomwright-claim-guard` entry in `~/.claude/settings.json` runs, plus the hook's own checkout (`update.sh` and its `updates.log` included), git commands that rewrite such a checkout (`git pull/checkout/reset/stash/merge/rebase/…` in it), and running its scripts any way but one. **The one exception:** exactly `bash <checkout>/hooks/claim-guard/update.sh` ([Updating the installed guard](#updating-the-installed-guard)) |
 
 `<Orca data>` is `~/Library/Application Support/orca`. Matching ignores case (APFS and NTFS do), expands
 `~` and `$HOME`, resolves paths relative to the cwd (and to any `cd` earlier in the same line), and
@@ -157,8 +157,82 @@ The scripts cannot tell an owner from an agent for certain. What they do:
 
 An agent that unsets `CLAUDECODE` **and** hides the call inside another script gets past both. So:
 **the owner runs install and uninstall from a plain terminal, outside Claude Code.** Updating the
-checkout the hook runs from (`git pull` there) is refused for agents too; the owner does it from a
-plain terminal.
+checkout the hook runs from is the one exception, below.
+
+## Updating the installed guard
+
+The hook runs from a checkout (`node <checkout>/hooks/claim-guard/lib/…/main.js`), and the guard
+refuses agents' git commands in that checkout. Without a sanctioned path, every update would need
+the owner at a plain terminal. So agents may update it, but only to code that already went through
+a merged, CI-green PR on `origin/main`, and only one way. The entry in `~/.claude/settings.json`
+does not change. It names the checkout's `lib/`, and the update moves what is in that folder.
+
+**The allow rule** (`guardUpdateCommand` in `src/settings-guard.ts`, used by the hook and the Orca
+worker alike). The whole tool call must be exactly one of these:
+
+```sh
+bash <checkout>/hooks/claim-guard/update.sh
+<checkout>/hooks/claim-guard/update.sh
+```
+
+Here `<checkout>/hooks/claim-guard` must be an installed guard folder. The path may be quoted,
+start with `~`, be relative to the cwd, or contain `.` or `..`, because it is compared in canonical
+form. Any other text is a different command, and the usual rules apply to it. Those rules refuse
+running an installed guard's scripts, so all of these are refused:
+
+- an argument (`update.sh <checkout>`, `--force`);
+- an env prefix (`X=1 bash …`, `env bash …`) or a wrapper (`sudo`, `bash -x`, `sh`, `source`);
+- a redirect, a pipe or a chain (`;`, `&&`, `||`, `|`, a newline);
+- a subshell, `$(…)`, a variable, a glob, a comment, or a `cd <checkout> && …` first;
+- another checkout's `update.sh`, and every other script in the folder (`build.sh`).
+
+Raw `git pull/merge/reset/…` in the checkout stays refused. So does any edit to `update.sh`, which
+is a guard file like the rest of `hooks/claim-guard/`.
+
+**What `update.sh` does**, in order. It refuses at the first step that fails, and changes nothing:
+
+1. It checks the checkout. It must be on `main`, with no tracked changes and no untracked files
+   under `hooks/`. Its `remote.origin.url`, as written, must be
+   `github.com/vikashruhilgit/loomwright-orca` (https, `git@` or `ssh://`). Otherwise exit 2.
+2. It runs `git fetch origin main`. The fetched commit must be the one GitHub's API says `main` is
+   (`gh api repos/…/git/ref/heads/main`), so an `insteadOf` rewrite or a stale fetch cannot bring
+   in another commit. Moving to it must be a fast-forward. Otherwise exit 2 (not a fast-forward)
+   or 75 (main moved: try later).
+3. It reads the commit's checks on GitHub. Every check run must be `completed` with `success`, and
+   every commit status must be `success`, with at least one check in all. Pending or missing checks
+   get exit 75, "try later". Any other conclusion gets exit 2, `skipped` and `cancelled` included.
+4. It runs `git merge --ff-only <sha>`, then `build.sh --check` at that commit, so `lib/` must match
+   its sources. The check runs in a scratch worktree, so the live `lib/` never disappears under a
+   running hook. If either step fails, it runs `git reset --hard <old sha>` and exits 1.
+5. It logs one line per applied update or rollback to `<checkout>/hooks/claim-guard/updates.log`.
+   The file is git-ignored, and it is inside the folder the guard protects. The line has the time
+   (UTC), the old and new SHA, and who ran it: `$USER@host`, plus `holder=$LOOMWRIGHT_CLAIM_HOLDER`
+   when that is set and `(Claude Code)` under `CLAUDECODE=1`.
+
+It runs git with `core.hooksPath=/dev/null`, so a planted `.git/hooks/post-merge` does not run. It
+takes a lock in the checkout's git dir, so only one update runs at a time. Its body is a function
+that bash parses in full before running, so the fast-forward rewriting `update.sh` cannot change
+the script while it runs.
+
+**Bootstrap:** the checkout installed today predates `update.sh`. After this lands, the owner runs
+`git pull` there once from a plain terminal. Agents can update it from then on.
+
+**The honest limit.** This moves the trust boundary from the owner's terminal to
+`loomwright-orca`'s `main` branch. **Anyone who can merge to loomwright-orca `main` can change the
+guard**, and the next `update.sh` installs that change on this machine. Branch protection (one
+approving review, required check `ci`) is what stands between an agent's PR and the guard. So
+**set loomwright-orca itself up as a project** in the Projects panel. Then its merges go only
+through `pr-merge` (rule 1), and nothing pushes to its `main` (rule 2a). Also not covered:
+
+- `update.sh` checks GitHub's view of `main` and of its checks, not the review before the merge.
+  An admin merge past red checks is caught only when GitHub records those checks on the merged
+  commit.
+- The checkout's `.git` (its config, `info/attributes`, filters) is not a protected path. A
+  worktree's `git config` writes the shared config, so a session set on it could plant a filter
+  that runs during the fast-forward. As everywhere else here, this guards against accidents, not a
+  determined session.
+- A `gh` earlier on `PATH` than the real one answers the checks. The allowed command takes no env
+  prefix, but the guard does not inspect a session whose environment was changed before it started.
 
 ## Order of decisions
 

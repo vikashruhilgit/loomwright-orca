@@ -107,9 +107,30 @@ command names that checkout's `lib/`.
 uninstall refuse to change the real user settings (exit 3); `--dry-run` and `--settings <other file>`
 still work. The hook refuses an agent's call to them, edits to `hooks/claim-guard/` of the installed
 checkout, and git commands that rewrite that checkout. Neither proves who is typing
-([GUARD.md](../../docs/GUARD.md#owner-or-agent-the-install--uninstall-scripts)). Updating the hook
-means updating that checkout (`git pull` there) from a plain terminal; the entry in
-`settings.json` does not change.
+([GUARD.md](../../docs/GUARD.md#owner-or-agent-the-install--uninstall-scripts)).
+
+## Update
+
+```sh
+bash <checkout>/hooks/claim-guard/update.sh
+```
+
+This updates the checkout the hook runs from to `origin/main`. It is the one command the guard lets
+an agent run there, and only exactly as written above: no arguments, prefixes, pipes or chains. It
+refuses unless all of these hold:
+
+- the checkout is on a clean `main`, with origin `github.com/vikashruhilgit/loomwright-orca`;
+- the move is a fast-forward to the commit GitHub says `main` is;
+- every check on that commit is green. Pending checks get exit 75, "try later".
+
+After `git merge --ff-only` it runs `build.sh --check` in a scratch worktree, and resets back to
+the old commit if that fails. Each update or rollback is logged to `hooks/claim-guard/updates.log`.
+The `settings.json` entry does not change. A checkout installed before `update.sh` existed needs
+one `git pull` by the owner first.
+
+The limit: anyone who can merge to loomwright-orca `main` can change the guard. So set
+loomwright-orca up as a project, so that its merges go only through `pr-merge`. Details are in
+[GUARD.md](../../docs/GUARD.md#updating-the-installed-guard).
 
 ## Other environment
 

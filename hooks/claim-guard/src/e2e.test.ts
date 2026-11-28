@@ -248,3 +248,17 @@ test('install.sh refuses the real user settings inside Claude Code (CLAUDECODE=1
     t.done()
   }
 })
+
+test("compiled hook: exactly `bash <own checkout>/hooks/claim-guard/update.sh` is allowed, with an argument it is refused", () => {
+  const update = `${ROOT}/hooks/claim-guard/update.sh`
+  for (const command of [`bash ${update}`, update]) {
+    const run = hook(command)
+    assert.equal(run.status, 0, run.stderr)
+    assert.equal(run.stdout, '', command)
+  }
+  for (const command of [`bash ${update} ${ROOT}`, `bash ${update} && echo done`, `${ROOT}/hooks/claim-guard/build.sh`]) {
+    const run = hook(command)
+    const out = JSON.parse(run.stdout || '{}') as { hookSpecificOutput?: Record<string, string> }
+    assert.equal(out.hookSpecificOutput?.permissionDecision, 'deny', command)
+  }
+})

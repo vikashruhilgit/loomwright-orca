@@ -18,7 +18,7 @@ declare module 'node:child_process' {
   export function spawnSync(
     command: string,
     args: readonly string[],
-    options: { input?: string; env?: Record<string, string | undefined>; encoding: 'utf8'; timeout?: number }
+    options: { input?: string; env?: Record<string, string | undefined>; encoding: 'utf8'; timeout?: number; cwd?: string }
   ): { status: number | null; stdout: string; stderr: string; error?: Error }
 }
 declare module 'node:fs' {
