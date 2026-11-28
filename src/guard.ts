@@ -228,6 +228,10 @@ export type GuardInput = {
   /** This Orca's own holder id: its agents may write to PRs it holds. */
   localHolder: string
   now: number
+  /** Optional: writes whose resolved repo (null when unknown) this returns false for are let
+   *  through without matching any claim. The Claude Code hook scopes itself to its owners with
+   *  it; the Orca worker leaves it out and guards every repo it watches. */
+  inScope?: (repo: string | null) => boolean
 }
 
 export type GuardDecision = { deny: string; target: WriteTarget; claim: IndexedClaim } | null
@@ -237,11 +241,16 @@ const UNKNOWN: CommandContext = { repo: null, branch: null, path: null }
 /** `cd <dir>` / `git -C <dir>`: the workspace holding that dir. A dir outside every known
  *  workspace is unknown (never the agent's own workspace), so it matches claims in any repo. */
 function contextForCwd(input: GuardInput, cwd: string): CommandContext {
-  const absolute =
-    cwd.startsWith('/') || /^[A-Za-z]:[\\/]/.test(cwd) || cwd.startsWith('~') || !input.context.path
-      ? cwd
-      : `${input.context.path.replace(/\/$/, '')}/${cwd}`
-  return input.contextOfPath(absolute) ?? UNKNOWN
+  return input.contextOfPath(resolveCwd(cwd, input.context.path)) ?? UNKNOWN
+}
+
+/** The path `decide` looks a `cd <dir>` / `git -C <dir>` up by: relative dirs join the command's
+ *  own path; absolute, `~` and drive paths stay as written. Exported so the Claude Code hook can
+ *  resolve exactly the paths `decide` will ask `contextOfPath` for. */
+export function resolveCwd(cwd: string, basePath: string | null): string {
+  return cwd.startsWith('/') || /^[A-Za-z]:[\\/]/.test(cwd) || cwd.startsWith('~') || !basePath
+    ? cwd
+    : `${basePath.replace(/\/$/, '')}/${cwd}`
 }
 
 /** The first write that a live claim held by someone else refuses, or null to let it run. */
@@ -257,6 +266,7 @@ export function decide(input: GuardInput): GuardDecision {
     const repo = target.repo ?? context.repo
     const branch = target.pr === null ? (target.branch ?? context.branch) : null
     if (target.pr === null && !branch) continue
+    if (input.inScope && !input.inScope(repo)) continue
     // Unknown repo: match the PR number or branch in every repo the worker watches. That can
     // refuse a write to a same-numbered PR elsewhere; the reason names the repo it matched.
     const match = live.find(
