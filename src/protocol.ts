@@ -1,6 +1,7 @@
 // The panel <-> worker contract, declared once: src/panel.tsx and src/worker.ts both read it.
 // The same requests are what `orca plugin dev request . claim.take --data '{...}'` calls.
 import type { CheckResult, ClaimKind, ReleaseResult, RenewResult, TakeResult } from './claim'
+import type { PushApproval } from './policy'
 import type { BotRow, NextStep, ProjectDraft, ProjectSettings, RepoProbe } from './project'
 
 export type ClaimTarget = {
@@ -91,6 +92,12 @@ declare module 'orca' {
      *  the merge rule to `ask`. Refuses (ok: false) an unknown repo or missing base branch. */
     'project.save': { input: ProjectDraft; output: ProjectSaveResult }
     'project.remove': { input: { repo: string }; output: { removed: boolean } }
+    /** The owner's one-shot approval for the next agent push to `repo` (any branch, or `branch`),
+     *  valid for `minutes` (default 30, at most a day). Agents are refused this request. */
+    'project.approvePush': {
+      input: { repo: string; branch?: string | null; minutes?: number }
+      output: { ok: true; approval: PushApproval; file: string; askBeforePush: boolean } | { ok: false; reason: string }
+    }
     /** `orca bot list`, with which repos each bot serves. */
     'project.bots': { output: BotList }
   }

@@ -23,6 +23,8 @@ const storedProject = (over: Record<string, unknown> = {}) => ({
   loomwright: false,
   devBot: 'widgets-dev',
   askVia: 'orca-item',
+  mergers: [],
+  askBeforePush: false,
   protection: null,
   savedAt: '2026-11-28T12:00:00Z',
   ...over
@@ -116,6 +118,20 @@ test('--apply without the branch deletion the project turned off', async () => {
   claim('pr-merge')
   await mergeStep(args({ apply: true }), deps)
   assert.deepEqual(merges(w)[0].slice(5), ['--merge', '--match-head-commit', SHA])
+})
+
+test("--apply refuses a holder that is not pr-merge or one of the project's mergers, even holding the claim", async () => {
+  const dev = setup({ holder: 'widgets-dev' })
+  dev.claim('widgets-dev')
+  const a = await mergeStep(dev.args({ apply: true }), dev.deps)
+  assert.equal(a.applied?.merged === false && a.applied.refused, 'not-merger')
+  assert.match(a.applied?.merged === false ? a.applied.reason : '', /merges are for pr-merge/)
+  assert.deepEqual(merges(dev.w), [])
+
+  const listed = setup({ holder: 'loomwright@ci', project: { mergers: ['loomwright@ci'] } })
+  listed.claim('loomwright@ci')
+  const b = await mergeStep(listed.args({ apply: true }), listed.deps)
+  assert.equal(b.applied?.merged, true)
 })
 
 test('--apply refuses when someone else holds the claim, nobody does, or no holder is given', async () => {

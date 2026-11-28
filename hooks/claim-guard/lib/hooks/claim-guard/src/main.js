@@ -11,12 +11,60 @@ Object.defineProperty(exports, "__esModule", { value: true });
 //   LOOMWRIGHT_CLAIM_CACHE_DIR      where they are kept (default <tmpdir>/loomwright-claim-guard)
 //   LOOMWRIGHT_CLAIM_GUARD_LOG      append one line per PR-write decision to this file
 //   LOOMWRIGHT_CLAIM_GH             path to gh (default: gh on PATH, then Homebrew's)
+//   LOOMWRIGHT_GUARD_STORE          the plugin store file to read project policies from (tests;
+//                                   default: storage.json in Orca's plugins-data folder)
 const node_fs_1 = require("node:fs");
 const node_os_1 = require("node:os");
+const approvals_fs_1 = require("../../../src/approvals-fs");
 const gh_1 = require("../../../src/gh");
 const claim_1 = require("../../../src/claim");
 const guard_1 = require("../../../src/guard");
+const policy_1 = require("../../../src/policy");
+const settings_guard_1 = require("../../../src/settings-guard");
 const core_1 = require("./core");
+/** This hook's own `<checkout>/hooks/claim-guard` (main.js is `lib/hooks/claim-guard/src/main.js` in it). */
+function ownGuardDir() {
+    const at = __filename.replace(/\\/g, '/').lastIndexOf('/lib/hooks/claim-guard/src/');
+    return at > 0 ? __filename.replace(/\\/g, '/').slice(0, at) : null;
+}
+function storeFile(env, home) {
+    if (env.LOOMWRIGHT_GUARD_STORE)
+        return env.LOOMWRIGHT_GUARD_STORE;
+    const dataDir = (0, settings_guard_1.pluginsDataDir)((0, node_os_1.platform)(), home, env.APPDATA);
+    let entries = [];
+    try {
+        entries = (0, node_fs_1.readdirSync)(dataDir);
+    }
+    catch {
+        entries = [];
+    }
+    return `${(0, settings_guard_1.settingsStoreDir)(dataDir, entries, (dir) => (0, node_fs_1.existsSync)(`${dir}/storage.json`))}/storage.json`;
+}
+function readJson(file) {
+    try {
+        return JSON.parse((0, node_fs_1.readFileSync)(file, 'utf8'));
+    }
+    catch {
+        return null; // Missing or unreadable: no projects set up.
+    }
+}
+function resolveReal(path) {
+    try {
+        return (0, node_fs_1.realpathSync)(path);
+    }
+    catch {
+        // A file that does not exist yet: its folder may still be a link.
+        const at = path.lastIndexOf('/');
+        if (at <= 0)
+            return null;
+        try {
+            return `${(0, node_fs_1.realpathSync)(path.slice(0, at))}${path.slice(at)}`;
+        }
+        catch {
+            return null;
+        }
+    }
+}
 function fileCache(dir) {
     const file = (key) => `${dir}/${key.replace(/[^A-Za-z0-9._-]/g, '_')}.json`;
     return {
@@ -49,7 +97,31 @@ function realDeps(env) {
     const ttlMs = Number.isFinite(ttlSeconds) && ttlSeconds > 0 ? ttlSeconds * 1000 : 0;
     const store = fileCache(env.LOOMWRIGHT_CLAIM_CACHE_DIR || `${(0, node_os_1.tmpdir)()}/loomwright-claim-guard`);
     const holder = (env.LOOMWRIGHT_CLAIM_HOLDER ?? '').trim();
+    const home = (0, node_os_1.homedir)();
+    const storePath = storeFile(env, home);
+    const storeDir = storePath.replace(/[\\/][^\\/]*$/, '');
+    let userSettings = '';
+    try {
+        userSettings = (0, node_fs_1.readFileSync)(`${home}/.claude/settings.json`, 'utf8');
+    }
+    catch {
+        userSettings = '';
+    }
+    const own = ownGuardDir();
+    const guardDirs = [...new Set([...(own ? [own] : []), ...(0, settings_guard_1.installedGuardDirs)(userSettings)])];
     return {
+        projects: () => (0, policy_1.policiesFromStore)(readJson(storePath)),
+        approvals: (0, approvals_fs_1.fsApprovalStore)((0, approvals_fs_1.approvalsDir)(storeDir)),
+        paths: (0, settings_guard_1.guardPaths)({ platform: (0, node_os_1.platform)(), home, appData: env.APPDATA, guardDirs, storeDir }),
+        realpath: resolveReal,
+        async remoteRepo(path, remote) {
+            try {
+                return (0, gh_1.parseGitHubRemote)(await git(['-C', path ?? '.', 'remote', 'get-url', remote]));
+            }
+            catch {
+                return null;
+            }
+        },
         async gitContext(raw) {
             const path = raw.startsWith('~') ? `${(0, node_os_1.homedir)()}${raw.slice(1)}` : raw;
             try {

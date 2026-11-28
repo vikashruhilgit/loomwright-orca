@@ -9,17 +9,64 @@
 //   LOOMWRIGHT_CLAIM_CACHE_DIR      where they are kept (default <tmpdir>/loomwright-claim-guard)
 //   LOOMWRIGHT_CLAIM_GUARD_LOG      append one line per PR-write decision to this file
 //   LOOMWRIGHT_CLAIM_GH             path to gh (default: gh on PATH, then Homebrew's)
-import { appendFileSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
-import { homedir, tmpdir } from 'node:os'
+//   LOOMWRIGHT_GUARD_STORE          the plugin store file to read project policies from (tests;
+//                                   default: storage.json in Orca's plugins-data folder)
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
+import { homedir, platform, tmpdir } from 'node:os'
+import { approvalsDir, fsApprovalStore } from '../../../src/approvals-fs'
 import { ghClient, ghRunner, gitRunner, listLabeledPrs, parseGitHubRemote } from '../../../src/gh'
 import { CLAIM_LABEL, isValidHolder } from '../../../src/claim'
 import { findWrites } from '../../../src/guard'
+import { policiesFromStore } from '../../../src/policy'
+import { guardPaths, installedGuardDirs, pluginsDataDir, settingsStoreDir } from '../../../src/settings-guard'
 import { cached, denyOutput, evaluate, parseOwners, type CacheStore, type HookDeps, type HookPayload } from './core'
 
 declare const process: {
   env: Record<string, string | undefined>
   stdout: { write(text: string): void }
   exitCode?: number
+}
+declare const __filename: string
+
+/** This hook's own `<checkout>/hooks/claim-guard` (main.js is `lib/hooks/claim-guard/src/main.js` in it). */
+function ownGuardDir(): string | null {
+  const at = __filename.replace(/\\/g, '/').lastIndexOf('/lib/hooks/claim-guard/src/')
+  return at > 0 ? __filename.replace(/\\/g, '/').slice(0, at) : null
+}
+
+function storeFile(env: Record<string, string | undefined>, home: string): string {
+  if (env.LOOMWRIGHT_GUARD_STORE) return env.LOOMWRIGHT_GUARD_STORE
+  const dataDir = pluginsDataDir(platform(), home, env.APPDATA)
+  let entries: string[] = []
+  try {
+    entries = readdirSync(dataDir)
+  } catch {
+    entries = []
+  }
+  return `${settingsStoreDir(dataDir, entries, (dir) => existsSync(`${dir}/storage.json`))}/storage.json`
+}
+
+function readJson(file: string): unknown {
+  try {
+    return JSON.parse(readFileSync(file, 'utf8')) as unknown
+  } catch {
+    return null // Missing or unreadable: no projects set up.
+  }
+}
+
+function resolveReal(path: string): string | null {
+  try {
+    return realpathSync(path)
+  } catch {
+    // A file that does not exist yet: its folder may still be a link.
+    const at = path.lastIndexOf('/')
+    if (at <= 0) return null
+    try {
+      return `${realpathSync(path.slice(0, at))}${path.slice(at)}`
+    } catch {
+      return null
+    }
+  }
 }
 
 function fileCache(dir: string): CacheStore {
@@ -53,7 +100,29 @@ function realDeps(env: Record<string, string | undefined>): HookDeps {
   const ttlMs = Number.isFinite(ttlSeconds) && ttlSeconds > 0 ? ttlSeconds * 1000 : 0
   const store = fileCache(env.LOOMWRIGHT_CLAIM_CACHE_DIR || `${tmpdir()}/loomwright-claim-guard`)
   const holder = (env.LOOMWRIGHT_CLAIM_HOLDER ?? '').trim()
+  const home = homedir()
+  const storePath = storeFile(env, home)
+  const storeDir = storePath.replace(/[\\/][^\\/]*$/, '')
+  let userSettings = ''
+  try {
+    userSettings = readFileSync(`${home}/.claude/settings.json`, 'utf8')
+  } catch {
+    userSettings = ''
+  }
+  const own = ownGuardDir()
+  const guardDirs = [...new Set([...(own ? [own] : []), ...installedGuardDirs(userSettings)])]
   return {
+    projects: () => policiesFromStore(readJson(storePath)),
+    approvals: fsApprovalStore(approvalsDir(storeDir)),
+    paths: guardPaths({ platform: platform(), home, appData: env.APPDATA, guardDirs, storeDir }),
+    realpath: resolveReal,
+    async remoteRepo(path, remote) {
+      try {
+        return parseGitHubRemote(await git(['-C', path ?? '.', 'remote', 'get-url', remote]))
+      } catch {
+        return null
+      }
+    },
     async gitContext(raw) {
       const path = raw.startsWith('~') ? `${homedir()}${raw.slice(1)}` : raw
       try {

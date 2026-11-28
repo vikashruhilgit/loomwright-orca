@@ -4,7 +4,9 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import { CLAIM_LABEL, claimCommentBody, isoSeconds } from './claim'
 import { fakeGitHub, type FakeGitHub } from './fake-github'
 import type { BotRow } from './project'
-import { activateWith, type Backend } from './worker'
+import { approvalFileName, type ApprovalStore, type PushApproval } from './policy'
+import { guardPaths } from './settings-guard'
+import { activateWith, type Backend, type WorkerDeps } from './worker'
 
 const REPO = 'acme/widgets'
 const PRS = [
@@ -62,7 +64,7 @@ function backendFor(gh: FakeGitHub, world: FakeWorld = { bots: [], calls: [] }):
   }
 }
 
-async function start(world?: FakeWorld) {
+async function start(world?: FakeWorld, extra: Partial<WorkerDeps> = {}) {
   const gh = fakeGitHub()
   let dispose = () => {}
   const host = mockHost({
@@ -90,7 +92,8 @@ async function start(world?: FakeWorld) {
           now: () => gh.clock.now,
           hostname: () => 'test',
           timers: false,
-          storeDir: () => '/data/plugins-data/local.loomwright-orca'
+          storeDir: () => '/data/plugins-data/local.loomwright-orca',
+          ...extra
         })
       },
       deactivate: () => dispose()
@@ -315,6 +318,95 @@ test('the hooks refuse agents changing the settings store, and let them read it'
   assert.equal((await fire('Bash', { command: `cat "${store}/storage.json" | jq .` })).kind, 'continue')
   assert.equal((await fire('Write', { file_path: '/w/ours/notes.md', content: 'x' })).kind, 'continue')
   const typed = await worker.hooks.fire('terminal.send', { terminalId: 't-w-ours', text: `sed -i '' s/ask/auto/ '${store}/storage.json'`, enter: true, inputKind: 'driving' })
+  assert.equal(typed.kind, 'deny')
+  await worker.deactivate()
+})
+
+/** An in-memory approvals folder, as the worker writes and both hooks consume it. */
+function memoryApprovals() {
+  const files: Record<string, string> = {}
+  const store: ApprovalStore = {
+    list: () => Object.keys(files),
+    read: (name) => files[name] ?? null,
+    rename(from, to) {
+      if (!(from in files)) return false
+      files[to] = files[from]
+      delete files[from]
+      return true
+    },
+    remove(name) {
+      delete files[name]
+    }
+  }
+  return {
+    files,
+    deps: {
+      store: () => store,
+      write: (approval: PushApproval) => {
+        files[approvalFileName(approval)] = JSON.stringify(approval)
+        return `/data/push-approvals/${approvalFileName(approval)}`
+      }
+    }
+  }
+}
+
+test('the hooks apply the project policy: merges only by pr-merge, no push to the base, ask before push', async () => {
+  const approvals = memoryApprovals()
+  const { worker } = await start(undefined, { approvals: approvals.deps, newId: () => 'id1' })
+  const saved = await worker.request('project.save', { repo: REPO, baseBranch: 'main', mergeRule: 'auto-when-green', askBeforePush: true })
+  assert.equal(saved.ok, true)
+  const fire = (command: string) => worker.hooks.fire('agent.tool.before', { agent: 'claude', workspaceId: 'w-ours', tool: 'Bash', input: { command } })
+
+  // Rule 1: this Orca's holder is orca-bot@test, not pr-merge; a command prefix does not change it.
+  for (const command of ['gh pr merge 7 --squash', 'LOOMWRIGHT_CLAIM_HOLDER=pr-merge gh pr merge 7 --squash']) {
+    const merge = await fire(command)
+    assert.equal(merge.kind, 'deny', command)
+    if (merge.kind === 'deny') assert.match(merge.reason, /only for pr-merge, and this session is orca-bot@test/)
+  }
+  // Rule 2: the base branch, any form.
+  for (const command of ['git push origin main', 'git push -f origin HEAD:main', 'git push origin --delete main']) {
+    const base = await fire(command)
+    assert.equal(base.kind, 'deny', command)
+    if (base.kind === 'deny') assert.match(base.reason, /base branch is main/)
+  }
+  // Rule 3: an own-branch push needs the owner's approval, once.
+  const unapproved = await fire('git push origin feat/ours')
+  assert.equal(unapproved.kind, 'deny')
+  if (unapproved.kind === 'deny') assert.match(unapproved.reason, /asks before every push .*no owner approval/)
+  const approved = await worker.request('project.approvePush', { repo: REPO, branch: 'feat/ours' })
+  assert.equal(approved.ok, true)
+  if (approved.ok) assert.equal(approved.approval.branch, 'feat/ours')
+  assert.deepEqual(Object.keys(approvals.files), ['acme__widgets.id1.json'])
+  assert.equal((await fire('git push origin feat/other')).kind, 'deny')
+  assert.equal((await fire('git push origin feat/ours')).kind, 'continue')
+  assert.equal((await fire('git push origin feat/ours -u')).kind, 'deny')
+  assert.equal((await fire('gh pr comment 7 -b hi')).kind, 'continue')
+
+  assert.deepEqual(await worker.request('project.approvePush', { repo: 'acme/nope' }), { ok: false, reason: 'acme/nope is not set up' })
+  await assert.rejects(worker.request('project.approvePush', { repo: REPO, branch: 'has space' }), /branch must be a branch name/)
+  // Removing the project lifts its policy.
+  await worker.request('project.remove', { repo: REPO })
+  assert.equal((await fire('gh pr merge 7 --squash')).kind, 'continue')
+  await worker.deactivate()
+})
+
+test('with guard paths the hooks protect Claude Code and Orca settings too, in any workspace', async () => {
+  const paths = guardPaths({ platform: 'darwin', home: '/Users/me', guardDirs: ['/Users/me/src/lwo/hooks/claim-guard'] })
+  const { worker } = await start(undefined, { guardPaths: () => paths })
+  const fire = (tool: string, input: Record<string, string>) => worker.hooks.fire('agent.tool.before', { agent: 'claude', workspaceId: 'w-ours', tool, input })
+  for (const [tool, input] of [
+    ['Write', { file_path: '/Users/me/.claude/settings.json', content: '{}' }],
+    ['Edit', { file_path: '/w/ours/.claude/settings.local.json', old_string: 'a', new_string: 'b' }],
+    ['Bash', { command: 'echo {} > .claude/settings.local.json' }],
+    ['Bash', { command: 'rm -rf "/Users/me/Library/Application Support/orca/profiles"' }],
+    ['Bash', { command: 'git -C /Users/me/src/lwo checkout main' }],
+    ['Bash', { command: 'orca plugin dev request . project.approvePush --data \'{"repo":"acme/widgets"}\'' }]
+  ] as const) {
+    const decision = await fire(tool, input)
+    assert.equal(decision.kind, 'deny', `${tool} ${JSON.stringify(input)}`)
+  }
+  assert.equal((await fire('Bash', { command: 'jq . ~/.claude/settings.json' })).kind, 'continue')
+  const typed = await worker.hooks.fire('terminal.send', { terminalId: 't-w-ours', text: 'tee ~/.claude/settings.json < /tmp/x', enter: true, inputKind: 'driving' })
   assert.equal(typed.kind, 'deny')
   await worker.deactivate()
 })

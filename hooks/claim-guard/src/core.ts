@@ -14,7 +14,15 @@
 // claims on the repos it touches — and turns the answer into a hook decision.
 import { claimsFrom, CLAIM_LABEL, winner, type IssueComment } from '../../../src/claim'
 import { decide, findWrites, resolveCwd, type CommandContext, type IndexedClaim } from '../../../src/guard'
-import { settingsWriteDenial } from '../../../src/settings-guard'
+import {
+  approvalsNeeded,
+  askBeforePushDenial,
+  consumeApproval,
+  policyDenial,
+  type ApprovalStore,
+  type ProjectPolicy
+} from '../../../src/policy'
+import { settingsWriteDenial, type GuardPaths } from '../../../src/settings-guard'
 
 /** The PreToolUse fields this hook reads (Claude Code sends more). */
 export type HookPayload = {
@@ -38,6 +46,16 @@ export type HookDeps = {
   /** Repo owners (GitHub users / orgs) the guard applies to, compared case-insensitively. */
   owners: readonly string[]
   now: () => number
+  /** The projects set up in the Projects panel (the plugin store, read-only). Absent: none. */
+  projects?: () => ProjectPolicy[]
+  /** The repo a named git remote points at, for `git push <remote>`. */
+  remoteRepo?: (path: string | null, remote: string) => Promise<string | null>
+  /** Owner push approvals (`<store>/push-approvals/`); absent: none can be found. */
+  approvals?: ApprovalStore | null
+  /** What the settings guard protects; absent: the root-agnostic patterns only. */
+  paths?: GuardPaths
+  /** Follows symlinks for the settings guard (null when the path does not resolve). */
+  realpath?: (path: string) => string | null
 }
 
 export const DEFAULT_OWNERS = ['vikashruhilgit'] as const
@@ -94,51 +112,101 @@ async function liveClaims(deps: HookDeps, repo: string, extraPrs: Set<number>): 
   return out
 }
 
-/** Decides one PreToolUse call. Fails closed: when a command writes to a PR and the claims on
- *  its repo cannot be read, it is refused (the reason says why and how to retry). */
+/** Decides one PreToolUse call, in this order: the settings guard (any tool, any repo, no
+ *  GitHub call), the project policy (merges, pushes to the base branch: from the plugin store, no
+ *  GitHub call), claims (GitHub, fails closed), and last ask-before-push (consumes an approval
+ *  only when everything else let the command through). */
 export async function evaluate(payload: HookPayload, deps: HookDeps): Promise<HookDecision> {
-  // The plugin's settings store (each project's merge rule) is read-only to agents, for every
-  // tool and every repo; decided from the tool call alone, with no GitHub call.
-  const settingsDeny = settingsWriteDenial(payload.tool_name, payload.tool_input)
+  const cwd = typeof payload.cwd === 'string' && payload.cwd ? payload.cwd : null
+  // Settings files (Claude Code's, Orca's, the plugin store, the guard itself) are read-only to
+  // agents, for every tool and every repo; decided from the tool call alone.
+  const settingsDeny = settingsWriteDenial(
+    payload.tool_name,
+    payload.tool_input,
+    deps.paths ? { paths: deps.paths, cwd, realpath: deps.realpath } : undefined
+  )
   if (settingsDeny) return { decision: 'deny', reason: settingsDeny }
   const command = commandOf(payload)
   if (command === null) return { decision: 'allow', why: 'not a Bash command' }
-  // The claim protocol's own writes (posting or renewing a marker) are never refused.
-  if (command.includes(MARKER)) return { decision: 'allow', why: 'claim protocol write' }
   const writes = findWrites(command)
   if (writes.length === 0) return { decision: 'allow', why: 'no PR write' }
 
+  let context: CommandContext
+  const byPath = new Map<string, CommandContext | null>()
+  const remotes = new Map<string, string | null>()
   try {
-    const cwd = typeof payload.cwd === 'string' && payload.cwd ? payload.cwd : null
-    const context = (cwd ? await deps.gitContext(cwd) : null) ?? unknownAt(cwd)
+    context = (cwd ? await deps.gitContext(cwd) : null) ?? unknownAt(cwd)
     // Every `cd <dir>` / `git -C <dir>` path decide() will ask about, resolved the same way.
-    const byPath = new Map<string, CommandContext | null>()
     for (const target of writes) {
-      if (!target.cwd) continue
-      const path = resolveCwd(target.cwd, context.path)
-      if (!byPath.has(path)) byPath.set(path, await deps.gitContext(path))
+      const path = target.cwd ? resolveCwd(target.cwd, context.path) : null
+      if (path !== null && !byPath.has(path)) byPath.set(path, await deps.gitContext(path))
+      if (target.remote && target.remote !== 'origin' && deps.remoteRepo) {
+        const at = path ?? context.path
+        const key = `${at ?? ''}\u0000${target.remote}`
+        if (!remotes.has(key)) remotes.set(key, await deps.remoteRepo(at, target.remote))
+      }
     }
-    const repoOf = (target: (typeof writes)[number]): string | null => {
-      if (target.repo) return target.repo
-      const at = target.cwd ? byPath.get(resolveCwd(target.cwd, context.path)) ?? null : context
-      return at?.repo ?? null
-    }
-    // GitHub repo names are case-insensitive: one lookup per repo, under its first spelling.
-    const repos = new Map<string, { name: string; prs: Set<number> }>()
-    for (const target of writes) {
-      const repo = repoOf(target)
-      if (!repo || !ownedBy(deps.owners, repo)) continue
-      const key = repo.toLowerCase()
-      if (!repos.has(key)) repos.set(key, { name: repo, prs: new Set() })
-      if (target.pr !== null) repos.get(key)!.prs.add(target.pr)
-    }
-    // Nothing in scope: every write goes to another owner's repo, or to one that cannot be
-    // resolved (not a checkout, no -R, no PR URL). Allowed without a GitHub call.
-    if (repos.size === 0) return { decision: 'allow', why: 'no write to a guarded owner' }
+  } catch (error) {
+    return { decision: 'deny', reason: `Loomwright claim guard could not read git (${firstLine((error as Error).message)}); refusing this write.` }
+  }
+  const projects = deps.projects?.() ?? []
+  const policyInput = {
+    line: command,
+    context,
+    contextOfPath: (path: string) => byPath.get(path) ?? null,
+    remoteRepo: (path: string | null, remote: string) => remotes.get(`${path ?? ''}\u0000${remote}`) ?? null,
+    projects,
+    sessionHolder: deps.holder
+  }
+  const policy = policyDenial(policyInput)
+  if (policy) return { decision: 'deny', reason: policy.deny }
 
+  // The claim protocol's own writes (posting or renewing a marker) are never refused by a claim.
+  if (!command.includes(MARKER)) {
+    const claimDeny = await claimDenial(deps, command, writes, context, byPath, projects)
+    if (claimDeny) return claimDeny
+  }
+
+  for (const need of approvalsNeeded(policyInput)) {
+    const used = deps.approvals ? consumeApproval(deps.approvals, { ...need, line: command }, deps.now()) : { ok: false as const, why: 'no approval folder is known' }
+    if (!used.ok) return { decision: 'deny', reason: askBeforePushDenial(need.repo, need.branches, used.why) }
+  }
+  return { decision: 'allow', why: 'checked' }
+}
+
+/** Claims on the PRs the command writes to, read from GitHub for guarded owners' repos and set-up
+ *  projects. A deny, or null to go on. Fails closed when the claims cannot be read. */
+async function claimDenial(
+  deps: HookDeps,
+  command: string,
+  writes: ReturnType<typeof findWrites>,
+  context: CommandContext,
+  byPath: Map<string, CommandContext | null>,
+  projects: readonly ProjectPolicy[]
+): Promise<HookDecision | null> {
+  const inScope = (repo: string | null) =>
+    ownedBy(deps.owners, repo) || (!!repo && projects.some((p) => p.repo.toLowerCase() === repo.toLowerCase()))
+  const repoOf = (target: (typeof writes)[number]): string | null => {
+    if (target.repo) return target.repo
+    const at = target.cwd ? byPath.get(resolveCwd(target.cwd, context.path)) ?? null : context
+    return at?.repo ?? null
+  }
+  // GitHub repo names are case-insensitive: one lookup per repo, under its first spelling.
+  const repos = new Map<string, { name: string; prs: Set<number> }>()
+  for (const target of writes) {
+    if (target.tool === 'gh graphql') continue
+    const repo = repoOf(target)
+    if (!repo || !inScope(repo)) continue
+    const key = repo.toLowerCase()
+    if (!repos.has(key)) repos.set(key, { name: repo, prs: new Set() })
+    if (target.pr !== null) repos.get(key)!.prs.add(target.pr)
+  }
+  // Nothing in scope: every write goes to another owner's repo, or to one that cannot be
+  // resolved (not a checkout, no -R, no PR URL). Allowed without a GitHub call.
+  if (repos.size === 0) return null
+  try {
     const claims: IndexedClaim[] = []
     for (const { name, prs } of repos.values()) claims.push(...(await liveClaims(deps, name, prs)))
-
     const denied = decide({
       line: command,
       context,
@@ -146,9 +214,9 @@ export async function evaluate(payload: HookPayload, deps: HookDeps): Promise<Ho
       claims,
       localHolder: deps.holder ?? '',
       now: deps.now(),
-      inScope: (repo) => ownedBy(deps.owners, repo)
+      inScope
     })
-    if (!denied) return { decision: 'allow', why: `checked ${[...repos.values()].map((r) => r.name).join(', ')}` }
+    if (!denied) return null
     return {
       decision: 'deny',
       reason:

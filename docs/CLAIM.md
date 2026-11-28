@@ -118,6 +118,10 @@ remove the label (a 404 means it was already gone).
 
 ## Enforcement in Orca
 
+The same hooks also apply each set-up project's merge and push policy, and protect settings files
+([GUARD.md](GUARD.md)). This section is about claims.
+
+
 This plugin's worker refuses an Orca agent's command when it would write to a PR another holder
 has live:
 

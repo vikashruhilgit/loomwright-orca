@@ -19,6 +19,8 @@ One entry per repo, key `project:<owner>/<repo>` (lower-cased), in Orca's storag
 | `loomwright` | A Loomwright project: the merge bot sits on top of Loomwright's own auto-merge. | `false` |
 | `devBot` | The project's dev bot, adopted from `orca bot list` or typed. | none |
 | `askVia` | Where the owner is asked: `orca-item`, or `slack` (not built yet; falls back to an Orca item). | `orca-item` |
+| `mergers` | Holders besides `pr-merge` that may merge this repo's PRs ([GUARD.md](GUARD.md) rule 1). | `[]` (pr-merge only) |
+| `askBeforePush` | Every agent push to this repo needs the owner's one-shot approval ([GUARD.md](GUARD.md) rule 3). | `false` |
 | `protection` | What was read from GitHub at save (below). | |
 | `savedAt` | When it was saved. | |
 
@@ -41,23 +43,12 @@ are protected the same way.
 
 ## The guard
 
-Agents may **read** that folder but not change it (`src/settings-guard.ts`):
-
-- **Orca terminal agents**, through the plugin's `agent.tool.before` and `terminal.send` hooks.
-- **Every Claude Code session** (Orca chat / structured workers and bots too), through the
-  claim-guard `PreToolUse` hook ([hooks/claim-guard](../hooks/claim-guard/README.md)), which now
-  matches `Bash|Write|Edit|MultiEdit|NotebookEdit`. Re-run `install.sh` to pick up the new matcher.
-
-Refused: `Write` / `Edit` / `MultiEdit` / `NotebookEdit` / patch tools whose target path is in the
-folder; any shell line that names the folder and is not purely a read (`cat`, `jq`, `ls`, `grep`, …
-with no `>` redirection and no `$(…)`); and `orca plugin dev request … project.save|project.remove`
-from an agent. The match is on `plugins-data/[<source>.]loomwright-orca`, case-insensitive, with
-shell escapes, quotes and Windows separators normalised.
-
-Limits, stated plainly: it reads the tool call only, so a script that writes the file without
-naming it (`bash x.sh`, or a `cd` into `plugins-data` and a relative path) is not seen. It guards
-against accidents and confused agents, not against a session set on getting around it. The
-owner changes settings in the panel, whose requests are not agent tool calls.
+Agents may **read** that folder but not change it. That folder, Claude Code's and Orca's settings and
+the installed guard are protected the same way, by the plugin's `agent.tool.before` / `terminal.send`
+hooks and by the claim-guard `PreToolUse` hook in every Claude Code session. The same guard applies
+each project's merge and push policy (`mergers`, the base branch, `askBeforePush`). What is refused,
+what is allowed and the limits are in [GUARD.md](GUARD.md). The owner changes settings in the panel,
+whose requests are not agent tool calls.
 
 ## Branch protection, and the forced "ask"
 
@@ -80,7 +71,7 @@ no review (`auto-when-green` allowed).
 ## Requests
 
 `project.list`, `project.get {repo}`, `project.probe {repo, baseBranch?}`, `project.save <draft>`,
-`project.remove {repo}`, `project.bots` (typed in `src/protocol.ts`). Malformed input is
+`project.remove {repo}`, `project.approvePush {repo, branch?, minutes?}` ([GUARD.md](GUARD.md#ask-before-push-the-approval-token)), `project.bots` (typed in `src/protocol.ts`). Malformed input is
 `invalid_params`; an unknown repo, a missing base branch or a forbidden merge method is
 `{ ok: false, reason }` from `project.save`.
 

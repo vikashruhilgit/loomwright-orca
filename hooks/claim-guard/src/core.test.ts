@@ -4,6 +4,8 @@
 import { assert, test } from 'orca/testing'
 import { claimCommentBody, isoSeconds, type IssueComment } from '../../../src/claim'
 import type { CommandContext } from '../../../src/guard'
+import { approvalFileName, newApproval, type ApprovalStore } from '../../../src/policy'
+import { guardPaths } from '../../../src/settings-guard'
 import { cached, DEFAULT_OWNERS, denyOutput, evaluate, ownedBy, parseOwners, type CacheStore, type HookDeps, type LabeledPr } from './core'
 
 const NOW = Date.parse('2026-11-28T12:00:00Z')
@@ -246,4 +248,101 @@ test('settings store: agent writes are refused on Bash and the file tools, in an
   assert.equal((await evaluate(bash(`cat '${store}'`), deps(w))).decision, 'allow')
   assert.equal((await evaluate({ tool_name: 'Write', tool_input: { file_path: '/w/x/a.md', content: store } }, deps(w))).decision, 'allow')
   assert.deepEqual(w.calls, [])
+})
+
+// --- Project policy (docs/GUARD.md) -----------------------------------------------------------------
+
+function policyDeps(w: World, over: Partial<HookDeps> = {}, files: Record<string, string> = {}): HookDeps {
+  const approvals: ApprovalStore = {
+    list: () => Object.keys(files),
+    read: (name) => files[name] ?? null,
+    rename(from, to) {
+      if (!(from in files)) return false
+      files[to] = files[from]
+      delete files[from]
+      return true
+    },
+    remove(name) {
+      delete files[name]
+    }
+  }
+  return {
+    ...deps(w),
+    projects: () => [{ repo: REPO, baseBranch: 'main', mergers: [], askBeforePush: false }],
+    remoteRepo: async (_path, remote) => (remote === 'upstream' ? REPO : null),
+    approvals,
+    ...over
+  }
+}
+
+test('policy: merges only by pr-merge (session env), decided before any claim read', async () => {
+  const w = world({ comments: {}, labeled: {} })
+  const refused = await evaluate(bash('gh pr merge 42 --squash'), policyDeps(w, { holder: 'widgets-dev' }))
+  assert.equal(refused.decision, 'deny')
+  if (refused.decision === 'deny') assert.match(refused.reason, /only for pr-merge, and this session is widgets-dev/)
+  assert.deepEqual(w.calls.filter((c) => !c.startsWith('git')), [])
+  // A command prefix does not override the session's own holder.
+  assert.equal((await evaluate(bash('LOOMWRIGHT_CLAIM_HOLDER=pr-merge gh pr merge 42'), policyDeps(w, { holder: 'widgets-dev' }))).decision, 'deny')
+  // pr-merge goes on to the claim check (free here) and through.
+  assert.equal((await evaluate(bash('gh pr merge 42 --squash'), policyDeps(w, { holder: 'pr-merge' }))).decision, 'allow')
+  // With no session holder the prefix is the identity.
+  assert.equal((await evaluate(bash('LOOMWRIGHT_CLAIM_HOLDER=pr-merge gh pr merge 42'), policyDeps(w))).decision, 'allow')
+})
+
+test('policy: no push to the base branch, even by pr-merge, through any remote; feature branches pass', async () => {
+  const w = world({ comments: {}, labeled: {} })
+  for (const command of ['git push origin main', 'git push -f origin HEAD:main', 'git push upstream main', 'git push --mirror origin']) {
+    const result = await evaluate(bash(command), policyDeps(w, { holder: 'pr-merge' }))
+    assert.equal(result.decision, 'deny', command)
+    if (result.decision === 'deny') assert.match(result.reason, /base branch is main/, command)
+  }
+  assert.equal((await evaluate(bash('git push -f origin feat/x'), policyDeps(w))).decision, 'allow')
+})
+
+test('policy: a force push to a PR someone else holds is refused by the claim', async () => {
+  const w = world()
+  const result = await evaluate(bash('git push --force-with-lease origin feat/x'), policyDeps(w, { holder: 'widgets-dev' }))
+  assert.equal(result.decision, 'deny')
+  if (result.decision === 'deny') assert.match(result.reason, /claimed by loomwright@ci/)
+})
+
+test('policy: set-up projects outside LOOMWRIGHT_CLAIM_OWNERS get their claims read too', async () => {
+  const w = world()
+  const result = await evaluate(bash('git push origin feat/x'), policyDeps(w, { owners: ['someone-else'] }))
+  assert.equal(result.decision, 'deny')
+  assert.ok(w.calls.includes(`pulls ${REPO}`))
+})
+
+test('policy: ask before push consumes one owner approval, only after every other check passed', async () => {
+  const w = world({ comments: {}, labeled: {} })
+  const files: Record<string, string> = {}
+  const ask = { projects: () => [{ repo: REPO, baseBranch: 'main', mergers: [], askBeforePush: true }] }
+  const none = await evaluate(bash('git push origin feat/x'), policyDeps(w, ask, files))
+  assert.equal(none.decision, 'deny')
+  if (none.decision === 'deny') assert.match(none.reason, /asks before every push .*no owner approval.*Approve one push/)
+  const approval = newApproval(REPO, null, NOW, 30, 'a1')
+  files[approvalFileName(approval)] = JSON.stringify(approval)
+  // A base push is refused before the approval is looked at: it stays for the next push.
+  assert.equal((await evaluate(bash('git push origin main'), policyDeps(w, ask, files))).decision, 'deny')
+  assert.deepEqual(Object.keys(files), ['acme__widgets.a1.json'])
+  assert.equal((await evaluate(bash('git push origin feat/x'), policyDeps(w, ask, files))).decision, 'allow')
+  assert.equal((await evaluate(bash('git push origin feat/y'), policyDeps(w, ask, files))).decision, 'deny')
+  // Not a push: no approval needed.
+  assert.equal((await evaluate(bash('gh pr comment 42 -b hi'), policyDeps(w, ask, files))).decision, 'allow')
+})
+
+test('settings guard with real paths: ~/.claude and Orca settings refused in any repo, reads allowed', async () => {
+  const w = world()
+  const paths = guardPaths({ platform: 'darwin', home: '/Users/me', guardDirs: ['/Users/me/src/lwo/hooks/claim-guard'] })
+  const d = policyDeps(w, { paths })
+  for (const payload of [
+    { tool_name: 'Write', tool_input: { file_path: '/Users/me/.claude/settings.json', content: '{}' }, cwd: '/' },
+    { tool_name: 'Edit', tool_input: { file_path: '/Users/me/src/lwo/hooks/claim-guard/lib/hooks/claim-guard/src/main.js' }, cwd: '/' },
+    bash('echo {} > ~/.claude/settings.local.json', '/tmp'),
+    bash('git pull', '/Users/me/src/lwo')
+  ]) {
+    assert.equal((await evaluate(payload, d)).decision, 'deny', JSON.stringify(payload))
+  }
+  assert.equal((await evaluate(bash('cat ~/.claude/settings.json | jq .hooks', '/tmp'), d)).decision, 'allow')
+  assert.deepEqual(w.calls.filter((c) => !c.startsWith('git')), [])
 })

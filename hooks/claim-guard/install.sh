@@ -11,6 +11,11 @@
 #
 # The hook runs this checkout's hooks/claim-guard/lib with the node found now (or --node): keep
 # the checkout where it is, and re-run install after moving it or changing node.
+#
+# Owner only, from a plain terminal. Changing the real user settings is refused inside a Claude
+# Code session (CLAUDECODE=1 in its Bash tool), so an agent cannot remove or move the guard; the
+# hook also refuses an agent's call to this script by its text (docs/GUARD.md). Neither proves who
+# is typing: an agent that unsets CLAUDECODE and hides the call in another script gets past both.
 set -euo pipefail
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
@@ -29,6 +34,19 @@ while [ $# -gt 0 ]; do
   esac
   shift
 done
+
+# The real user settings, however they are spelled (a symlink, ~ expanded, a trailing slash).
+real_user_settings() {
+  local f="$1" d
+  d=$(cd "$(dirname "$f")" 2>/dev/null && pwd -P) || { printf '%s' "$f"; return; }
+  printf '%s/%s' "$d" "$(basename "$f")"
+}
+if [ "$dry" -eq 0 ] && [ "${CLAUDECODE:-}" = "1" ] &&
+  [ "$(real_user_settings "$settings")" = "$(real_user_settings "${HOME}/.claude/settings.json")" ]; then
+  echo "refused: this is a Claude Code session (CLAUDECODE=1), and $settings is the real user settings." >&2
+  echo "The owner runs $(basename "$0") from a plain terminal, outside Claude Code. --dry-run and --settings <other file> work here." >&2
+  exit 3
+fi
 
 if [ -z "$node" ]; then node=$(command -v node || true); fi
 if [ -z "$node" ] || [ ! -x "$node" ]; then

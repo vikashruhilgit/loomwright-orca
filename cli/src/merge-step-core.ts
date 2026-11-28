@@ -1,6 +1,7 @@
 // What `node cli/lib/cli/src/merge-step.js` does, with GitHub and the store passed in so tests can
 // fake them. Reads one PR and the project's settings, decides with src/merge.ts, and with
 // `apply` merges, only as the claim holder and only the head SHA it evaluated. docs/HANDOFF.md.
+import { allowedMergers, policyOf, PR_MERGE_HOLDER } from '../../src/policy'
 import { checkClaim, releaseClaim, type GitHubClient } from '../../src/claim'
 import type { GhRunner } from '../../src/gh'
 import { decideMerge, parsePrView, projectFromStore, PR_VIEW_FIELDS, THREADS_QUERY, unresolvedFrom, type Decision } from '../../src/merge'
@@ -30,7 +31,7 @@ export type MergeStepDeps = {
 
 export type Applied =
   | { merged: true; mergeSha: string | null; claimReleased: boolean }
-  | { merged: false; refused: 'not-merge' | 'no-holder' | 'not-holder' | 'stale-sha' | 'merge-failed'; reason: string }
+  | { merged: false; refused: 'not-merge' | 'no-holder' | 'not-merger' | 'not-holder' | 'stale-sha' | 'merge-failed'; reason: string }
 
 export type MergeStepResult = {
   repo: string
@@ -120,7 +121,7 @@ export async function mergeStep(args: MergeStepArgs, deps: MergeStepDeps): Promi
     result.applied = notMerge(decision)
     return result
   }
-  result.applied = await applyMerge(args, deps, decision)
+  result.applied = await applyMerge(args, deps, decision, project)
   return result
 }
 
@@ -128,10 +129,26 @@ function notMerge(decision: Decision): Applied {
   return { merged: false, refused: 'not-merge', reason: `decision is ${decision.decision}: nothing merged` }
 }
 
-async function applyMerge(args: MergeStepArgs, deps: MergeStepDeps, decision: Extract<Decision, { decision: 'merge' }>): Promise<Applied> {
+async function applyMerge(
+  args: MergeStepArgs,
+  deps: MergeStepDeps,
+  decision: Extract<Decision, { decision: 'merge' }>,
+  project: ProjectSettings
+): Promise<Applied> {
   const { repo, pr } = args
   if (!args.holder) {
     return { merged: false, refused: 'no-holder', reason: '--apply needs LOOMWRIGHT_CLAIM_HOLDER (or --holder): only the claim holder merges' }
+  }
+  // 0. Only pr-merge, or a holder the project lists, merges (docs/GUARD.md rule 1). The claim
+  //    guard refuses the command first; this holds when merge-step runs outside a hooked session.
+  const policy = policyOf(project)
+  const mergers = policy ? allowedMergers(policy) : [PR_MERGE_HOLDER]
+  if (!mergers.includes(args.holder)) {
+    return {
+      merged: false,
+      refused: 'not-merger',
+      reason: `${args.holder} may not merge ${repo}: merges are for ${mergers.join(', ')} (the project's mergers); hand the PR to pr-merge`
+    }
   }
   // 1. The caller must hold the live claim (docs/CLAIM.md: re-check before each destructive step).
   const claim = await checkClaim({ github: deps.github, now: deps.now }, repo, pr)

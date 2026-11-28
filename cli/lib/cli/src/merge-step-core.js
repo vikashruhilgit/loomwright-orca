@@ -5,6 +5,7 @@ exports.mergeStep = mergeStep;
 // What `node cli/lib/cli/src/merge-step.js` does, with GitHub and the store passed in so tests can
 // fake them. Reads one PR and the project's settings, decides with src/merge.ts, and with
 // `apply` merges, only as the claim holder and only the head SHA it evaluated. docs/HANDOFF.md.
+const policy_1 = require("../../src/policy");
 const claim_1 = require("../../src/claim");
 const merge_1 = require("../../src/merge");
 function parseArgs(argv, env) {
@@ -95,16 +96,27 @@ async function mergeStep(args, deps) {
         result.applied = notMerge(decision);
         return result;
     }
-    result.applied = await applyMerge(args, deps, decision);
+    result.applied = await applyMerge(args, deps, decision, project);
     return result;
 }
 function notMerge(decision) {
     return { merged: false, refused: 'not-merge', reason: `decision is ${decision.decision}: nothing merged` };
 }
-async function applyMerge(args, deps, decision) {
+async function applyMerge(args, deps, decision, project) {
     const { repo, pr } = args;
     if (!args.holder) {
         return { merged: false, refused: 'no-holder', reason: '--apply needs LOOMWRIGHT_CLAIM_HOLDER (or --holder): only the claim holder merges' };
+    }
+    // 0. Only pr-merge, or a holder the project lists, merges (docs/GUARD.md rule 1). The claim
+    //    guard refuses the command first; this holds when merge-step runs outside a hooked session.
+    const policy = (0, policy_1.policyOf)(project);
+    const mergers = policy ? (0, policy_1.allowedMergers)(policy) : [policy_1.PR_MERGE_HOLDER];
+    if (!mergers.includes(args.holder)) {
+        return {
+            merged: false,
+            refused: 'not-merger',
+            reason: `${args.holder} may not merge ${repo}: merges are for ${mergers.join(', ')} (the project's mergers); hand the PR to pr-merge`
+        };
     }
     // 1. The caller must hold the live claim (docs/CLAIM.md: re-check before each destructive step).
     const claim = await (0, claim_1.checkClaim)({ github: deps.github, now: deps.now }, repo, pr);

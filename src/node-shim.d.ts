@@ -17,3 +17,12 @@ declare module 'node:os' {
   export function homedir(): string
   export function platform(): string
 }
+// Push approvals (src/approvals-fs.ts) and the settings guard's path checks.
+declare module 'node:fs' {
+  export function readFileSync(path: string | number, encoding: 'utf8'): string
+  export function writeFileSync(path: string, data: string, options?: { mode?: number }): void
+  export function renameSync(from: string, to: string): void
+  export function unlinkSync(path: string): void
+  export function mkdirSync(path: string, options?: { recursive?: boolean; mode?: number }): unknown
+  export function realpathSync(path: string): string
+}
