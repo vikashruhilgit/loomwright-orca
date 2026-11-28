@@ -55,6 +55,7 @@ orca plugin validate .
 orca plugin check .
 orca plugin test .                                   # unit tests; the live test skips
 LOOMWRIGHT_LIVE_PR=<n> orca plugin test .            # + live round-trip on vikashruhilgit/studio-sandbox#<n>
+LOOMWRIGHT_LIVE_WORK=1 orca plugin test .            # + read-only Work view of studio-sandbox, rendered
 npx -p typescript@5.6.3 tsc -p .                     # types, after `orca plugin types .`
 hooks/claim-guard/build.sh                           # rebuild the hook's lib/ after changing src/ (CI checks it)
 cli/build.sh                                         # rebuild the bot CLIs' lib/ after changing src/ or cli/src (CI checks it)

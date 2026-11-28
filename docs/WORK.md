@@ -103,3 +103,26 @@ the exact format `src/claim.ts` writes, a log with three rounds), `src/work.test
 every warning), `src/handoff-log.test.ts` (the format, the reader, the guard), `src/work-worker.test.ts`
 (what is read and what is not, the cache, no storage writes), `src/work-panel.test.tsx`, and the
 log lines in `cli/src/handoff-step.test.ts` and `cli/src/reply-step.test.ts`.
+
+## Verified live
+
+2026-11-28, `vikashruhilgit/studio-sandbox` PR #35 (throwaway, closed and its branch deleted after),
+test dev bot `lwo-test-dev` (a holder id only; no bot created, no project saved):
+
+- `claim-step take` as `lwo-test-dev`; `handoff-step` round 1 with a stand-in `orca` that records
+  its argv and answers `{"ok":true}`: holder `pr-merge`, `log.written: true`.
+  `claim-step handover` pr-merge → `lwo-test-dev`; `reply-step` on `fix-needed required check
+  failed: ci (failure)`: `verified: true`, logged; `handoff-step --round 2`: logged. The log held
+  exactly those three lines.
+- `LOOMWRIGHT_LIVE_WORK=1 orca plugin test .` (`live/work-live.test.ts`: the real reads, rendered by
+  the real panel): warning first, *#35 is handed to pr-merge (it holds the claim, 60m left), but
+  there is no pr-merge bot*; the row `pr-merge (orca-bot) · 60m left` and `round 2 of 3 handed off 1m
+  ago · last reply fix-needed: required check failed: ci (failure) 1m ago · waiting for pr-merge`.
+  After releasing the claim and adding `loomwright:parked`: both *handed off, no pr-merge bot (per
+  the handoff log)* and *parked and nobody holds it*, the row *unclaimed*.
+- A direct `echo … >> …/handoff-log.jsonl` from this Claude Code session was refused by the
+  installed claim-guard hook's settings guard.
+- Dev-loaded in Orca 1.4.277: `orca plugin dev request . work.status` from the real worker read
+  the bot list and the log (3 entries); no project is set up on this machine, so no card. Unloaded
+  after. `orca plugin shot` was not taken: the live-panel shot opens the panel in the owner's
+  sidebar, and `--scenario` refuses while Orca's window is on screen.
