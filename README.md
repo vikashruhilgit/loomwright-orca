@@ -4,6 +4,10 @@ PR claims shared between Orca bots and Loomwright drains (`/review-pr`, `/automa
 never both work one PR. A claim is a marker comment plus the `loomwright:claimed` label on the PR,
 so Loomwright can honour it without Orca. The contract is [docs/CLAIM.md](docs/CLAIM.md).
 
+Per-project merge settings (merge rule, method, checks, dev bot) are set up in the **Projects**
+panel and kept in the plugin's own storage, which agents may read but not change:
+[docs/PROJECTS.md](docs/PROJECTS.md).
+
 | File | What it does |
 | --- | --- |
 | `src/claim.ts` | Marker parse/serialize, lease expiry, take / renew / release / check, race resolution. No Orca or Node imports. |
@@ -12,11 +16,17 @@ so Loomwright can honour it without Orca. The contract is [docs/CLAIM.md](docs/C
 | `src/worker.ts` | `claim.*` requests for the panel, the `agent.tool.before` / `terminal.send` guard, background claim index. |
 | `src/protocol.ts` | The panel ↔ worker request contract. |
 | `src/panel.tsx` | Claims on the focused repo's PRs; take / check / release by PR number. |
+| `src/project.ts` | Project settings: validation, the forced "ask", reading branch protection and the bot list. Pure. |
+| `src/projects-panel.tsx` | "Set up project": read the repo from GitHub, choose the rule, save; set-up projects; bots already serving a repo. |
+| `src/settings-guard.ts` | Refuses agent writes to the plugin's settings store (both hooks call it). Pure. |
+| `src/orca-cli.ts` | `orca bot list --json` from the worker (read-only). |
 | `hooks/claim-guard/` | The same guard as a Claude Code `PreToolUse` hook, for sessions Orca's plugin hooks do not reach (chat / structured workers, bots). [README](hooks/claim-guard/README.md). |
 
 Requests (also callable as `orca plugin dev request . <name> --data '<json>'`):
 `claim.take {repo, pr, holder?, kind?, leaseMinutes?}`, `claim.renew {repo, pr, holder?, leaseMinutes?}`,
-`claim.release {repo, pr, holder?}`, `claim.check {repo, pr}`, `claim.list {repo?}`, `claim.context`.
+`claim.release {repo, pr, holder?}`, `claim.check {repo, pr}`, `claim.list {repo?}`, `claim.context`,
+`project.list`, `project.get {repo}`, `project.probe {repo, baseBranch?}`, `project.save {repo, baseBranch, mergeRule, …}`,
+`project.remove {repo}`, `project.bots`.
 
 Settings: `holderId` (default `orca-bot@<hostname>`), `leaseMinutes` (30), `refreshSeconds` (60),
 `ghPath` (gh on PATH, then Homebrew's).

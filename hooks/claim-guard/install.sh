@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Adds the Loomwright claim guard to Claude Code's user settings as a PreToolUse hook on Bash, so
-# every Claude Code session on this machine (Orca terminal, Orca chat / structured worker, Orca
-# bot, plain `claude`) refuses writes to a PR someone else has claimed. Idempotent.
+# Adds the Loomwright claim guard to Claude Code's user settings as a PreToolUse hook on Bash and
+# the file tools, so every Claude Code session on this machine (Orca terminal, Orca chat /
+# structured worker, Orca bot, plain `claude`) refuses writes to a PR someone else has claimed,
+# and agent writes to the plugin's settings store. Idempotent.
 #
 #   hooks/claim-guard/install.sh --dry-run                # print the exact diff, change nothing
 #   hooks/claim-guard/install.sh                          # apply it (backs the file up first)
@@ -23,7 +24,7 @@ while [ $# -gt 0 ]; do
     --uninstall) mode=uninstall ;;
     --settings) settings="${2:?--settings needs a file}"; shift ;;
     --node) node="${2:?--node needs a path}"; shift ;;
-    -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 64 ;;
   esac
   shift

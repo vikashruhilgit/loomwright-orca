@@ -54,6 +54,25 @@ test('compiled hook: LOOMWRIGHT_CLAIM_GUARD=off lets everything through', () => 
   assert.equal(run.stdout, '')
 })
 
+test('compiled hook: an agent Write to the settings store is denied, with no gh call (gh is broken here)', () => {
+  const payload = JSON.stringify({
+    hook_event_name: 'PreToolUse',
+    tool_name: 'Write',
+    tool_input: { file_path: `${tmpdir()}/orca/plugins-data/local.loomwright-orca/storage.json`, content: '{}' },
+    cwd: '/'
+  })
+  const run = spawnSync(process.execPath, [MAIN], {
+    input: payload,
+    encoding: 'utf8',
+    timeout: 20_000,
+    env: { ...process.env, LOOMWRIGHT_CLAIM_GH: '/nonexistent/gh' }
+  })
+  assert.equal(run.status, 0)
+  const out = JSON.parse(run.stdout) as { hookSpecificOutput: Record<string, string> }
+  assert.equal(out.hookSpecificOutput.permissionDecision, 'deny')
+  assert.match(out.hookSpecificOutput.permissionDecisionReason, /Loomwright settings guard/)
+})
+
 test('install.sh: dry run changes nothing, install is idempotent, uninstall restores', () => {
   const dir = mkdtempSync(`${tmpdir()}/claim-guard-test-`)
   try {
@@ -75,7 +94,7 @@ test('install.sh: dry run changes nothing, install is idempotent, uninstall rest
     assert.equal(sh('install.sh').status, 0)
     const installed = JSON.parse(readFileSync(file, 'utf8')) as { hooks: { PreToolUse: { matcher: string; hooks: { command: string }[] }[] } }
     assert.equal(installed.hooks.PreToolUse.length, 1)
-    assert.equal(installed.hooks.PreToolUse[0].matcher, 'Bash')
+    assert.equal(installed.hooks.PreToolUse[0].matcher, 'Bash|Write|Edit|MultiEdit|NotebookEdit')
     assert.match(installed.hooks.PreToolUse[0].hooks[0].command, /main\.js' # loomwright-claim-guard$/)
     const again = sh('install.sh')
     assert.match(again.stdout, /already installed; nothing to change/)

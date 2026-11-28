@@ -193,3 +193,80 @@ export function gitRunner(): GhRunner {
       )
     })
 }
+
+// --- Project setup reads (all GET; nothing here writes to GitHub) ------------------------------
+
+export type RepoInfo = {
+  fullName: string
+  defaultBranch: string
+  allowSquash: boolean
+  allowMerge: boolean
+  allowRebase: boolean
+  deleteBranchOnMerge: boolean
+}
+
+/** The repo, or null when GitHub says it does not exist (or this login cannot see it). */
+export async function repoInfo(run: GhRunner, repo: string): Promise<RepoInfo | null> {
+  try {
+    const out = await run(['api', `repos/${checkRepo(repo)}`])
+    const raw = JSON.parse(out) as {
+      full_name: string
+      default_branch: string
+      allow_squash_merge?: boolean
+      allow_merge_commit?: boolean
+      allow_rebase_merge?: boolean
+      delete_branch_on_merge?: boolean
+    }
+    return {
+      fullName: raw.full_name,
+      defaultBranch: raw.default_branch,
+      // Without admin rights GitHub leaves the allow_* fields out: unknown counts as allowed.
+      allowSquash: raw.allow_squash_merge ?? true,
+      allowMerge: raw.allow_merge_commit ?? true,
+      allowRebase: raw.allow_rebase_merge ?? true,
+      deleteBranchOnMerge: raw.delete_branch_on_merge ?? false
+    }
+  } catch (error) {
+    if (/HTTP 404|Not Found/i.test((error as Error).message)) return null
+    throw error
+  }
+}
+
+/** A branch name in a REST path: each segment encoded, the slashes kept. */
+function encodePath(branch: string): string {
+  return branch.split('/').map(encodeURIComponent).join('/')
+}
+
+export async function branchExists(run: GhRunner, repo: string, branch: string): Promise<boolean> {
+  try {
+    await run(['api', `repos/${checkRepo(repo)}/branches/${encodePath(branch)}`, '--jq', '.name'])
+    return true
+  } catch (error) {
+    if (/HTTP 404|Branch not found|Not Found/i.test((error as Error).message)) return false
+    throw error
+  }
+}
+
+/** Classic branch protection. GitHub answers 404 "Branch not protected" for an unprotected branch
+ *  and a bare 404 / 403 when this login is not an admin, which is unreadable, not unprotected. */
+export async function branchProtection(
+  run: GhRunner,
+  repo: string,
+  branch: string
+): Promise<{ state: 'protected'; body: unknown } | { state: 'unprotected' | 'unreadable'; why?: string }> {
+  try {
+    const out = await run(['api', `repos/${checkRepo(repo)}/branches/${encodePath(branch)}/protection`])
+    return { state: 'protected', body: JSON.parse(out) as unknown }
+  } catch (error) {
+    const message = (error as Error).message
+    if (/Branch not protected/i.test(message)) return { state: 'unprotected' }
+    if (/HTTP 40[34]|Not Found|Forbidden/i.test(message)) return { state: 'unreadable', why: 'needs admin on the repo' }
+    throw error
+  }
+}
+
+/** The ruleset rules that apply to a branch (readable without admin). */
+export async function branchRules(run: GhRunner, repo: string, branch: string): Promise<unknown[]> {
+  const out = await run(['api', '--paginate', '--slurp', `repos/${checkRepo(repo)}/rules/branches/${encodePath(branch)}`])
+  return (JSON.parse(out) as unknown[][]).flat()
+}

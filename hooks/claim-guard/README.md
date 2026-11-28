@@ -4,9 +4,11 @@ The Orca plugin's guard (`agent.tool.before`) only reaches Claude Code agents in
 **terminals**. Orca chat / structured sessions, bots among them, run Claude Code with no plugin
 hook (`ORCA_STRUCTURED_SESSION=1`; the Orca-side fix is tracked in
 [#3](https://github.com/vikashruhilgit/loomwright-orca/issues/3)).
-This hook closes that gap from Claude Code's side. It is a `PreToolUse` command hook on `Bash`
-that refuses a command writing to a PR someone else holds a live claim on
-([docs/CLAIM.md](../../docs/CLAIM.md)). Once it is in `~/.claude/settings.json`, it runs in every
+This hook closes that gap from Claude Code's side. It is a `PreToolUse` command hook on
+`Bash|Write|Edit|MultiEdit|NotebookEdit` that refuses a command writing to a PR someone else holds
+a live claim on ([docs/CLAIM.md](../../docs/CLAIM.md)), and any agent write to the plugin's
+settings store ([docs/PROJECTS.md](../../docs/PROJECTS.md#the-guard); decided from the tool call
+alone, in every repo, with no GitHub call). Once it is in `~/.claude/settings.json`, it runs in every
 Claude Code session on the machine: Orca terminal, Orca chat / structured worker, Orca bot, and
 plain `claude`.
 
@@ -58,7 +60,10 @@ There are limits, stated plainly:
   place, and re-run `install.sh` after moving it.
 - **The command text is all it reads.** A script that calls `gh` or `git push` internally
   (`bash x.sh`) is not seen, the same as in the Orca guard.
-- **It applies to the `Bash` tool only.** MCP or other tools that write to GitHub are not seen.
+- **PR writes: the `Bash` tool only.** MCP or other tools that write to GitHub are not seen. The
+  settings-store check also covers `Write`, `Edit`, `MultiEdit` and `NotebookEdit`.
+- **An install from before the settings guard** matches `Bash` only. Re-run `install.sh`; it
+  replaces its own entry with the wider matcher.
 - **The kill switch:** `LOOMWRIGHT_CLAIM_GUARD=off` in a session's environment turns the guard
   off for that session.
 
@@ -84,7 +89,7 @@ hooks/claim-guard/install.sh              # applies it; backs the file up first
 hooks/claim-guard/uninstall.sh [--dry-run]
 ```
 
-- **What install adds:** one `PreToolUse` group, `{"matcher": "Bash", "hooks": [{"type": "command",
+- **What install adds:** one `PreToolUse` group, `{"matcher": "Bash|Write|Edit|MultiEdit|NotebookEdit", "hooks": [{"type": "command",
   "command": "'<node>' '<checkout>/hooks/claim-guard/lib/hooks/claim-guard/src/main.js' # loomwright-claim-guard", "timeout": 60}]}`.
   It is appended after the hooks already there, and every other part of the file is left as is.
 - **Re-running install** changes nothing. If the checkout or node path changed, it replaces its

@@ -2,7 +2,7 @@
 // Adds or removes the claim-guard hook in a Claude Code settings object, idempotently. Pure: the
 // install script reads and writes the file (and shows the diff); tests drive this directly.
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.HOOK_TIMEOUT_SECONDS = exports.TAG = void 0;
+exports.HOOK_TIMEOUT_SECONDS = exports.MATCHER = exports.TAG = void 0;
 exports.hookCommand = hookCommand;
 exports.removeHook = removeHook;
 exports.addHook = addHook;
@@ -17,6 +17,9 @@ function quote(path) {
 function hookCommand(node, script) {
     return `${quote(node)} ${quote(script)} ${exports.TAG}`;
 }
+/** The tools the hook sees: Bash for PR writes and settings-store writes, the file tools for
+ *  settings-store writes (src/settings-guard.ts). A regex, as Claude Code matches it. */
+exports.MATCHER = 'Bash|Write|Edit|MultiEdit|NotebookEdit';
 /** Claude Code's per-hook timeout, in seconds: a few `gh api` reads on a cold cache. */
 exports.HOOK_TIMEOUT_SECONDS = 60;
 function isObj(value) {
@@ -52,7 +55,7 @@ function removeHook(settings) {
         delete next.hooks;
     return next;
 }
-/** `settings` with exactly one claim-guard entry running `command`: a `Bash` PreToolUse group of
+/** `settings` with exactly one claim-guard entry running `command`: a `MATCHER` PreToolUse group of
  *  its own, appended after the hooks already there. Already installed as-is: unchanged. */
 function addHook(settings, command) {
     const hasExactly = (() => {
@@ -63,7 +66,7 @@ function addHook(settings, command) {
             ? group.hooks.filter(isOurs).map((item) => ({ group, item }))
             : []);
         return (ours.length === 1 &&
-            ours[0].group.matcher === 'Bash' &&
+            ours[0].group.matcher === exports.MATCHER &&
             isObj(ours[0].item) &&
             ours[0].item.command === command &&
             ours[0].item.timeout === exports.HOOK_TIMEOUT_SECONDS);
@@ -77,7 +80,7 @@ function addHook(settings, command) {
     if (!Array.isArray(hooks.PreToolUse))
         hooks.PreToolUse = [];
     hooks.PreToolUse.push({
-        matcher: 'Bash',
+        matcher: exports.MATCHER,
         hooks: [{ type: 'command', command, timeout: exports.HOOK_TIMEOUT_SECONDS }]
     });
     return next;
