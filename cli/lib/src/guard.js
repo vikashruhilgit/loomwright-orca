@@ -9,6 +9,7 @@ exports.decide = decide;
 // awaited call (an awaited call can time out and let the action through); the worker keeps the
 // claim index and workspace map this reads fresh in the background.
 const claim_1 = require("./claim");
+const NO_PUSH = { force: false, delete: false, all: false, defaultBranch: false };
 /** `gh pr` subcommands that change a PR, and the flags of each that take a value. */
 const GH_PR_WRITES = {
     merge: ['-b', '--body', '-F', '--body-file', '-t', '--subject', '-A', '--author-email', '--match-head-commit'],
@@ -121,12 +122,22 @@ function parseGhPr(args) {
             positional = arg;
     }
     const ref = positional ? prRef(positional) : { repo: null, pr: null, branch: null };
-    return { tool: 'gh pr', repo: ref.repo ?? repo, pr: ref.pr, branch: ref.branch };
+    // `--disable-auto` turns auto-merge off: a PR write, not a merge.
+    const merge = sub === 'merge' && !args.includes('--disable-auto');
+    return { tool: 'gh pr', repo: ref.repo ?? repo, pr: ref.pr, branch: ref.branch, merge };
 }
+/** GraphQL mutations that merge a PR, now or when its checks pass. */
+const GRAPHQL_MERGE = /\b(?:mergePullRequest|enablePullRequestAutoMerge)\b/;
 function parseGhApi(args) {
     let method = null;
     let hasFields = false;
     let path = null;
+    const fields = {};
+    const field = (value) => {
+        hasFields = true;
+        if (value && value.includes('='))
+            fields[value.slice(0, value.indexOf('='))] = value.slice(value.indexOf('=') + 1);
+    };
     for (let i = 0; i < args.length; i += 1) {
         const arg = args[i];
         if (arg === '-X' || arg === '--method')
@@ -135,48 +146,141 @@ function parseGhApi(args) {
             method = arg.slice(9).toUpperCase();
         else if (/^-X[A-Za-z]+$/.test(arg))
             method = arg.slice(2).toUpperCase();
-        else if (['-f', '-F', '--field', '--raw-field', '--input'].includes(arg)) {
+        else if (['-f', '-F', '--field', '--raw-field'].includes(arg))
+            field(args[++i]);
+        else if (/^--(field|raw-field)=/.test(arg))
+            field(arg.slice(arg.indexOf('=') + 1));
+        else if (arg === '--input') {
             hasFields = true;
             i += 1;
         }
-        else if (/^--(field|raw-field|input)=/.test(arg))
+        else if (arg.startsWith('--input='))
             hasFields = true;
         else if (['-H', '--header', '-q', '--jq', '-t', '--template', '--hostname', '--cache', '-p', '--preview'].includes(arg))
             i += 1;
         else if (!arg.startsWith('-') && path === null)
             path = arg;
     }
+    if (path === 'graphql') {
+        return args.some((a) => GRAPHQL_MERGE.test(a)) ? { tool: 'gh graphql', repo: null, pr: null, branch: null, merge: true } : null;
+    }
     const effective = method ?? (hasFields ? 'POST' : 'GET');
     if (effective === 'GET' || effective === 'HEAD' || !path)
         return null;
-    const match = /^\/?repos\/([^/]+)\/([^/]+)\/(?:pulls|issues)\/(\d+)(?:[/?]|$)/.exec(path);
-    if (!match)
+    const repoPart = /^\/?repos\/([^/]+)\/([^/?]+)(\/[^?]*)?/.exec(path);
+    if (!repoPart)
         return null;
-    const repo = match[1] === '{owner}' || match[2] === '{repo}' ? null : `${match[1]}/${match[2]}`;
-    return { tool: 'gh api', repo, pr: Number(match[3]), branch: null };
+    const repo = repoPart[1] === '{owner}' || repoPart[2] === '{repo}' ? null : `${repoPart[1]}/${repoPart[2]}`;
+    const rest = repoPart[3] ?? '';
+    const pull = /^\/(?:pulls|issues)\/(\d+)(\/[^?]*)?$/.exec(rest);
+    if (pull) {
+        const merge = /^\/pulls\//.test(rest) && /^\/merge\/?$/.test(pull[2] ?? '') && effective === 'PUT';
+        return { tool: 'gh api', repo, pr: Number(pull[1]), branch: null, merge };
+    }
+    // Branch writes through the REST API: what `git push` does, without git.
+    const ref = /^\/git\/refs\/heads\/(.+?)\/?$/.exec(rest);
+    if (ref) {
+        return {
+            tool: 'gh api',
+            repo,
+            pr: null,
+            branch: ref[1],
+            push: { ...NO_PUSH, force: /^true$/i.test(fields.force ?? ''), delete: effective === 'DELETE' }
+        };
+    }
+    if (/^\/git\/refs\/?$/.test(rest) && effective === 'POST') {
+        const name = (fields.ref ?? '').replace(/^refs\/heads\//, '');
+        return name && !name.startsWith('refs/') ? { tool: 'gh api', repo, pr: null, branch: name, push: NO_PUSH } : null;
+    }
+    if (/^\/merges\/?$/.test(rest) && effective === 'POST') {
+        // Merges `head` into `base` directly on GitHub: a write to base, with no PR.
+        return { tool: 'gh api', repo, pr: null, branch: fields.base || null, push: { ...NO_PUSH, defaultBranch: !fields.base } };
+    }
+    if (/^\/contents\//.test(rest) && (effective === 'PUT' || effective === 'DELETE')) {
+        return { tool: 'gh api', repo, pr: null, branch: fields.branch || null, push: { ...NO_PUSH, defaultBranch: !fields.branch } };
+    }
+    return null;
 }
 const GIT_PUSH_VALUE_FLAGS = ['-o', '--push-option', '--repo', '--receive-pack', '--exec'];
+/** One target per refspec: `git push origin a +b :c` writes a, force-writes b and deletes c. */
 function parseGitPush(args) {
     const positional = [];
+    let force = false;
+    let del = false;
+    let all = false;
+    let tags = false;
     for (let i = 0; i < args.length; i += 1) {
         const arg = args[i];
-        if (arg.startsWith('-')) {
-            if (GIT_PUSH_VALUE_FLAGS.includes(arg))
+        if (arg === '--')
+            continue;
+        if (arg.startsWith('--')) {
+            const name = arg.includes('=') ? arg.slice(0, arg.indexOf('=')) : arg;
+            if (name === '--force' || name === '--force-with-lease' || name === '--force-if-includes')
+                force = true;
+            else if (name === '--delete')
+                del = true;
+            else if (name === '--all' || name === '--branches')
+                all = true;
+            else if (name === '--mirror') {
+                all = true;
+                force = true;
+            }
+            else if (name === '--tags')
+                tags = true;
+            else if (!arg.includes('=') && GIT_PUSH_VALUE_FLAGS.includes(arg))
                 i += 1;
+            continue;
+        }
+        if (arg.startsWith('-') && arg.length > 1) {
+            if (GIT_PUSH_VALUE_FLAGS.includes(arg)) {
+                i += 1;
+                continue;
+            }
+            // Bundled short flags: `-fu`, `-uf`, `-d`.
+            const letters = arg.slice(1);
+            if (/^[A-Za-z]+$/.test(letters)) {
+                if (letters.includes('f'))
+                    force = true;
+                if (letters.includes('d'))
+                    del = true;
+            }
             continue;
         }
         positional.push(arg);
     }
-    // `git push [remote] [refspec]`: no refspec, or HEAD, pushes the current branch.
-    const refspec = positional[1];
-    let dst = refspec ?? '';
-    if (dst.includes(':'))
-        dst = dst.slice(dst.indexOf(':') + 1);
-    dst = dst.replace(/^\+/, '').replace(/^refs\/heads\//, '');
     // A GitHub URL as the remote names the repo; a remote name (`origin`) is the cwd's repo.
     const url = /github\.com[:/]([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?\/?$/.exec(positional[0] ?? '');
     const repo = url ? `${url[1]}/${url[2]}` : null;
-    return { tool: 'git push', repo, pr: null, branch: dst === '' || dst === 'HEAD' ? null : dst };
+    const remote = !url && positional[0] && !/[:/]/.test(positional[0]) ? positional[0] : null;
+    const base = { tool: 'git push', repo, pr: null, remote };
+    if (all)
+        return [{ ...base, branch: null, push: { ...NO_PUSH, force, delete: del, all: true } }];
+    const refspecs = positional.slice(1);
+    // `git push [remote]` with no refspec pushes the current branch; `--tags` alone pushes tags only.
+    if (refspecs.length === 0)
+        return tags ? [] : [{ ...base, branch: null, push: { ...NO_PUSH, force } }];
+    const out = [];
+    for (const spec of refspecs) {
+        let s = spec;
+        let f = force;
+        let d = del;
+        if (s.startsWith('+')) {
+            f = true;
+            s = s.slice(1);
+        }
+        let dst = s;
+        if (s.includes(':')) {
+            const src = s.slice(0, s.indexOf(':'));
+            dst = s.slice(s.indexOf(':') + 1) || src;
+            if (src === '')
+                d = true;
+        }
+        if (/^refs\/tags\//.test(dst))
+            continue;
+        dst = dst.replace(/^refs\/heads\//, '');
+        out.push({ ...base, branch: dst === '' || dst === 'HEAD' ? null : dst, push: { ...NO_PUSH, force: f, delete: d } });
+    }
+    return out;
 }
 /** `node …/merge-step.js --repo o/r --pr N --apply`: the pr-merge bot's merge (docs/HANDOFF.md).
  *  Its `gh pr merge` runs inside node, out of the guard's sight, so the call itself counts as a
@@ -204,28 +308,29 @@ function parseMergeStep(args) {
     }
     // An unreadable PR number still names the repo's PRs: match nothing rather than guess, but
     // merge-step refuses a missing --pr itself.
-    return pr === null ? null : { tool: 'merge-step', repo, pr, branch: null };
+    return pr === null ? null : { tool: 'merge-step', repo, pr, branch: null, merge: true };
 }
-/** Every PR write the command line would make, in order. */
+/** Every PR or branch write the command line would make, in order. */
 function findWrites(line) {
     const targets = [];
     let cwd = null;
     for (const words of splitCommands(line)) {
         let i = 0;
         let declaredHolder = null;
-        while (i < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i])) {
-            const [name, value] = [words[i].slice(0, words[i].indexOf('=')), words[i].slice(words[i].indexOf('=') + 1)];
+        let ghRepo = null;
+        const assignment = (word) => {
+            const [name, value] = [word.slice(0, word.indexOf('=')), word.slice(word.indexOf('=') + 1)];
             if (name === 'LOOMWRIGHT_CLAIM_HOLDER')
                 declaredHolder = value;
-            i += 1;
-        }
+            if (name === 'GH_REPO' && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(value))
+                ghRepo = value;
+        };
+        while (i < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]))
+            assignment(words[i++]);
         if (words[i] === 'env') {
             i += 1;
-            while (i < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i])) {
-                if (words[i].startsWith('LOOMWRIGHT_CLAIM_HOLDER='))
-                    declaredHolder = words[i].slice(24);
-                i += 1;
-            }
+            while (i < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]))
+                assignment(words[i++]);
         }
         const program = words[i];
         const rest = words.slice(i + 1);
@@ -233,15 +338,14 @@ function findWrites(line) {
             cwd = rest[0] ?? null;
             continue;
         }
-        let found = null;
+        let found = [];
         let commandCwd = cwd;
         if (program === 'gh') {
             const args = [...rest];
             // gh's global -R may come before the subcommand only for `gh pr`; keep it simple.
-            if (args[0] === 'pr')
-                found = parseGhPr(args.slice(1));
-            else if (args[0] === 'api')
-                found = parseGhApi(args.slice(1));
+            const one = args[0] === 'pr' ? parseGhPr(args.slice(1)) : args[0] === 'api' ? parseGhApi(args.slice(1)) : null;
+            if (one)
+                found = [{ ...one, repo: one.repo ?? (one.tool === 'gh graphql' ? null : ghRepo) }];
         }
         else if (program === 'git') {
             let j = 0;
@@ -256,10 +360,21 @@ function findWrites(line) {
                 found = parseGitPush(rest.slice(j + 1));
         }
         else if (program && /(?:^|\/)node(?:\.exe)?$/.test(program)) {
-            found = parseMergeStep(rest);
+            const one = parseMergeStep(rest);
+            if (one)
+                found = [one];
         }
-        if (found)
-            targets.push({ ...found, cwd: commandCwd, declaredHolder, command: words.join(' ') });
+        for (const one of found) {
+            targets.push({
+                merge: false,
+                push: null,
+                remote: null,
+                ...one,
+                cwd: commandCwd,
+                declaredHolder,
+                command: words.join(' ')
+            });
+        }
     }
     return targets;
 }
@@ -288,6 +403,10 @@ function decide(input) {
     if (live.length === 0)
         return null;
     for (const target of findWrites(input.line)) {
+        // A write with no PR and no branch outside `git push` (a GraphQL merge, a contents commit
+        // to the default branch) names nothing a claim can match; the project policy covers those.
+        if (target.tool === 'gh graphql' || (target.tool === 'gh api' && target.pr === null && target.branch === null))
+            continue;
         const context = target.cwd ? contextForCwd(input, target.cwd) : input.context;
         const repo = target.repo ?? context.repo;
         const branch = target.pr === null ? (target.branch ?? context.branch) : null;

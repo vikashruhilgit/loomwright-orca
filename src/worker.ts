@@ -60,7 +60,28 @@ import {
 } from './project'
 import type { BotList, ClaimList, ClaimRow, ProjectSaveResult } from './protocol'
 import { realRunsDeps, registerRuns, type RunsDeps } from './runs-worker'
-import { pluginsDataDir, settingsLineDenial, settingsStoreDir, settingsWriteDenial } from './settings-guard'
+import { approvalsDir, fsApprovalStore, writeApproval } from './approvals-fs'
+import {
+  APPROVAL_DEFAULT_MINUTES,
+  approvalsNeeded,
+  askBeforePushDenial,
+  consumeApproval,
+  newApproval,
+  policyDenial,
+  policyOf,
+  type ApprovalStore,
+  type ProjectPolicy,
+  type PushApproval
+} from './policy'
+import {
+  guardPaths,
+  installedGuardDirs,
+  pluginsDataDir,
+  settingsLineDenial,
+  settingsStoreDir,
+  settingsWriteDenial,
+  type GuardPaths
+} from './settings-guard'
 import { listOpenPulls } from './work'
 import { registerWork, type WorkDeps } from './work-worker'
 
@@ -91,6 +112,13 @@ export type WorkerDeps = {
   runs?: RunsDeps
   /** The Work panel's `work.status` (src/work-worker.ts); absent: not registered. */
   work?: WorkDeps
+  /** What the settings guard protects (src/settings-guard.ts); absent: the patterns only. */
+  guardPaths?: () => GuardPaths
+  /** Push approvals (src/policy.ts): where they are consumed, and how the panel's button writes
+   *  one. Absent: no approval can be found, so askBeforePush refuses every push. */
+  approvals?: { store: () => ApprovalStore; write: (approval: PushApproval) => string }
+  /** Random approval ids (tests pass a fixed one). */
+  newId?: () => string
 }
 
 export function realBackend(settings: { ghPath?: string }): Backend {
@@ -324,24 +352,67 @@ export function activateWith(orca: OrcaWorkerApi, deps: WorkerDeps): () => void 
     return found ? contextOf(found) : null
   }
 
+  /** Set-up projects' policy fields, kept in memory for the hooks (which cannot await storage). */
+  let policies: ProjectPolicy[] = []
+  async function refreshPolicies(): Promise<void> {
+    if (!hasStorage()) return
+    try {
+      policies = (await readProjects()).map(policyOf).filter((p): p is ProjectPolicy => p !== null)
+    } catch (error) {
+      orca.log(`project policies unreadable: ${(error as Error).message}`)
+    }
+  }
+
+  function settingsContext(cwd: string | null) {
+    return deps.guardPaths ? { paths: deps.guardPaths(), cwd } : undefined
+  }
+
   function guard(line: string, context: CommandContext): { deny: string } | undefined {
-    const decision = decide({
-      line,
-      context,
-      contextOfPath,
-      claims: liveClaims(),
-      localHolder: holder,
-      now: deps.now()
-    })
-    if (!decision) return undefined
-    orca.log(`denied: ${decision.target.command} (${decision.claim.repo}#${decision.claim.pr} held by ${decision.claim.claim.holder})`)
-    return { deny: decision.deny }
+    // The project policy (merges, the base branch) first: it needs no claim index.
+    const policyInput = { line, context, contextOfPath, projects: policies, sessionHolder: holder }
+    const policy = policyDenial(policyInput)
+    if (policy) {
+      orca.log(`denied (${policy.rule}): ${policy.target.command}`)
+      return { deny: policy.deny }
+    }
+    const decision = line.includes('<!-- loomwright-claim v1')
+      ? null
+      : decide({
+          line,
+          context,
+          contextOfPath,
+          claims: liveClaims(),
+          localHolder: holder,
+          now: deps.now()
+        })
+    if (decision) {
+      orca.log(`denied: ${decision.target.command} (${decision.claim.repo}#${decision.claim.pr} held by ${decision.claim.claim.holder})`)
+      return { deny: decision.deny }
+    }
+    // Ask-before-push last, so an approval is spent only on a push that would otherwise run.
+    for (const need of approvalsNeeded(policyInput)) {
+      let used: ReturnType<typeof consumeApproval>
+      try {
+        used = deps.approvals ? consumeApproval(deps.approvals.store(), { ...need, line }, deps.now()) : { ok: false, why: 'no approval folder is known' }
+      } catch (error) {
+        used = { ok: false, why: `approvals unreadable (${(error as Error).message})` }
+      }
+      if (!used.ok) {
+        orca.log(`denied (ask-before-push): ${need.command}`)
+        return { deny: askBeforePushDenial(need.repo, need.branches, used.why) }
+      }
+      orca.log(`push approved by the owner: ${need.command} (${used.used})`)
+    }
+    return undefined
   }
 
   orca.hooks.on('agent.tool.before', (event) => {
-    const settingsDeny = settingsWriteDenial(event.tool, event.input)
+    const byId = workspaceOfHookId(event.workspaceId)
+    const workspace =
+      byId ?? workspaces.find((w) => w.id === terminalWorkspace.get(event.terminalId ?? ''))
+    const settingsDeny = settingsWriteDenial(event.tool, event.input, settingsContext(workspace?.path ?? null))
     if (settingsDeny) {
-      orca.log(`denied: ${event.tool} on the settings store`)
+      orca.log(`denied: ${event.tool} on a protected settings file`)
       return { deny: settingsDeny }
     }
     if (event.tool !== 'Bash') return undefined
@@ -349,9 +420,6 @@ export function activateWith(orca: OrcaWorkerApi, deps: WorkerDeps): () => void 
     const command =
       input && typeof input === 'object' && !Array.isArray(input) ? input.command : undefined
     if (typeof command !== 'string') return undefined
-    const byId = workspaceOfHookId(event.workspaceId)
-    const workspace =
-      byId ?? workspaces.find((w) => w.id === terminalWorkspace.get(event.terminalId ?? ''))
     if (findWrites(command).length > 0) {
       // Which id the hook carries, and whether workspace.list knows it: see docs/CLAIM.md.
       orca.log(
@@ -364,12 +432,12 @@ export function activateWith(orca: OrcaWorkerApi, deps: WorkerDeps): () => void 
   })
 
   orca.hooks.on('terminal.send', (event) => {
-    const settingsDeny = settingsLineDenial(event.text)
+    const workspace = workspaces.find((w) => w.id === terminalWorkspace.get(event.terminalId))
+    const settingsDeny = settingsLineDenial(event.text, settingsContext(workspace?.path ?? null))
     if (settingsDeny) {
-      orca.log('denied: terminal text on the settings store')
+      orca.log('denied: terminal text on a protected settings file')
       return { deny: settingsDeny }
     }
-    const workspace = workspaces.find((w) => w.id === terminalWorkspace.get(event.terminalId))
     return guard(event.text, contextOf(workspace))
   })
 
@@ -612,6 +680,7 @@ export function activateWith(orca: OrcaWorkerApi, deps: WorkerDeps): () => void 
     const settled = settle({ ...draft, repo: found.repo }, found, deps.now())
     if (!settled.ok) return settled
     await orca.storage.set(storageKey(settled.project.repo), settled.project as unknown as JsonObject)
+    await refreshPolicies()
     const bots = await readBots()
     orca.panels.post('project.changed', { repo: settled.project.repo })
     return { ...settled, next: nextSteps(settled.project, bots.error ? null : bots.bots.map((b) => b.name)) }
@@ -623,8 +692,26 @@ export function activateWith(orca: OrcaWorkerApi, deps: WorkerDeps): () => void 
     const key = storageKey(repo)
     const existed = (await orca.storage.get(key)) !== null
     if (existed) await orca.storage.delete(key)
+    await refreshPolicies()
     orca.panels.post('project.changed', { repo })
     return { removed: existed }
+  })
+
+  orca.panels.handle('project.approvePush', async (input) => {
+    const repo = checkRepoInput(input)
+    if (input.branch !== undefined && input.branch !== null && (typeof input.branch !== 'string' || !/^[A-Za-z0-9._/-]{1,200}$/.test(input.branch))) {
+      throw invalid('branch must be a branch name, or left out for any branch')
+    }
+    if (input.minutes !== undefined && (!Number.isInteger(input.minutes) || input.minutes < 1)) throw invalid('minutes must be a whole number of minutes')
+    if (!hasStorage()) throw Object.assign(new Error('storage:own is not granted'), { code: 'capability_denied' })
+    const stored = await orca.storage.get(storageKey(repo))
+    const policy = policyOf(stored)
+    if (!policy) return { ok: false as const, reason: `${repo} is not set up` }
+    if (!deps.approvals) return { ok: false as const, reason: 'push approvals are not available in this worker' }
+    const approval = newApproval(policy.repo, input.branch ?? null, deps.now(), input.minutes ?? APPROVAL_DEFAULT_MINUTES, (deps.newId ?? randomId)())
+    const file = deps.approvals.write(approval)
+    orca.log(`push approval written for ${policy.repo}${approval.branch ? `@${approval.branch}` : ''} until ${approval.expiresAt}`)
+    return { ok: true as const, approval, file, askBeforePush: policy.askBeforePush }
   })
 
   orca.panels.handle('project.bots', () => readBots())
@@ -634,7 +721,8 @@ export function activateWith(orca: OrcaWorkerApi, deps: WorkerDeps): () => void 
 
   // --- Start -----------------------------------------------------------------------------------
 
-  void loadSettings().then(() => {
+  void loadSettings().then(async () => {
+    await refreshPolicies()
     if (!deps.timers) return
     void refreshAll()
     timer = setInterval(() => void refreshAll(), refreshSeconds * 1000)
@@ -647,6 +735,33 @@ export function activateWith(orca: OrcaWorkerApi, deps: WorkerDeps): () => void 
 }
 
 let stop: (() => void) | null = null
+
+function randomId(): string {
+  return `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 10)}`
+}
+
+/** The settings guard's paths on this machine: the store, Claude Code's and Orca's settings, and
+ *  every checkout `~/.claude/settings.json` runs the claim guard from (re-read every 30 s). */
+let pathsCache: { at: number; paths: GuardPaths } | null = null
+function realGuardPaths(): GuardPaths {
+  const now = Date.now()
+  if (pathsCache && now - pathsCache.at < 30_000) return pathsCache.paths
+  let settings = ''
+  try {
+    settings = readFileSync(`${homedir()}/.claude/settings.json`, 'utf8')
+  } catch {
+    settings = ''
+  }
+  const paths = guardPaths({
+    platform: platform(),
+    home: homedir(),
+    appData: process.env.APPDATA,
+    guardDirs: installedGuardDirs(settings),
+    storeDir: realStoreDir()
+  })
+  pathsCache = { at: now, paths }
+  return paths
+}
 
 function realStoreDir(): string {
   const dataDir = pluginsDataDir(platform(), homedir(), process.env.APPDATA)
@@ -683,7 +798,12 @@ export default function activate(orca: OrcaWorkerApi): void {
     timers: true,
     runs: realRunsDeps({ execFile, readdir: readdirSync, exists: existsSync, home: homedir(), repoOfPath: (path) => repoOfPath(path, gitRunner()) }),
     work: realWorkDeps(),
-    storeDir: realStoreDir
+    storeDir: realStoreDir,
+    guardPaths: realGuardPaths,
+    approvals: {
+      store: () => fsApprovalStore(approvalsDir(realStoreDir())),
+      write: (approval) => writeApproval(approvalsDir(realStoreDir()), approval)
+    }
   })
 }
 

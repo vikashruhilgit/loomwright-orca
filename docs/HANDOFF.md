@@ -196,6 +196,8 @@ PR is approved (rows 12, 14). The owner's own `ask` holds even when approved.
 
 `--apply` merges only when the decision is `merge`, and then only if all of these hold:
 
+0. **The caller may merge this project**: `pr-merge`, or a holder in the project's `mergers`
+   ([GUARD.md](GUARD.md) rule 1). Anyone else: refused (`not-merger`), even holding the claim.
 1. **The caller holds the claim.** `LOOMWRIGHT_CLAIM_HOLDER` (or `--holder`) must be the live
    holder, read from GitHub just before merging. No holder, someone else, or nobody: refused
    (`no-holder`, `not-holder`).

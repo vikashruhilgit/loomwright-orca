@@ -2,8 +2,10 @@
 // person would, with no network: GitHub is never reached (non-writes, the kill switch, and a gh
 // that does not exist). The live deny/allow on a real PR is in hooks/claim-guard/README.md.
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { platform, tmpdir } from 'node:os'
+import { approvalFileName, newApproval } from '../../../src/policy'
+import { pluginsDataDir } from '../../../src/settings-guard'
 import { assert, test } from 'orca/testing'
 
 declare const process: { cwd(): string; env: Record<string, string | undefined>; execPath: string }
@@ -103,5 +105,146 @@ test('install.sh: dry run changes nothing, install is idempotent, uninstall rest
     assert.equal(readFileSync(file, 'utf8'), original)
   } finally {
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+// --- The guard on push, merge and settings edits, against a temp HOME (never the real one) --------
+
+type Out = { hookSpecificOutput?: { permissionDecision?: string; permissionDecisionReason?: string } }
+
+/** A temp HOME with a Claude settings file, a plugin store with one project, and a stand-in gh
+ *  that answers "no PRs, no comments". Every path the hook computes from HOME lands in it. */
+function tempHome(project: Record<string, unknown>) {
+  const home = mkdtempSync(`${tmpdir()}/claim-guard-home-`)
+  const orcaData = pluginsDataDir(platform(), home).replace(/\/plugins-data$/, '')
+  const store = `${orcaData}/plugins-data/local.loomwright-orca`
+  mkdirSync(`${store}/push-approvals`, { recursive: true })
+  mkdirSync(`${orcaData}/profiles/p`, { recursive: true })
+  mkdirSync(`${home}/.claude`, { recursive: true })
+  const settings = `${JSON.stringify({ model: 'x' }, null, 2)}\n`
+  writeFileSync(`${home}/.claude/settings.json`, settings)
+  writeFileSync(`${store}/storage.json`, JSON.stringify({ [`project:${String(project.repo).toLowerCase()}`]: project }))
+  const gh = `${home}/fake-gh`
+  writeFileSync(gh, "#!/bin/sh\necho '[[]]'\n", { mode: 0o755 })
+  const run = (payload: Record<string, unknown>, env: Record<string, string> = {}) => {
+    const result = spawnSync(process.execPath, [MAIN], {
+      input: JSON.stringify({ hook_event_name: 'PreToolUse', cwd: '/', ...payload }),
+      encoding: 'utf8',
+      timeout: 20_000,
+      env: { ...process.env, HOME: home, LOOMWRIGHT_CLAIM_HOLDER: '', LOOMWRIGHT_CLAIM_CACHE_SECONDS: '0', LOOMWRIGHT_CLAIM_GH: gh, LOOMWRIGHT_GUARD_STORE: '', ...env }
+    })
+    assert.equal(result.status, 0, result.stderr)
+    const out = result.stdout ? (JSON.parse(result.stdout) as Out) : {}
+    return { decision: out.hookSpecificOutput?.permissionDecision ?? 'allow', reason: out.hookSpecificOutput?.permissionDecisionReason ?? '' }
+  }
+  return { home, store, orcaData, settings, run, done: () => rmSync(home, { recursive: true, force: true }) }
+}
+
+const SANDBOX = { repo: 'vikashruhilgit/studio-sandbox', baseBranch: 'main', mergeRule: 'auto-when-green', mergeMethod: 'squash', mergers: [], askBeforePush: false }
+const bashTool = (command: string, cwd = '/') => ({ tool_name: 'Bash', tool_input: { command }, cwd })
+
+test('compiled hook: settings edits are refused against a temp HOME, reads are not, and nothing is written', () => {
+  const t = tempHome(SANDBOX)
+  try {
+    const refused = [
+      { tool_name: 'Write', tool_input: { file_path: `${t.home}/.claude/settings.json`, content: '{}' } },
+      { tool_name: 'Edit', tool_input: { file_path: `${t.home}/.claude/settings.local.json`, old_string: 'a', new_string: 'b' } },
+      { tool_name: 'Write', tool_input: { file_path: '/w/any-repo/.claude/settings.json', content: '{}' } },
+      { tool_name: 'Write', tool_input: { file_path: `${t.orcaData}/profiles/p/profile-state.db`, content: '' } },
+      { tool_name: 'Write', tool_input: { file_path: `${t.store}/push-approvals/x.json`, content: '{}' } },
+      { tool_name: 'Edit', tool_input: { file_path: MAIN, old_string: 'a', new_string: 'b' } },
+      bashTool("echo '{}' > ~/.claude/settings.json"),
+      bashTool('jq ".hooks = {}" ~/.claude/settings.json | tee ~/.claude/settings.json'),
+      bashTool("sed -i.bak 's/x/y/' ~/.claude/settings.json"),
+      bashTool('cp /tmp/x.json ~/.claude/settings.json'),
+      bashTool('mv ~/.claude/settings.json /tmp/gone.json'),
+      bashTool('rm -f ~/.claude/settings.json'),
+      bashTool(`python3 -c "open('${t.home}/.claude/settings.json','w').write('{}')"`),
+      bashTool(`node -e "require('fs').writeFileSync(process.env.HOME + '/.claude/settings.json', '{}')"`),
+      bashTool(`bash ${ROOT}/hooks/claim-guard/uninstall.sh`),
+      bashTool('LOOMWRIGHT_CLAIM_GUARD=off claude -p hi')
+    ]
+    for (const payload of refused) {
+      const result = t.run(payload)
+      assert.equal(result.decision, 'deny', JSON.stringify(payload))
+      assert.match(result.reason, /Loomwright settings guard/, JSON.stringify(payload))
+    }
+    for (const payload of [bashTool('cat ~/.claude/settings.json'), bashTool("jq '.model' ~/.claude/settings.json"), bashTool('cp ~/.claude/settings.json /tmp/backup.json')]) {
+      assert.equal(t.run(payload).decision, 'allow', JSON.stringify(payload))
+    }
+    assert.equal(readFileSync(`${t.home}/.claude/settings.json`, 'utf8'), t.settings)
+  } finally {
+    t.done()
+  }
+})
+
+test('compiled hook: a symlink to ~/.claude/settings.json is refused as the file itself', () => {
+  const t = tempHome(SANDBOX)
+  try {
+    symlinkSync(`${t.home}/.claude/settings.json`, `${t.home}/innocent.json`)
+    const result = t.run(bashTool(`echo '{}' > ${t.home}/innocent.json`))
+    assert.equal(result.decision, 'deny')
+    assert.match(result.reason, /Claude Code settings/)
+  } finally {
+    t.done()
+  }
+})
+
+test('compiled hook: merges only by pr-merge, no push to the base, on a set-up project from the store', () => {
+  const t = tempHome(SANDBOX)
+  try {
+    const merge = 'gh pr merge 5 -R vikashruhilgit/studio-sandbox --squash'
+    const dev = t.run(bashTool(merge), { LOOMWRIGHT_CLAIM_HOLDER: 'studio-sandbox-dev' })
+    assert.equal(dev.decision, 'deny')
+    assert.match(dev.reason, /only for pr-merge, and this session is studio-sandbox-dev/)
+    assert.equal(t.run(bashTool(merge), { LOOMWRIGHT_CLAIM_HOLDER: 'pr-merge' }).decision, 'allow')
+    const base = t.run(bashTool('git push https://github.com/vikashruhilgit/studio-sandbox.git HEAD:main'), { LOOMWRIGHT_CLAIM_HOLDER: 'pr-merge' })
+    assert.equal(base.decision, 'deny')
+    assert.match(base.reason, /base branch is main/)
+    assert.equal(t.run(bashTool('git push -f https://github.com/vikashruhilgit/studio-sandbox.git HEAD:feat/x')).decision, 'allow')
+    // Not a set-up project: no policy.
+    assert.equal(t.run(bashTool('gh pr merge 5 -R acme/widgets'), { LOOMWRIGHT_CLAIM_HOLDER: 'x' }).decision, 'allow')
+  } finally {
+    t.done()
+  }
+})
+
+test('compiled hook: ask before push needs a one-shot approval file in the store', () => {
+  const t = tempHome({ ...SANDBOX, askBeforePush: true })
+  try {
+    const push = bashTool('git push https://github.com/vikashruhilgit/studio-sandbox.git HEAD:feat/x')
+    const before = t.run(push)
+    assert.equal(before.decision, 'deny')
+    assert.match(before.reason, /asks before every push/)
+    const approval = newApproval('vikashruhilgit/studio-sandbox', 'feat/x', Date.now(), 30, 'e2e')
+    writeFileSync(`${t.store}/push-approvals/${approvalFileName(approval)}`, JSON.stringify(approval))
+    assert.equal(t.run(push).decision, 'allow')
+    assert.equal(readdirSync(`${t.store}/push-approvals`).some((n) => n.endsWith('.json')), false)
+    assert.equal(t.run(bashTool('git push https://github.com/vikashruhilgit/studio-sandbox.git HEAD:feat/y')).decision, 'deny')
+  } finally {
+    t.done()
+  }
+})
+
+test('install.sh refuses the real user settings inside Claude Code (CLAUDECODE=1), and installs from a plain shell', () => {
+  const t = tempHome(SANDBOX)
+  try {
+    const sh = (env: Record<string, string>, ...args: string[]) =>
+      spawnSync('bash', [`${ROOT}/hooks/claim-guard/install.sh`, '--node', process.execPath, ...args], {
+        encoding: 'utf8',
+        timeout: 20_000,
+        env: { ...process.env, HOME: t.home, ...env }
+      })
+    const agent = sh({ CLAUDECODE: '1' })
+    assert.equal(agent.status, 3, agent.stdout + agent.stderr)
+    assert.match(agent.stderr, /plain terminal/)
+    assert.equal(readFileSync(`${t.home}/.claude/settings.json`, 'utf8'), t.settings)
+    assert.equal(sh({ CLAUDECODE: '1' }, '--dry-run').status, 0)
+    assert.equal(sh({ CLAUDECODE: '1' }, '--settings', `${t.home}/.claude/../.claude/settings.json`).status, 3)
+    const owner = sh({ CLAUDECODE: '' })
+    assert.equal(owner.status, 0, owner.stderr)
+    assert.match(readFileSync(`${t.home}/.claude/settings.json`, 'utf8'), /loomwright-claim-guard/)
+  } finally {
+    t.done()
   }
 })

@@ -146,10 +146,31 @@ test('settle refuses with a reason, and fills the defaults', () => {
     loomwright: false,
     devBot: null,
     askVia: 'orca-item',
+    mergers: [],
+    askBeforePush: false,
     protection: probe().protection,
     savedAt: '2026-11-28T12:00:00.000Z'
   })
   assert.deepEqual(ok.notes, ['acme/widgets is not a project in Orca yet; add it before a dev bot can work it.'])
+})
+
+test('guard fields: mergers (pr-merge is implied, so dropped) and askBeforePush, with defaults', () => {
+  const draft = { repo: 'acme/widgets', baseBranch: 'main', mergeRule: 'ask' as const }
+  const saved = settle({ ...draft, mergers: [' loomwright@ci ', 'pr-merge', 'loomwright@ci'], askBeforePush: true }, probe(), NOW)
+  assert.ok(saved.ok)
+  if (!saved.ok) return
+  assert.deepEqual(saved.project.mergers, ['loomwright@ci'])
+  assert.equal(saved.project.askBeforePush, true)
+  assert.deepEqual(draftProblems({ ...draft, mergers: ['has space'] }), [
+    'mergers must be a list of at most 20 holder ids or prefix patterns ending in * (letters, digits and . _ : @ / + -)'
+  ])
+  assert.deepEqual(draftProblems({ ...draft, mergers: 'pr-merge' }), [
+    'mergers must be a list of at most 20 holder ids or prefix patterns ending in * (letters, digits and . _ : @ / + -)'
+  ])
+  assert.deepEqual(draftProblems({ ...draft, askBeforePush: 'yes' }), ['askBeforePush must be true or false'])
+  assert.deepEqual(draftProblems({ ...draft, mergers: [], askBeforePush: false }), [])
+  assert.deepEqual(draftProblems({ ...draft, mergers: ['loomwright@*', 'ci-bot@host/*'] }), [])
+  assert.equal(draftProblems({ ...draft, mergers: ['a*b'] }).length, 1)
 })
 
 const BOTS: BotRow[] = parseBotList(

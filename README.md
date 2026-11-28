@@ -12,6 +12,9 @@ The dev bot → `pr-merge` handoff, the merge decision and the commands the bots
 Who is working what per project (bots, claims, handoff rounds and replies) is in the **Work** panel:
 [docs/WORK.md](docs/WORK.md).
 
+Agents are kept from merging (only `pr-merge` merges), pushing to a project's base branch, and editing
+settings files (Claude Code's, Orca's, this plugin's, the guard's own): [docs/GUARD.md](docs/GUARD.md).
+
 Per-project merge settings (merge rule, method, checks, dev bot) are set up in the **Projects**
 panel and kept in the plugin's own storage, which agents may read but not change:
 [docs/PROJECTS.md](docs/PROJECTS.md).
@@ -26,7 +29,8 @@ panel and kept in the plugin's own storage, which agents may read but not change
 | `src/panel.tsx` | Claims on the focused repo's PRs; take / check / release by PR number. |
 | `src/project.ts` | Project settings: validation, the forced "ask", reading branch protection and the bot list. Pure. |
 | `src/projects-panel.tsx` | "Set up project": read the repo from GitHub, choose the rule, save; set-up projects; bots already serving a repo. |
-| `src/settings-guard.ts` | Refuses agent writes to the plugin's settings store (both hooks call it). Pure. |
+| `src/settings-guard.ts` | Refuses agent writes to settings files: Claude Code's, Orca's, the plugin's store, the installed guard (both hooks call it). Pure. [docs/GUARD.md](docs/GUARD.md). |
+| `src/policy.ts`, `src/approvals-fs.ts` | Each set-up project's merge and push policy: merges only by `pr-merge` (or listed holders), no push to the base, optional ask-before-push with one-shot owner approvals. [docs/GUARD.md](docs/GUARD.md). |
 | `src/loomwright.ts` | Finds the installed Loomwright; turns `lane-status --json` into runs, lanes, steps, warnings and the machine line. Pure. |
 | `src/runs-worker.ts`, `src/runs-protocol.ts` | `runs.status`: runs Loomwright's `lane-status --json` and `status-line.sh` in each Loomwright checkout (read-only). [docs/RUNS.md](docs/RUNS.md). |
 | `src/runs-panel.tsx` | "Runs": warnings first, then each project's run, waves, lanes and steps; refreshes while open. |
@@ -43,7 +47,7 @@ Requests (also callable as `orca plugin dev request . <name> --data '<json>'`):
 `claim.take {repo, pr, holder?, kind?, leaseMinutes?}`, `claim.renew {repo, pr, holder?, leaseMinutes?}`,
 `claim.release {repo, pr, holder?}`, `claim.check {repo, pr}`, `claim.list {repo?}`, `claim.context`,
 `project.list`, `project.get {repo}`, `project.probe {repo, baseBranch?}`, `project.save {repo, baseBranch, mergeRule, …}`,
-`project.remove {repo}`, `project.bots`, `runs.status {force?}`, `work.status {force?}`.
+`project.remove {repo}`, `project.approvePush {repo, branch?, minutes?}`, `project.bots`, `runs.status {force?}`, `work.status {force?}`.
 
 Settings: `holderId` (default `orca-bot@<hostname>`), `leaseMinutes` (30), `refreshSeconds` (60),
 `ghPath` (gh on PATH, then Homebrew's), `statusRefreshSeconds` (60, at least 30).

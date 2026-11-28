@@ -24,6 +24,10 @@ export type ProjectDraft = {
   loomwright?: boolean
   devBot?: string | null
   askVia?: AskVia
+  /** Holders besides `pr-merge` that may merge this repo's PRs (docs/GUARD.md). Default: none. */
+  mergers?: string[]
+  /** Refuse every agent push to this repo unless the owner approved that push (docs/GUARD.md). */
+  askBeforePush?: boolean
 }
 
 /** The base branch's protection as read at setup, from the classic protection endpoint and the
@@ -73,6 +77,10 @@ export type ProjectSettings = {
   loomwright: boolean
   devBot: string | null
   askVia: AskVia
+  /** Holders besides `pr-merge` that may merge (the guard always allows `pr-merge`). */
+  mergers: string[]
+  /** Every agent push to this repo needs a one-shot owner approval (docs/GUARD.md). */
+  askBeforePush: boolean
   /** The protection read when this was saved. */
   protection: ProtectionInfo | null
   savedAt: string
@@ -96,6 +104,8 @@ const BRANCH_RE = /^(?!-)(?!.*\.\.)(?!.*\/\/)(?!.*\.lock$)[A-Za-z0-9._/-]{1,200}
 /** Orca bot names as `orca bot list` prints them. */
 const BOT_RE = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$/
 const CHECK_RE = /^[^\n\r]{1,200}$/
+/** A merger: a holder id, or a prefix pattern ending in `*` (`loomwright@*`). */
+const MERGER_RE = /^[A-Za-z0-9._:@/+-]{1,100}\*?$/
 
 export function isRepo(value: unknown): value is string {
   return typeof value === 'string' && REPO_RE.test(value)
@@ -131,6 +141,12 @@ export function draftProblems(draft: unknown): string[] {
     problems.push(`devBot is not a bot name: ${JSON.stringify(d.devBot)}`)
   }
   if (d.askVia !== undefined && !ASK_VIA.includes(d.askVia as AskVia)) problems.push(`askVia must be one of ${ASK_VIA.join(', ')}`)
+  if (d.mergers !== undefined) {
+    if (!Array.isArray(d.mergers) || d.mergers.length > 20 || !d.mergers.every((m) => typeof m === 'string' && MERGER_RE.test(m.trim()))) {
+      problems.push('mergers must be a list of at most 20 holder ids or prefix patterns ending in * (letters, digits and . _ : @ / + -)')
+    }
+  }
+  if (d.askBeforePush !== undefined && typeof d.askBeforePush !== 'boolean') problems.push('askBeforePush must be true or false')
   return problems
 }
 
@@ -186,6 +202,8 @@ export function settle(
       loomwright: draft.loomwright ?? false,
       devBot: draft.devBot ? draft.devBot.trim() : null,
       askVia: draft.askVia ?? 'orca-item',
+      mergers: [...new Set((draft.mergers ?? []).map((m) => m.trim()).filter((m) => m && m !== PR_MERGE_BOT))],
+      askBeforePush: draft.askBeforePush ?? false,
       protection: probe.protection,
       savedAt: new Date(now).toISOString()
     }

@@ -26,6 +26,7 @@ import {
   type PanelContext,
   type TableRow
 } from 'orca'
+import { allowedMergers } from './policy'
 import { nextStepGuide, type AskVia, type MergeMethod, type MergeRule, type NextStep, type RepoProbe } from './project'
 import type { BotList, ProjectList } from './protocol'
 
@@ -51,6 +52,10 @@ const loomwright = atom(false)
 const devBotPick = atom('__none__')
 const devBotTyped = atom('')
 const askVia = atom<AskVia>('orca-item')
+// The guard fields (docs/GUARD.md).
+const mergersInput = atom('')
+const askBeforePush = atom(false)
+const approveBranch = atom('')
 const saved = atom<{ notes: string[]; next: NextStep[]; repo: string } | null>(null)
 
 const TYPED = '__typed__'
@@ -140,7 +145,9 @@ async function save(): Promise<void> {
         requiredChecks: checks,
         loomwright: read(loomwright),
         devBot: devBot(),
-        askVia: read(askVia)
+        askVia: read(askVia),
+        mergers: read(mergersInput).split(',').map((m) => m.trim()).filter(Boolean),
+        askBeforePush: read(askBeforePush)
       },
       { timeoutMs: 60_000 }
     )
@@ -173,6 +180,30 @@ async function remove(repo: string): Promise<void> {
     set(busy, false)
   }
   await refresh()
+}
+
+/** The owner's one-shot approval for the next agent push to `repo` (docs/GUARD.md). */
+async function approvePush(repo: string): Promise<void> {
+  set(busy, true)
+  try {
+    const branch = read(approveBranch).trim()
+    const result = await plugin.request('project.approvePush', branch ? { repo, branch } : { repo }, { timeoutMs: 30_000 })
+    set(
+      message,
+      result.ok
+        ? {
+            tone: 'success',
+            text:
+              `Approved one push to ${repo}${result.approval.branch ? ` (${result.approval.branch})` : ' (any branch but the base)'} until ` +
+              `${result.approval.expiresAt}.${result.askBeforePush ? '' : ' Ask before push is off for this project, so pushes do not need it.'}`
+          }
+        : { tone: 'danger', text: `Not approved: ${result.reason}` }
+    )
+  } catch (error) {
+    set(message, { tone: 'danger', text: errorText(error) })
+  } finally {
+    set(busy, false)
+  }
 }
 
 export function setup(ctx: PanelContext): void {
@@ -273,6 +304,21 @@ function SetUpForm() {
             </Row>
             <Switch label="Delete branch after merge" checked={read(deleteBranch)} onChange={(v) => set(deleteBranch, v)} />
             <Switch label="Loomwright project (merge bot sits on top of Loomwright's auto-merge)" checked={read(loomwright)} onChange={(v) => set(loomwright, v)} />
+            <Input
+              label={
+                read(loomwright)
+                  ? 'Also allowed to merge (pr-merge and loomwright@* always are, for Loomwright\'s own auto-merge)'
+                  : 'Also allowed to merge (holder ids or prefix* patterns, comma separated; pr-merge always is)'
+              }
+              placeholder={read(loomwright) ? 'default: loomwright@*' : 'e.g. ci-bot@my-mac'}
+              value={read(mergersInput)}
+              onChange={(v) => set(mergersInput, v)}
+            />
+            <Switch
+              label="Ask before every agent push (each push needs your one-shot approval below)"
+              checked={read(askBeforePush)}
+              onChange={(v) => set(askBeforePush, v)}
+            />
             <RadioGroup
               label="Required checks"
               value={read(checksMode)}
@@ -376,6 +422,18 @@ export default function Panel() {
                 `${picked.deleteBranch ? ' · delete branch' : ''} · checks: ${picked.requiredChecks === 'all' ? 'all reported' : picked.requiredChecks.join(', ')}` +
                 ` · Loomwright: ${picked.loomwright ? 'yes' : 'no'} · ask via ${picked.askVia}`}
             </Text>
+            <Text size="sm">
+              {`Guard: merges only by ${allowedMergers({ mergers: picked.mergers ?? [], loomwright: picked.loomwright }).join(', ')} · no agent push to ${picked.baseBranch} ` +
+                `(direct, force or delete) · ask before push: ${picked.askBeforePush ? 'on' : 'off'}`}
+            </Text>
+            {picked.askBeforePush ? (
+              <Row gap="sm" align="end">
+                <Input label="Branch (empty: any but the base)" value={read(approveBranch)} onChange={(v) => set(approveBranch, v)} />
+                <Button onPress={() => approvePush(picked.repo)} disabled={read(busy)}>
+                  Approve one push
+                </Button>
+              </Row>
+            ) : null}
             <Button variant="ghost" tone="danger" onPress={() => remove(picked.repo)}>
               {`Remove ${picked.repo}`}
             </Button>

@@ -21,3 +21,13 @@ declare module 'node:child_process' {
     options: { input?: string; env?: Record<string, string | undefined>; encoding: 'utf8'; timeout?: number }
   ): { status: number | null; stdout: string; stderr: string; error?: Error }
 }
+declare module 'node:fs' {
+  export function realpathSync(path: string): string
+  export function readdirSync(path: string): string[]
+}
+declare module 'node:os' {
+  export function platform(): string
+}
+declare module 'node:fs' {
+  export function symlinkSync(target: string, path: string): void
+}

@@ -1,16 +1,25 @@
-// Keeps agents out of the plugin's own settings store, where each project's merge rule lives
-// (src/project.ts). An agent that could edit that store could give its own PRs an auto-merge rule,
-// so the store is read-only to agents: the owner changes it through the panel.
+// Keeps agents out of the files that decide what agents may do (docs/GUARD.md):
 //
-// The store is Orca's per-plugin data folder, `<Orca user data>/plugins-data/<plugin key>/`
-// (`storage.json` holds the projects; `settings.json` and `secrets.json` sit beside it). The key is
-// `loomwright-orca`, prefixed by its source when loaded from a folder (`local.loomwright-orca`). On
-// macOS that is `~/Library/Application Support/orca/plugins-data/local.loomwright-orca/`. The guard
-// matches the `plugins-data/[<source>.]loomwright-orca` part of a path, whatever the root is.
+// - the plugin's own settings store, where each project's merge rule and push policy live
+//   (src/project.ts): `<Orca user data>/plugins-data/[<source>.]loomwright-orca/`;
+// - Claude Code settings: `~/.claude/settings.json`, `~/.claude/settings.local.json`, any project's
+//   `.claude/settings*.json`, and the managed-settings folder;
+// - Orca's settings: `<Orca user data>/profiles/` (the `settings` document of `profile-state.db`,
+//   and the older `orca-data.json`), `orca-profile-index.json`, the plugin kill list and lock file,
+//   and Orca's agent-hook scripts (`~/.orca/agent-hooks/`, `<Orca user data>/agent-hooks/`),
+//   which carry the plugin's agent.tool.before hook to Orca;
+// - the installed claim guard: `<checkout>/hooks/claim-guard/` of every checkout a
+//   `# loomwright-claim-guard` entry runs, and git commands that rewrite that checkout.
 //
-// Pure and synchronous, like src/guard.ts: Orca's agent.tool.before hook and the Claude Code
-// PreToolUse hook (hooks/claim-guard) both call it. It reads only the tool call, so it is an
-// accident guard, not a sandbox: a script that writes the file without naming it is not seen.
+// Reads stay allowed (`cat`, `jq`, `grep`, `ls`, `sqlite3 -readonly`, `cp <protected> <elsewhere>`).
+// Writes are refused for the file tools (Write, Edit, MultiEdit, NotebookEdit, patches) and for
+// shell lines: `>`/`>>` redirects, tee, `sed -i`, cp/mv/rm/ln/chmod… onto those paths, `jq … > f`,
+// and interpreters (python, node, perl, bash -c, …) whose code names one of them.
+//
+// Pure and synchronous, like src/guard.ts: Orca's agent.tool.before / terminal.send hooks and the
+// Claude Code PreToolUse hook (hooks/claim-guard) both call it. It reads only the tool call, so it
+// is an accident guard, not a sandbox: a script that computes a path (`bash x.sh`, `Path.home() /
+// x`) is not seen. Limits: docs/GUARD.md.
 import { splitCommands } from './guard'
 
 export const PLUGIN_KEY = 'loomwright-orca'
@@ -20,6 +29,11 @@ export function pluginsDataDir(platform: string, home: string, appData?: string)
   if (platform === 'darwin') return `${home}/Library/Application Support/orca/plugins-data`
   if (platform === 'win32') return `${appData ?? `${home}\\AppData\\Roaming`}\\orca\\plugins-data`
   return `${home}/.config/orca/plugins-data`
+}
+
+/** Orca's user-data folder (the parent of `plugins-data`). */
+export function orcaDataDir(platform: string, home: string, appData?: string): string {
+  return pluginsDataDir(platform, home, appData).replace(/[\\/]plugins-data$/, '')
 }
 
 /** This plugin's folder among `plugins-data`'s entries: the one holding storage.json first,
@@ -34,6 +48,13 @@ export function settingsStoreDir(dataDir: string, entries: readonly string[], ha
 /** Orca names the folder by the plugin's key: the manifest id, prefixed by where it came from
  *  (`local.loomwright-orca` for a folder or dev load), so any `<source>.` prefix matches too. */
 const STORE_RE = new RegExp(`plugins-data/+(?:[A-Za-z0-9_-]+\\.)*${PLUGIN_KEY}(?![A-Za-z0-9_.-])`, 'i')
+/** Any project's (and the user's) Claude Code settings file. */
+const CLAUDE_SETTINGS_RE = /(?:^|\/)\.claude\/settings[^/]*\.json$/i
+/** Loosely: code that names a Claude settings file, also when it builds the path from parts
+ *  (`'.claude', 'settings.json'`, `".claude" / "settings.local.json"`). */
+const CLAUDE_SETTINGS_LOOSE = /\.claude\b[^\n]{0,60}?settings[\w.-]*\.json/i
+/** Orca file names worth naming in code even without their folder. */
+const ORCA_NAMES = /profile-state\.db|orca-data\.json|orca-profile-index\.json|plugin-kill-list\.json|plugins\.lock\.json|\.?orca\/agent-hooks/i
 
 /** Shell escapes, quotes and Windows separators removed, so `Application\ Support`,
  *  `"…/plugins-data/loomwright-orca"` and `…\plugins-data\loomwright-orca` all match. */
@@ -45,42 +66,613 @@ export function touchesSettingsStore(text: string): boolean {
   return STORE_RE.test(normalize(text))
 }
 
-/** Programs that only read what they are given, as long as nothing is redirected. */
-const READERS = new Set([
-  'cat', 'head', 'tail', 'less', 'more', 'ls', 'stat', 'wc', 'jq', 'grep', 'egrep', 'rg', 'file',
-  'shasum', 'sha256sum', 'md5', 'md5sum', 'diff', 'cmp', 'od', 'xxd', 'hexdump', 'test', '[',
-  'realpath', 'readlink', 'du', 'echo', 'printf', 'true', 'cd', 'pwd'
-])
+// --- What is protected ---------------------------------------------------------------------------
 
-/** Every simple command is a reader, nothing is redirected into a file, and nothing runs a
- *  command substitution: then the line cannot change the store. Anything else counts as a write. */
-export function isReadOnlyLine(line: string): boolean {
-  if (line.includes('$(') || line.includes('`') || line.includes('<(') || line.includes('>(')) return false
-  const withoutHarmless = line.replace(/\d?>&\d/g, ' ').replace(/(?:\d|&)?>>?\s*\/dev\/null/g, ' ')
-  if (withoutHarmless.includes('>')) return false
-  for (const words of splitCommands(withoutHarmless)) {
-    let i = 0
-    while (i < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i])) i += 1
-    const program = (words[i] ?? '').replace(/^.*\//, '')
-    if (!program) continue
-    if (!READERS.has(program)) return false
-  }
-  return true
+export type GuardPaths = {
+  home: string
+  /** The plugin's store folder when known (the pattern `plugins-data/[x.]loomwright-orca` always
+   *  applies, whatever the root). */
+  store: string | null
+  /** Claude Code settings beyond the `.claude/settings*.json` pattern (managed settings). */
+  claude: { files: string[]; dirs: string[] }
+  orca: { files: string[]; dirs: string[] }
+  /** Installed `<checkout>/hooks/claim-guard` folders. */
+  guard: string[]
+  /** Their checkouts: git commands that rewrite them are refused. */
+  guardCheckouts: string[]
 }
 
-/** `orca plugin dev request <dir> project.save|project.remove …`: the owner's panel path, run by
- *  an agent. Settings change only through the panel, so agents are refused this too. */
-function requestsSettingsWrite(line: string): boolean {
-  for (const words of splitCommands(line)) {
-    const at = words.findIndex((w) => w === 'orca' || w.endsWith('/orca'))
-    if (at < 0) continue
-    const rest = words.slice(at + 1)
-    if (rest[0] === 'plugin' && rest[1] === 'dev' && rest[2] === 'request' && rest.some((w) => /^project\.(save|remove)$/.test(w))) {
-      return true
+export const GUARD_TAG = '# loomwright-claim-guard'
+
+/** The `<checkout>/hooks/claim-guard` folders the `# loomwright-claim-guard` entries of a Claude
+ *  settings file run (hooks/claim-guard/install.sh writes them). */
+export function installedGuardDirs(settingsText: string): string[] {
+  const out = new Set<string>()
+  for (const match of settingsText.matchAll(/'([^']*?)\/lib\/hooks\/claim-guard\/src\/main\.js'\s*#\s*loomwright-claim-guard/g)) {
+    out.add(match[1].replace(/\\'/g, "'"))
+  }
+  return [...out]
+}
+
+/** Everything the settings guard protects on this machine. `guardDirs` are installed
+ *  `<checkout>/hooks/claim-guard` folders; `storeDir` is the plugin's store folder when known. */
+export function guardPaths(opts: {
+  platform: string
+  home: string
+  appData?: string
+  guardDirs?: readonly string[]
+  storeDir?: string | null
+}): GuardPaths {
+  const { platform, home } = opts
+  const orca = orcaDataDir(platform, home, opts.appData).replace(/\\/g, '/')
+  const managed =
+    platform === 'darwin' ? '/Library/Application Support/ClaudeCode' : platform === 'win32' ? 'C:/Program Files/ClaudeCode' : '/etc/claude-code'
+  const h = home.replace(/\\/g, '/')
+  const guard = (opts.guardDirs ?? []).map((d) => d.replace(/\\/g, '/').replace(/\/+$/, ''))
+  return {
+    home: h,
+    store: opts.storeDir ? opts.storeDir.replace(/\\/g, '/') : null,
+    claude: { files: [`${h}/.claude/settings.json`, `${h}/.claude/settings.local.json`], dirs: [managed] },
+    orca: {
+      files: [
+        `${orca}/orca-profile-index.json`,
+        `${orca}/orca-profile-index.json.bak`,
+        `${orca}/plugins-data/plugin-kill-list.json`,
+        `${orca}/plugins/plugins.lock.json`
+      ],
+      dirs: [`${orca}/profiles`, `${orca}/agent-hooks`, `${h}/.orca/agent-hooks`]
+    },
+    guard,
+    guardCheckouts: guard.map((d) => d.replace(/\/hooks\/claim-guard$/, ''))
+  }
+}
+
+const NO_PATHS: GuardPaths = { home: '', store: null, claude: { files: [], dirs: [] }, orca: { files: [], dirs: [] }, guard: [], guardCheckouts: [] }
+
+/** Where a tool call runs, and what it may not touch. `realpath` (the Claude Code hook passes
+ *  one) follows symlinks, so a link to a protected file is refused as that file. */
+export type GuardContext = { paths: GuardPaths; cwd: string | null; realpath?: (path: string) => string | null }
+
+/** A path as the shell would see it, lower-cased (macOS and Windows file systems ignore case):
+ *  `~` and `$HOME` expanded, relative paths joined to `cwd`, `.` and `..` folded. */
+export function canonical(raw: string, cwd: string | null, home: string): string {
+  let p = raw.replace(/\\/g, '/')
+  if (home) p = p.replace(/^(?:~|\$HOME|\$\{HOME\})(?=\/|$)/, home)
+  const absolute = p.startsWith('/') || /^[A-Za-z]:\//.test(p)
+  if (!absolute && cwd) p = `${canonical(cwd, null, home)}/${p}`
+  const parts: string[] = []
+  for (const part of p.split('/')) {
+    if (part === '' || part === '.') continue
+    if (part === '..') {
+      if (parts.length && parts[parts.length - 1] !== '..') parts.pop()
+      else if (!p.startsWith('/')) parts.push('..')
+      continue
+    }
+    parts.push(part)
+  }
+  const joined = parts.join('/')
+  return (p.startsWith('/') ? `/${joined}` : joined).toLowerCase()
+}
+
+function inside(path: string, root: string): boolean {
+  return path === root || path.startsWith(`${root}/`)
+}
+
+type Hit = { what: string; path: string }
+
+const WHAT_STORE = "the Loomwright plugin's settings store (each project's merge rule and push policy)"
+const WHAT_CLAUDE = 'Claude Code settings (hooks, permissions, env)'
+const WHAT_ORCA = "Orca's settings"
+const WHAT_GUARD = 'the installed Loomwright claim guard'
+
+/** Every protected location by what it is: folders (`dir: true`, anything inside counts) and files. */
+function locations(paths: GuardPaths): { what: string; path: string; dir: boolean }[] {
+  const c = (p: string) => canonical(p, null, paths.home)
+  return [
+    ...(paths.store ? [{ what: WHAT_STORE, path: c(paths.store), dir: true }] : []),
+    ...paths.claude.files.map((p) => ({ what: WHAT_CLAUDE, path: c(p), dir: false })),
+    ...paths.claude.dirs.map((p) => ({ what: WHAT_CLAUDE, path: c(p), dir: true })),
+    ...paths.orca.files.map((p) => ({ what: WHAT_ORCA, path: c(p), dir: false })),
+    ...paths.orca.dirs.map((p) => ({ what: WHAT_ORCA, path: c(p), dir: true })),
+    ...paths.guard.map((p) => ({ what: WHAT_GUARD, path: c(p), dir: true }))
+  ]
+}
+
+/** The protected thing `c` (canonical) is, or is inside. */
+function protectedHit(c: string, paths: GuardPaths): Hit | null {
+  if (STORE_RE.test(c)) return { what: WHAT_STORE, path: c }
+  if (CLAUDE_SETTINGS_RE.test(c)) return { what: WHAT_CLAUDE, path: c }
+  for (const l of locations(paths)) if (l.dir ? inside(c, l.path) : c === l.path) return { what: l.what, path: c }
+  return null
+}
+
+/** `c` is protected, or a folder holding something protected (`rm -rf ~/.claude`, `mv ~/.orca x`). */
+function protectedOrAncestorHit(c: string, paths: GuardPaths): Hit | null {
+  const hit = protectedHit(c, paths)
+  if (hit) return hit
+  if (/(?:^|\/)\.claude$/.test(c)) return { what: WHAT_CLAUDE, path: c }
+  if (/(?:^|\/)plugins-data$/.test(c)) return { what: WHAT_STORE, path: c }
+  if (c === '' || c === '/') return { what: 'every protected settings file', path: c || '/' }
+  for (const l of locations(paths)) if (l.path.startsWith(`${c}/`)) return { what: l.what, path: c }
+  return null
+}
+
+function globRegex(c: string): RegExp {
+  let out = ''
+  for (let i = 0; i < c.length; i += 1) {
+    const ch = c[i]
+    if (ch === '*') {
+      if (c[i + 1] === '*') {
+        out += '.*'
+        i += 1
+      } else out += '[^/]*'
+    } else if (ch === '?') out += '[^/]'
+    else if (ch === '[') {
+      const end = c.indexOf(']', i + 1)
+      if (end > i) {
+        out += `[${c.slice(i + 1, end).replace(/^!/, '^').replace(/\\/g, '\\\\')}]`
+        i = end
+      } else out += '\\['
+    } else out += ch.replace(/[.+^${}()|\\]/g, '\\$&')
+  }
+  return new RegExp(`^${out}$`)
+}
+
+function ancestors(path: string): string[] {
+  const out: string[] = []
+  let p = path
+  while (p.includes('/')) {
+    p = p.slice(0, p.lastIndexOf('/'))
+    if (p) out.push(p)
+  }
+  return out
+}
+
+/** A glob target (`rm ~/.claude/*`, `cp x .claude/sett*`): protected if it could match a
+ *  protected path or a folder holding one. */
+function globHit(c: string, paths: GuardPaths, ancestor: boolean): Hit | null {
+  const re = globRegex(c)
+  const firstGlob = c.search(/[*?[]/)
+  const dir = c.slice(0, Math.max(0, c.lastIndexOf('/', firstGlob)))
+  const candidates = new Map<string, string>()
+  for (const l of locations(paths)) {
+    candidates.set(l.path, l.what)
+    if (ancestor) for (const a of ancestors(l.path)) candidates.set(a, l.what)
+  }
+  for (const suffix of ['/.claude/settings.json', '/.claude/settings.local.json', ...(ancestor ? ['/.claude'] : [])]) candidates.set(`${dir}${suffix}`, WHAT_CLAUDE)
+  if (/(?:^|\/)\.claude$/.test(dir)) for (const name of ['/settings.json', '/settings.local.json']) candidates.set(`${dir}${name}`, WHAT_CLAUDE)
+  for (const [candidate, what] of candidates) if (re.test(candidate)) return { what, path: c }
+  return null
+}
+
+/** Whether writing `raw` (as typed, relative to `cwd`) reaches something protected. The hit
+ *  names the path as typed, for the deny reason; matching is on the canonical form. */
+function targetHit(raw: string, ctx: GuardContext, cwd: string | null, ancestor: boolean): Hit | null {
+  const c = canonical(raw, cwd, ctx.paths.home)
+  if (/[*?[]/.test(c)) {
+    const glob = globHit(c, ctx.paths, ancestor)
+    return glob ? { ...glob, path: raw } : null
+  }
+  const hit = ancestor ? protectedOrAncestorHit(c, ctx.paths) : protectedHit(c, ctx.paths)
+  if (hit) return { ...hit, path: raw }
+  if (ctx.realpath) {
+    // The real path keeps its case: the file system resolves it, not the guard.
+    const absolute = /^(?:[/~]|\$HOME|\$\{HOME\}|[A-Za-z]:[\\/])/.test(raw) ? raw.replace(/^(?:~|\$HOME|\$\{HOME\})(?=\/|$)/, ctx.paths.home) : cwd ? `${cwd}/${raw}` : raw
+    const real = ctx.realpath(absolute)
+    if (real) {
+      const r = canonical(real, null, ctx.paths.home)
+      const linked = r !== c ? protectedHit(r, ctx.paths) : null
+      if (linked) return { ...linked, path: `${raw} → ${real}` }
     }
   }
+  return null
+}
+
+/** Loosely: does this text (code, a whole line) name anything protected? Used where the guard
+ *  cannot tell reads from writes (interpreters), and for lines it cannot parse (`$(…)`). */
+function mentionsProtected(text: string, ctx: GuardContext): boolean {
+  const n = normalize(text).toLowerCase()
+  const home = ctx.paths.home.toLowerCase()
+  const expanded = home ? n.replace(/(^|[\s=:(,])(?:~|\$home|\$\{home\})(?=\/)/g, `$1${home}`) : n
+  if (STORE_RE.test(expanded) || CLAUDE_SETTINGS_LOOSE.test(expanded) || ORCA_NAMES.test(expanded)) return true
+  for (const l of locations(ctx.paths)) if (expanded.includes(l.path)) return true
   return false
 }
+
+// --- Shell lines -----------------------------------------------------------------------------------
+
+type ShellCommand = { words: string[]; redirects: string[]; heredoc: string }
+
+/** A shell line as commands: words (quotes honoured), the files redirected into (`>`, `>>`,
+ *  `>|`, `&>`, `n>`), and any heredoc body. `substitution` says the line runs `$(…)`, backticks
+ *  or `<(…)` / `>(…)`, which this does not parse. Not a shell: enough for the guard. */
+export function parseShell(line: string): { commands: ShellCommand[]; substitution: boolean } {
+  const commands: ShellCommand[] = []
+  let cmd: ShellCommand = { words: [], redirects: [], heredoc: '' }
+  let word = ''
+  let inWord = false
+  let quote: '"' | "'" | null = null
+  let substitution = false
+  let expect: 'redirect' | 'skip' | 'heredoc' | null = null
+  const heredocs: { delimiter: string; strip: boolean; cmd: ShellCommand }[] = []
+  const endWord = () => {
+    if (inWord) {
+      if (expect === 'redirect') cmd.redirects.push(word)
+      else if (expect === 'heredoc') {
+        const strip = word.startsWith('-')
+        heredocs.push({ delimiter: word.replace(/^-/, ''), strip, cmd })
+      } else if (expect !== 'skip') cmd.words.push(word)
+      expect = null
+    }
+    word = ''
+    inWord = false
+  }
+  const endCommand = () => {
+    endWord()
+    if (cmd.words.length || cmd.redirects.length) commands.push(cmd)
+    cmd = { words: [], redirects: [], heredoc: '' }
+  }
+  for (let i = 0; i < line.length; i += 1) {
+    const c = line[i]
+    if (quote) {
+      if (c === quote) quote = null
+      else if (c === '\\' && quote === '"' && i + 1 < line.length) word += line[++i]
+      else {
+        if (quote === '"' && ((c === '$' && line[i + 1] === '(') || c === '`')) substitution = true
+        word += c
+      }
+      continue
+    }
+    if (c === '"' || c === "'") {
+      quote = c
+      inWord = true
+    } else if (c === '\\' && i + 1 < line.length) {
+      if (line[i + 1] !== '\n') word += line[i + 1]
+      i += 1
+      inWord = inWord || line[i] !== '\n'
+    } else if (c === ' ' || c === '\t') endWord()
+    else if (c === '>' || (c === '<' && line[i + 1] !== '(')) {
+      // An fd number (`2>`) or `&` (`&>`) just before belongs to the operator.
+      if (inWord && /^(?:\d+|&)$/.test(word)) {
+        word = ''
+        inWord = false
+      } else endWord()
+      if (c === '>' && line[i + 1] === '(') {
+        substitution = true
+        continue
+      }
+      if (c === '>') {
+        if (line[i + 1] === '>' || line[i + 1] === '|') i += 1
+        if (line[i + 1] === '&') {
+          // `>&2`, `>&-`: a duplicated descriptor; `>&file` writes a file.
+          i += 1
+          const m = /^(\d+|-)(?![^\s;&|<>])/.exec(line.slice(i + 1))
+          if (m) {
+            i += m[0].length
+            continue
+          }
+        }
+        expect = 'redirect'
+      } else if (line[i + 1] === '<' && line[i + 2] === '<') {
+        i += 2
+        expect = 'skip'
+      } else if (line[i + 1] === '<') {
+        i += 1
+        expect = 'heredoc'
+      } else expect = 'skip'
+    } else if (c === '\n') {
+      endCommand()
+      // Heredoc bodies follow the line that opened them.
+      while (heredocs.length) {
+        const doc = heredocs.shift()!
+        const delimiter = doc.delimiter.replace(/^["']|["']$/g, '')
+        let j = i + 1
+        const body: string[] = []
+        while (j <= line.length) {
+          const end = line.indexOf('\n', j)
+          const text = line.slice(j, end < 0 ? line.length : end)
+          j = end < 0 ? line.length + 1 : end + 1
+          if ((doc.strip ? text.replace(/^\t+/, '') : text) === delimiter) break
+          body.push(text)
+        }
+        doc.cmd.heredoc += `${body.join('\n')}\n`
+        i = j - 1
+      }
+    } else if (c === '&' && line[i + 1] === '>') {
+      // `&>file`, `&>>file`: both streams into a file.
+      endWord()
+    } else if (c === ';' || c === '|' || c === '&') {
+      if ((c === '&' || c === '|') && line[i + 1] === c) i += 1
+      else if (c === '|' && line[i + 1] === '&') i += 1
+      endCommand()
+    } else if (c === '(' || c === ')') {
+      if (c === '(' && line[i - 1] === '$') substitution = true
+      if (c === '(' && line[i - 1] === '<') substitution = true
+      endCommand()
+    } else if (c === '`') {
+      substitution = true
+      endWord()
+    } else {
+      word += c
+      inWord = true
+    }
+  }
+  endCommand()
+  return { commands, substitution }
+}
+
+/** Programs that only read what they are given (redirects are checked separately). */
+const READERS = new Set([
+  'cat', 'bat', 'head', 'tail', 'less', 'more', 'ls', 'exa', 'eza', 'tree', 'stat', 'wc', 'jq', 'grep', 'egrep', 'fgrep', 'rg',
+  'ag', 'file', 'shasum', 'sha1sum', 'sha256sum', 'md5', 'md5sum', 'cksum', 'diff', 'cmp', 'comm', 'od', 'xxd', 'hexdump',
+  'strings', 'test', '[', 'realpath', 'readlink', 'dirname', 'basename', 'du', 'df', 'echo', 'printf', 'true', 'false',
+  'pwd', 'sort', 'uniq', 'cut', 'tr', 'column', 'nl', 'fold', 'base64', 'plutil-print', 'which', 'type', 'whoami', 'id',
+  'date', 'sleep', 'wait', 'jobs', 'git-status', 'lsof', 'ps', 'pgrep', 'mdls', 'getfattr', 'zcat', 'gzcat', 'unzip-l'
+])
+/** Every argument is a write target. */
+const WRITE_ALL = new Set([
+  'rm', 'unlink', 'rmdir', 'truncate', 'touch', 'chmod', 'chown', 'chgrp', 'chflags', 'xattr', 'shred', 'srm', 'trash',
+  'mkdir', 'setfacl', 'ln', 'mv', 'tee', 'sponge', 'mkfifo'
+])
+/** The last argument (or `-t <dir>`) is the write target. */
+const WRITE_LAST = new Set(['cp', 'install', 'rsync', 'scp', 'ditto', 'gcp'])
+/** Code runners: the guard cannot tell what their code writes, so naming a protected path in it
+ *  is refused. */
+const OPAQUE = new Set([
+  'python', 'python2', 'python3', 'node', 'nodejs', 'deno', 'bun', 'ruby', 'perl', 'php', 'lua', 'osascript', 'awk', 'gawk',
+  'mawk', 'nawk', 'bash', 'sh', 'zsh', 'dash', 'ksh', 'fish', 'eval', 'source', '.', 'xargs', 'parallel', 'swift', 'tclsh',
+  'Rscript', 'pwsh', 'powershell', 'make', 'npx', 'tsx', 'ts-node', 'vim', 'nvim', 'vi', 'nano', 'emacs', 'ed', 'ex'
+])
+/** Wrappers that run the rest of the line as the command. */
+const WRAPPERS = new Set(['sudo', 'doas', 'nohup', 'time', 'command', 'builtin', 'exec', 'nice', 'caffeinate', 'timeout', 'gtimeout', 'stdbuf', 'chronic'])
+/** git subcommands that only read. */
+const GIT_READS = new Set([
+  'status', 'log', 'diff', 'show', 'blame', 'ls-files', 'ls-tree', 'rev-parse', 'grep', 'cat-file', 'branch', 'remote',
+  'config', 'describe', 'shortlog', 'reflog', 'fetch', 'tag', 'name-rev', 'merge-base', 'rev-list', 'for-each-ref', 'symbolic-ref',
+  'show-ref', 'whatchanged', 'help', 'version', 'var', 'check-ignore', 'count-objects', 'fsck', 'push', 'commit', 'add', 'notes'
+])
+/** Env variables the guard itself reads: a line that sets or unsets them is getting a nested
+ *  session past the guard. */
+const GUARD_ENV = new Set(['LOOMWRIGHT_CLAIM_GUARD', 'LOOMWRIGHT_GUARD_STORE', 'LOOMWRIGHT_CLAIM_OWNERS'])
+
+const SPECIAL = new Set(['/dev/null', '/dev/stdout', '/dev/stderr', '/dev/tty', '-'])
+
+function positional(args: readonly string[]): string[] {
+  const out: string[] = []
+  let flags = true
+  for (const a of args) {
+    if (flags && a === '--') {
+      flags = false
+      continue
+    }
+    if (flags && a.startsWith('-') && a !== '-') continue
+    out.push(a)
+  }
+  return out
+}
+
+function expandVars(word: string, vars: Record<string, string>): string {
+  return word.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g, (all, a: string | undefined, b: string | undefined) => {
+    const name = (a ?? b) as string
+    if (name === 'HOME') return all
+    return name in vars ? vars[name] : all
+  })
+}
+
+/** `orca plugin dev request <dir> project.save|project.remove|project.approvePush …`: the owner's
+ *  panel path, run by an agent; and `orca plugin disable|uninstall loomwright-orca`. */
+function orcaDenial(words: readonly string[]): boolean {
+  const at = words.findIndex((w) => w === 'orca' || /\/orca$/.test(w))
+  if (at < 0) return false
+  const rest = words.slice(at + 1)
+  if (rest[0] !== 'plugin') return false
+  if (rest[1] === 'dev' && rest[2] === 'request' && rest.some((w) => /^project\.(save|remove|approvePush)$/.test(w))) return true
+  if (['disable', 'uninstall', 'remove'].includes(rest[1] ?? '') && rest.some((w) => w.toLowerCase().includes(PLUGIN_KEY))) return true
+  return false
+}
+
+/** `cp a b dir`, `mv a dir`: the destination itself (a file it replaces), and `dir/<name of each
+ *  source>` for when it is a folder. A folder that only holds settings is not itself a target. */
+function intoDest(dest: string, sources: readonly string[]): { raw: string; ancestor: boolean }[] {
+  const out = [{ raw: dest, ancestor: false }]
+  for (const source of sources) {
+    const name = source.replace(/\/+$/, '').replace(/^.*\//, '')
+    if (name && name !== '.' && name !== '..') out.push({ raw: `${dest.replace(/\/+$/, '')}/${name}`, ancestor: true })
+  }
+  return out
+}
+
+function denyText(command: string, hit: Hit): string {
+  if (hit.what === WHAT_STORE) return SETTINGS_DENY
+  return (
+    `Loomwright settings guard: \`${command.slice(0, 200)}\` would change ${hit.what} (${hit.path}). Agents may read ` +
+    'these files but not change them, so a session cannot widen its own permissions or turn the guard off. The owner ' +
+    'changes them from a plain terminal, outside Claude Code (docs/GUARD.md in loomwright-orca).'
+  )
+}
+
+/** The deny reason when this shell line would change a protected file, else null. */
+export function shellDenial(line: string, ctx: GuardContext): string | null {
+  const { commands, substitution } = parseShell(line)
+  const paths = ctx.paths
+  const mentions = mentionsProtected(line, ctx)
+  if (substitution && mentions) {
+    return denyText(line, { what: 'a protected settings file, through a command substitution the guard cannot read', path: '$(…)' })
+  }
+  const guardEnv = (name: string) =>
+    `Loomwright settings guard: \`${line.slice(0, 200)}\` sets ${name}, which the claim guard reads, so a session it ` +
+    'starts would run with the guard changed or off. Only the owner sets it, outside Claude Code (docs/GUARD.md).'
+  let cwd = ctx.cwd
+  const vars: Record<string, string> = {}
+  for (const command of commands) {
+    let words = command.words.map((w) => expandVars(w, vars))
+    const text = words.join(' ')
+    if (orcaDenial(words)) return SETTINGS_DENY
+    // Leading assignments: `X=1 cmd` (and a bare `X=1`, which later words may use).
+    let i = 0
+    const assign = (word: string): string | null => {
+      const name = word.slice(0, word.indexOf('='))
+      if (GUARD_ENV.has(name)) return guardEnv(name)
+      vars[name] = word.slice(word.indexOf('=') + 1)
+      return null
+    }
+    while (i < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i])) {
+      const refused = assign(words[i])
+      if (refused) return refused
+      i += 1
+    }
+    for (;;) {
+      const w = (words[i] ?? '').replace(/^.*\//, '')
+      if (w === 'env') {
+        i += 1
+        while (i < words.length && (words[i].startsWith('-') || /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]))) {
+          if (words[i] === '-u' && GUARD_ENV.has(words[i + 1] ?? '')) return guardEnv(words[i + 1])
+          if (/^[A-Za-z_]/.test(words[i])) {
+            const refused = assign(words[i])
+            if (refused) return refused
+          }
+          i += words[i] === '-u' ? 2 : 1
+        }
+      } else if (w === 'unset') {
+        const hit = words.slice(i + 1).find((a) => GUARD_ENV.has(a))
+        if (hit) return guardEnv(hit)
+        i = words.length
+      } else if (WRAPPERS.has(w)) {
+        i += 1
+        while (i < words.length && words[i].startsWith('-')) i += ['-u', '-g', '-n', '-s', '-k'].includes(words[i]) ? 2 : 1
+        if (w === 'timeout' || w === 'gtimeout') i += 1
+      } else if (w === 'export' || w === 'declare' || w === 'local' || w === 'readonly') {
+        for (const a of words.slice(i + 1)) {
+          if (GUARD_ENV.has(a)) return guardEnv(a)
+          if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(a)) {
+            const refused = assign(a)
+            if (refused) return refused
+          }
+        }
+        i = words.length
+      } else break
+    }
+    words = words.slice(i)
+    const program = (words[0] ?? '').replace(/^.*\//, '')
+    const args = words.slice(1)
+
+    // Write targets of this command: redirects first, then by program.
+    const writes: { raw: string; ancestor: boolean }[] = command.redirects
+      .filter((r) => !SPECIAL.has(r) && !/^&?\d+$/.test(r))
+      .map((raw) => ({ raw, ancestor: false }))
+    let opaque = false
+    if (program === 'cd' || program === 'pushd') {
+      const to = args[0] && args[0] !== '-' ? args[0] : '~'
+      cwd = canonical(to, cwd, paths.home)
+    } else if (program === '') {
+      // Assignments or a bare redirect only.
+    } else if (/(?:^|\/)hooks\/claim-guard\/(?:un)?install\.sh$/.test(canonical(words[0], cwd, paths.home)) ||
+      ((OPAQUE.has(program)) && args.some((a) => /(?:^|\/)claim-guard\/(?:un)?install\.sh$/.test(canonical(a, cwd, paths.home))))) {
+      // The guard's own installer: an agent may dry-run it, or point it at a file of its own.
+      if (!args.includes('--dry-run')) {
+        const at = args.indexOf('--settings')
+        const target = at >= 0 && args[at + 1] ? args[at + 1] : `${paths.home || '~'}/.claude/settings.json`
+        const hit = targetHit(target, ctx, cwd, false) ?? (at < 0 ? { what: WHAT_CLAUDE, path: '~/.claude/settings.json' } : null)
+        if (hit) return denyText(text, hit)
+      }
+      continue
+    } else if (READERS.has(program)) {
+      // Reads only.
+    } else if (WRITE_ALL.has(program)) {
+      const files = positional(args)
+      if (program === 'mv' && files.length >= 2) {
+        // The sources go away (a folder holding settings counts); the destination gets their names.
+        for (const a of files.slice(0, -1)) writes.push({ raw: a, ancestor: true })
+        writes.push(...intoDest(files.slice(-1)[0], files.slice(0, -1)))
+      } else {
+        // Creating a folder or touching one cannot change a settings file in it: only an exact hit.
+        const ancestor = !['tee', 'sponge', 'mkdir', 'touch', 'mkfifo'].includes(program)
+        for (const a of files) writes.push({ raw: a, ancestor })
+      }
+    } else if (WRITE_LAST.has(program)) {
+      const t = args.findIndex((a) => a === '-t' || a === '--target-directory')
+      const inline = args.find((a) => a.startsWith('--target-directory='))
+      const files = positional(args)
+      const dest = t >= 0 ? args[t + 1] : inline ? inline.slice(inline.indexOf('=') + 1) : files.slice(-1)[0]
+      const sources = t >= 0 ? files.filter((f) => f !== dest) : inline ? files : files.slice(0, -1)
+      // rsync and ditto merge whole trees into the destination: any folder holding settings counts.
+      if (dest && sources.length >= 1) {
+        if (program === 'rsync' || program === 'ditto') writes.push({ raw: dest, ancestor: true })
+        else writes.push(...intoDest(dest, sources))
+      }
+      // rsync --remove-source-files / --delete reach the sources too.
+      if (program === 'rsync' && args.some((a) => a === '--remove-source-files')) for (const a of positional(args)) writes.push({ raw: a, ancestor: true })
+    } else if (program === 'sed' || program === 'gsed' || program === 'yq') {
+      if (args.some((a) => a === '--in-place' || a.startsWith('--in-place=') || a === '--inplace' || /^-[A-Za-z]*i/.test(a))) {
+        for (const a of positional(args)) writes.push({ raw: a, ancestor: false })
+      }
+    } else if (program === 'perl' && args.some((a) => /^-[A-Za-z]*i/.test(a))) {
+      for (const a of positional(args)) writes.push({ raw: a, ancestor: false })
+      opaque = true
+    } else if (program === 'dd') {
+      for (const a of args) if (a.startsWith('of=')) writes.push({ raw: a.slice(3), ancestor: false })
+    } else if (program === 'sqlite3') {
+      const readonly = args.includes('-readonly') || args.some((a) => /[?&]mode=ro\b/.test(a))
+      const db = positional(args)[0]
+      if (!readonly && db) writes.push({ raw: db.replace(/^file:/, '').replace(/\?.*$/, ''), ancestor: false })
+    } else if (program === 'find') {
+      if (args.some((a) => ['-delete', '-exec', '-execdir', '-ok', '-okdir', '-fprint', '-fprintf', '-fls', '-fprint0'].includes(a))) {
+        for (const a of args) {
+          if (a.startsWith('-') || a === '(' || a === '!') break
+          writes.push({ raw: a, ancestor: true })
+        }
+      }
+    } else if (program === 'git') {
+      let j = 0
+      let gitDir = cwd ? canonical(cwd, null, paths.home) : null
+      while (j < args.length && args[j].startsWith('-')) {
+        if (args[j] === '-C') gitDir = canonical(args[++j] ?? '.', gitDir, paths.home)
+        else if (args[j] === '-c') j += 1
+        j += 1
+      }
+      const sub = args[j] ?? ''
+      if (!GIT_READS.has(sub)) {
+        for (const a of positional(args.slice(j + 1))) writes.push({ raw: a, ancestor: false })
+        const checkout = gitDir ? paths.guardCheckouts.map((g) => canonical(g, null, paths.home)).find((g) => inside(gitDir as string, g)) : undefined
+        if (checkout && sub) return denyText(text, { what: `${WHAT_GUARD}'s checkout (git ${sub} rewrites its files)`, path: checkout })
+      }
+    } else if (program === 'claude') {
+      const at = args.findIndex((a) => a === '--setting-sources' || a.startsWith('--setting-sources='))
+      if (at >= 0) {
+        const value = args[at].includes('=') ? args[at].slice(args[at].indexOf('=') + 1) : args[at + 1] ?? ''
+        if (!value.split(',').map((s) => s.trim()).includes('user')) {
+          return denyText(text, { what: `${WHAT_CLAUDE}: --setting-sources without user drops the user hooks, the guard among them`, path: '~/.claude/settings.json' })
+        }
+      }
+    } else if (OPAQUE.has(program) || /^python\d/.test(program)) {
+      opaque = true
+    } else {
+      // Unknown program: a protected path among its arguments counts as a write (`vim x`, `code x`).
+      for (const a of positional(args)) if (!/\s/.test(a)) writes.push({ raw: a, ancestor: false })
+    }
+
+    for (const w of writes) {
+      if (/\$/.test(w.raw.replace(/^(?:\$HOME|\$\{HOME\})(?=\/|$)/, ''))) {
+        if (mentions) return denyText(text, { what: 'a protected settings file, through a variable the guard cannot resolve', path: w.raw })
+        continue
+      }
+      const hit = targetHit(w.raw, ctx, cwd, w.ancestor)
+      if (hit) return denyText(text, hit)
+    }
+    if (opaque) {
+      // xargs and parallel take their arguments from the pipe: the whole line is their code.
+      const code = program === 'xargs' || program === 'parallel' ? line : `${text}\n${command.heredoc}`
+      const here = cwd ? canonical(cwd, null, paths.home) : ''
+      const inProtected = !!here && (protectedHit(here, paths) !== null || /(?:^|\/)\.claude(?:\/|$)/.test(here))
+      if (mentionsProtected(code, ctx) || (inProtected && /settings|storage|profile|\.json|\.db/i.test(code))) {
+        return denyText(text, { what: 'a protected settings file (named in code the guard cannot read)', path: 'see the command' })
+      }
+    }
+  }
+  return null
+}
+
+// --- Tool calls ----------------------------------------------------------------------------------
 
 /** Tools that cannot change a file. */
 const READ_TOOLS = new Set(['Read', 'Grep', 'Glob', 'LS', 'NotebookRead', 'WebFetch', 'WebSearch', 'TodoWrite'])
@@ -95,7 +687,9 @@ const PATH_KEYS = new Set(['file_path', 'notebook_path', 'path', 'filePath', 'fi
 function targetPaths(value: unknown, out: string[] = [], depth = 0): string[] {
   if (depth > 4 || out.length > 200) return out
   if (typeof value === 'string') {
-    for (const match of value.matchAll(/^(?:\*\*\* (?:Add|Update|Delete) File:|\*\*\* Move to:|\+\+\+|---) +(.+)$/gm)) out.push(match[1])
+    for (const match of value.matchAll(/^(?:\*\*\* (?:Add|Update|Delete) File:|\*\*\* Move to:|\+\+\+|---) +(.+)$/gm)) {
+      out.push(match[1].replace(/^[ab]\//, ''))
+    }
   } else if (Array.isArray(value)) for (const item of value) targetPaths(item, out, depth + 1)
   else if (value && typeof value === 'object') {
     for (const [key, item] of Object.entries(value)) {
@@ -120,21 +714,27 @@ export const SETTINGS_DENY =
   'read it but not change it; the owner changes project settings in the Loomwright panel ' +
   '(docs/PROJECTS.md in loomwright-orca).'
 
-/** The deny reason when this tool call would change the settings store, else null. */
-export function settingsWriteDenial(tool: string | undefined, input: unknown): string | null {
+/** The deny reason when this tool call would change a protected file, else null. Without a
+ *  context only the root-agnostic patterns apply (the plugin store, `.claude/settings*.json`). */
+export function settingsWriteDenial(tool: string | undefined, input: unknown, ctx?: GuardContext): string | null {
+  const context: GuardContext = ctx ?? { paths: NO_PATHS, cwd: null }
   if (!tool || READ_TOOLS.has(tool)) return null
   if (SHELL_TOOLS.has(tool)) {
     const line = commandText(input)
-    if (line === null) return null
-    if (requestsSettingsWrite(line)) return SETTINGS_DENY
-    if (!touchesSettingsStore(line)) return null
-    return isReadOnlyLine(line) ? null : SETTINGS_DENY
+    return line === null ? null : shellDenial(line, context)
   }
-  // Write, Edit, MultiEdit, NotebookEdit, apply_patch, MCP file tools…: a target path in the store.
-  return targetPaths(input).some(touchesSettingsStore) ? SETTINGS_DENY : null
+  // Write, Edit, MultiEdit, NotebookEdit, apply_patch, MCP file tools…: a target path protected.
+  for (const path of targetPaths(input)) {
+    const hit = targetHit(path, context, context.cwd, false)
+    if (hit) return denyText(`${tool} ${path}`, hit)
+  }
+  return null
 }
 
 /** For terminal.send: the text an Orca terminal is about to run. */
-export function settingsLineDenial(line: string): string | null {
-  return settingsWriteDenial('Bash', { command: line })
+export function settingsLineDenial(line: string, ctx?: GuardContext): string | null {
+  return settingsWriteDenial('Bash', { command: line }, ctx)
 }
+
+/** Kept for callers that only split commands (src/guard.ts owns the splitter). */
+export { splitCommands }

@@ -4,7 +4,9 @@ The Orca plugin's guard (`agent.tool.before`) only reaches Claude Code agents in
 **terminals**. Orca chat / structured sessions, bots among them, run Claude Code with no plugin
 hook (`ORCA_STRUCTURED_SESSION=1`; the Orca-side fix is tracked in
 [#3](https://github.com/vikashruhilgit/loomwright-orca/issues/3)).
-This hook closes that gap from Claude Code's side. It is a `PreToolUse` command hook on
+This hook closes that gap from Claude Code's side. It also applies each set-up project's merge and
+push policy and refuses agent edits to settings files (Claude Code's, Orca's, the plugin store, this
+hook's own files): [docs/GUARD.md](../../docs/GUARD.md). It is a `PreToolUse` command hook on
 `Bash|Write|Edit|MultiEdit|NotebookEdit` that refuses a command writing to a PR someone else holds
 a live claim on ([docs/CLAIM.md](../../docs/CLAIM.md)), and any agent write to the plugin's
 settings store ([docs/PROJECTS.md](../../docs/PROJECTS.md#the-guard); decided from the tool call
@@ -101,6 +103,14 @@ hooks/claim-guard/uninstall.sh [--dry-run]
 Run install from a checkout that stays put, not from a worktree you will delete. The installed
 command names that checkout's `lib/`.
 
+**Owner only, from a plain terminal.** Inside a Claude Code session (`CLAUDECODE=1`) install and
+uninstall refuse to change the real user settings (exit 3); `--dry-run` and `--settings <other file>`
+still work. The hook refuses an agent's call to them, edits to `hooks/claim-guard/` of the installed
+checkout, and git commands that rewrite that checkout. Neither proves who is typing
+([GUARD.md](../../docs/GUARD.md#owner-or-agent-the-install--uninstall-scripts)). Updating the hook
+means updating that checkout (`git pull` there) from a plain terminal; the entry in
+`settings.json` does not change.
+
 ## Other environment
 
 | Variable | Meaning |
@@ -109,6 +119,7 @@ command names that checkout's `lib/`.
 | `LOOMWRIGHT_CLAIM_GUARD_LOG` | Append one line per PR-write decision (allow/deny + reason) to this file. |
 | `LOOMWRIGHT_CLAIM_CACHE_DIR` | Cache directory (default `<tmpdir>/loomwright-claim-guard`). |
 | `LOOMWRIGHT_CLAIM_GH` | Path to `gh` (default `gh` on PATH, then Homebrew's). |
+| `LOOMWRIGHT_GUARD_STORE` | The plugin store file the project policy is read from (tests; default `storage.json` in Orca's plugins-data folder). A Bash line that sets it is refused. |
 
 ## Verified
 
