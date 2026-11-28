@@ -2,10 +2,10 @@
   "manifestVersion": 2,
   "id": "loomwright-orca",
   "name": "Loomwright",
-  "version": "0.1.0",
-  "description": "A sidebar panel and the worker that answers it.",
+  "version": "0.2.0",
+  "description": "PR claims shared with Loomwright: take, renew, release and check a GitHub-backed claim, and keep Orca agents off PRs someone else holds.",
   "engines": {
-    "orca": ">=1.4.246"
+    "orca": ">=1.4.248"
   },
   "execution": "trusted-worker",
   "pluginApi": 1,
@@ -15,15 +15,59 @@
       {
         "id": "loomwright-orca",
         "title": "Loomwright",
-        "icon": "blocks",
+        "icon": "flag",
         "entry": "src/panel.tsx",
         "ui": "components"
+      }
+    ],
+    "hooks": [
+      { "event": "agent.tool.before" },
+      { "event": "terminal.send" }
+    ],
+    "events": [
+      { "on": "workspace.created" },
+      { "on": "workspace.removed" },
+      { "on": "workspace.changed" }
+    ],
+    "settings": [
+      {
+        "key": "holderId",
+        "title": "Claim holder id",
+        "description": "Who this Orca's claims name in the PR marker. Empty: orca-bot@<hostname>. Letters, digits and . _ : @ / + - only.",
+        "type": "string",
+        "default": "",
+        "maxLength": 100,
+        "placeholder": "orca-bot@my-mac"
+      },
+      {
+        "key": "leaseMinutes",
+        "title": "Lease (minutes)",
+        "description": "How long a take or renew holds the PR before it counts as free again.",
+        "type": "integer",
+        "default": 30,
+        "minimum": 1,
+        "maximum": 1440
+      },
+      {
+        "key": "refreshSeconds",
+        "title": "Guard refresh (seconds)",
+        "description": "How often the worker re-reads claims from GitHub for the agent guard. A claim taken elsewhere is enforced here at most this long after it is taken.",
+        "type": "integer",
+        "default": 60,
+        "minimum": 15,
+        "maximum": 3600
+      },
+      {
+        "key": "ghPath",
+        "title": "gh binary",
+        "description": "Path to the GitHub CLI. Empty: gh on PATH, then /opt/homebrew/bin/gh and /usr/local/bin/gh.",
+        "type": "string",
+        "default": ""
       }
     ]
   },
   "capabilities": [
-    {
-      "kind": "storage:own"
-    }
+    { "kind": "settings:own" },
+    { "kind": "workspace:read" }
   ]
 }

@@ -1,0 +1,131 @@
+# PR claim contract (v1)
+
+A claim says "one automation is working this PR; everyone else keep off". It lives on GitHub, so
+any tool can honour it without Orca: this plugin (Orca bots), and Loomwright drains
+(`/review-pr`, `/automate`). This file is the contract; `src/claim.ts` is the reference
+implementation and `src/claim.test.ts` its executable spec.
+
+## Where a claim lives
+
+- **Source of truth: one issue comment on the PR** whose body contains the marker below. Edited in
+  place on renew, deleted on release.
+- **Label `loomwright:claimed`**: for humans and search only. Never decide from the label alone.
+  Tools find candidate PRs with the label (this plugin lists open PRs carrying it), then read the
+  comments. A PR with a marker but no label is still claimed for anyone who reads its comments.
+
+## Marker format
+
+Exactly one line, anywhere in the comment body (this plugin writes it as the first line):
+
+```
+<!-- loomwright-claim v1 holder=<id> kind=<orca-bot|loomwright> lease_until=<ISO> -->
+```
+
+| Field         | Rule                                                                                           |
+| ------------- | ---------------------------------------------------------------------------------------------- |
+| `v1`          | Literal. Any other version is not a v1 marker and is ignored.                                  |
+| `holder`      | 1–100 chars of `A-Z a-z 0-9 . _ : @ / + -` (no spaces). Stable per holder, e.g. `orca-bot@my-mac`, `loomwright@ci-runner-3`. |
+| `kind`        | `orca-bot` or `loomwright`. Anything else: the marker is ignored.                              |
+| `lease_until` | ISO-8601 UTC, second precision, `Z` suffix, e.g. `2026-11-28T12:30:00Z`. Unparseable: ignored. |
+
+Single spaces between fields, fields in this order. Regex (first match in the body wins):
+
+```
+<!-- loomwright-claim v1 holder=(\S+) kind=(\S+) lease_until=(\S+) -->
+```
+
+The plugin follows the marker with one human-readable line (`🔒 Claimed by … until …`); readers
+must ignore everything except the marker.
+
+### Who can claim
+
+Only comments whose REST `author_association` is `OWNER`, `MEMBER` or `COLLABORATOR` count. On a
+public repo anyone can comment; without this rule any passer-by could lock a PR. Comments from
+other associations are ignored even when the marker is well-formed.
+
+## Liveness
+
+A marker is **live** while `now < lease_until`, and **expired** from `lease_until` on. An expired
+marker counts as free. Compare in UTC; keep clocks NTP-synced (skew eats into the lease).
+
+## The holder
+
+Order every counting marker by comment `created_at`, ties broken by the lower comment `id`. The
+**holder** is the first *live* one. No live marker: the PR is free.
+
+## Operations
+
+All four start by reading every comment on the PR (`GET /repos/{o}/{r}/issues/{n}/comments`,
+paginated).
+
+**check** → the holder (`holder`, `kind`, `lease_until`, comment id), or `free` (plus any
+expired markers).
+
+**take(holder, kind, lease)**
+1. A live holder that is someone else → refuse, naming that holder. Write nothing.
+2. The live holder is you → this is a renew (one marker, edited in place).
+3. Free → delete expired markers (best effort; they no longer count either way), then post a new
+   comment with your marker, `lease_until = now + lease`.
+4. **Race check:** read the comments again. If the holder is not your new comment, delete your
+   comment and refuse (`lost-race`), naming the winner. Otherwise add the label; you hold it.
+
+**renew(holder, lease)** — only a *live* marker of yours: edit that comment in place with a new
+`lease_until`, and delete any duplicate markers of yours. Someone else live → refuse. Yours has
+expired → refuse (`expired`); take again instead, so a late renew can never beat someone who
+took the PR while it was free.
+
+**release(holder)** — delete every marker comment of yours. If no other live marker remains,
+remove the label (a 404 means it was already gone).
+
+## Behaviour expected of a holder
+
+- Renew well before `lease_until` (this plugin defaults to 30-minute leases; renew at half-life).
+- Re-check before each destructive step (push, merge, review). Resolution is recomputed by every
+  reader on every read, so if two takers both briefly believed they won (eventual consistency),
+  the loser finds out on its next check or renew.
+- Release when done, including on failure paths. A crashed holder is freed by expiry.
+
+## Enforcement in Orca
+
+This plugin's worker refuses an Orca agent's command when it would write to a PR another holder
+has live:
+
+- **`agent.tool.before`** (Claude Code waits for the answer): Bash tool calls.
+- **`terminal.send`**: text Orca, the CLI or a plugin sends to a terminal (not a person typing).
+
+It recognises `gh pr merge|close|reopen|edit|comment|review|ready|lock|unlock|update-branch`,
+`gh api` non-GET calls to `repos/{o}/{r}/pulls|issues/{n}…`, and `git push` (the destination
+branch, or the workspace's current branch, mapped to its PR). It lets a command through when the
+live holder is this Orca's own holder id, or when the command declares the holder with an env
+prefix:
+
+```sh
+LOOMWRIGHT_CLAIM_HOLDER=loomwright@ci-runner-3 gh pr comment 42 -b "…"
+```
+
+A Loomwright drain running inside an Orca terminal should prefix its direct `gh`/`git push`
+calls this way so its own claim does not block it.
+
+Limits, stated plainly:
+
+- It reads the command text only. A script that calls `gh` or `git push` internally
+  (`bash scripts/x.sh`) is not seen.
+- It decides from an in-memory index (hooks must not await GitHub): a claim taken elsewhere is
+  enforced up to `refreshSeconds` (default 60 s) later. Claims taken through this worker are
+  indexed at once.
+- It indexes open PRs carrying the label, in the repos of this machine's local worktrees and any
+  repo opened in the panel (at most 20).
+- Failure passes (`onError: pass`): if the worker is down or slow, commands run.
+- Agents on SSH/WSL hosts are not hooked by Orca yet; other agents than Claude Code only report
+  tool calls, so their Bash calls cannot be refused (their `terminal.send` input still can).
+
+## Live test
+
+`live/claim-live.test.ts` runs take → check → refused take → renew → rival marker → release
+against a real PR in `vikashruhilgit/studio-sandbox` (the repo is hard-coded):
+
+```sh
+LOOMWRIGHT_LIVE_PR=<throwaway PR number> orca plugin test .
+```
+
+Without `LOOMWRIGHT_LIVE_PR` it skips.
