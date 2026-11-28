@@ -3,7 +3,10 @@
 import { assert, test } from 'orca/testing'
 import { findWrites } from './guard'
 import {
+  allowedMergers,
   approvalCovers,
+  mayMerge,
+  mergerMatches,
   approvalFileName,
   approvalsNeeded,
   commandHash,
@@ -19,7 +22,7 @@ import {
   type ProjectPolicy
 } from './policy'
 
-const W: ProjectPolicy = { repo: 'acme/widgets', baseBranch: 'main', mergers: [], askBeforePush: false }
+const W: ProjectPolicy = { repo: 'acme/widgets', baseBranch: 'main', mergers: [], askBeforePush: false, loomwright: false }
 
 function input(line: string, over: Partial<PolicyInput> = {}): PolicyInput {
   return {
@@ -109,6 +112,36 @@ test('merge: only pr-merge, or a holder the project lists; everyone else is poin
   const listed = [{ ...W, mergers: ['loomwright@ci'] }]
   assert.equal(deny('gh pr merge 5', { projects: listed, sessionHolder: 'loomwright@ci' }), null)
   assert.match(deny('gh pr merge 5', { projects: listed, sessionHolder: 'widgets-dev' })?.deny ?? '', /pr-merge, loomwright@ci/)
+})
+
+test("merge on a Loomwright project: Loomwright's holders (loomwright@<host>[/<run_id>]) merge; elsewhere they do not", () => {
+  const lw = [{ ...W, loomwright: true }]
+  const line = 'gh pr merge 5 --squash'
+  for (const holder of ['loomwright@my-mac/run-20261128-0012', 'loomwright@my-mac', 'pr-merge']) {
+    assert.equal(deny(line, { projects: lw, sessionHolder: holder }), null, holder)
+  }
+  // loomwright=false: the same Loomwright holder is refused.
+  const off = deny(line, { sessionHolder: 'loomwright@my-mac/run-20261128-0012' })
+  assert.equal(off?.rule, 'merge')
+  assert.match(off?.deny ?? '', /only for pr-merge, and this session is loomwright@my-mac\/run-20261128-0012/)
+  // A dev bot is still refused on a Loomwright project, and the reason names the pattern.
+  const dev = deny(line, { projects: lw, sessionHolder: 'widgets-dev' })
+  assert.equal(dev?.rule, 'merge')
+  assert.match(dev?.deny ?? '', /only for pr-merge, loomwright@\*, and this session is widgets-dev/)
+  // `loomwright@` alone, or a look-alike, does not match the pattern.
+  for (const holder of ['loomwright@', 'loomwright', 'xloomwright@my-mac']) assert.equal(deny(line, { projects: lw, sessionHolder: holder })?.rule, 'merge', holder)
+  // Loomwright still never pushes to the base.
+  assert.equal(deny('git push origin main', { projects: lw, sessionHolder: 'loomwright@my-mac' })?.rule, 'base-push')
+})
+
+test('mergers: exact ids and prefix patterns', () => {
+  assert.deepEqual(allowedMergers({ mergers: [], loomwright: false }), ['pr-merge'])
+  assert.deepEqual(allowedMergers({ mergers: ['loomwright@*', 'ci@x'], loomwright: true }), ['pr-merge', 'loomwright@*', 'ci@x'])
+  assert.ok(mergerMatches('ci-bot@*', 'ci-bot@host/1'))
+  assert.equal(mergerMatches('ci-bot@x', 'ci-bot@xy'), false)
+  assert.ok(mayMerge({ mergers: ['ci-bot@*'], loomwright: false }, 'ci-bot@a'))
+  assert.equal(mayMerge({ mergers: [], loomwright: true }, null), false)
+  assert.equal(policyOf({ repo: 'a/b', baseBranch: 'main', loomwright: true, mergers: ['x@*', 'bad*id'] })?.mergers.join(), 'x@*')
 })
 
 test('merge: the session holder wins over a command prefix; the prefix counts only when none is set', () => {
@@ -269,8 +302,8 @@ test('policies from the store: projects only, defaults for settings saved before
     'project:broken': { repo: 'nope' }
   }
   assert.deepEqual(policiesFromStore(store), [
-    { repo: 'acme/widgets', baseBranch: 'main', mergers: [], askBeforePush: false },
-    { repo: 'acme/gadgets', baseBranch: 'develop', mergers: ['loomwright@ci'], askBeforePush: true }
+    { repo: 'acme/widgets', baseBranch: 'main', mergers: [], askBeforePush: false, loomwright: false },
+    { repo: 'acme/gadgets', baseBranch: 'develop', mergers: ['loomwright@ci'], askBeforePush: true, loomwright: false }
   ])
   assert.deepEqual(policiesFromStore(null), [])
   assert.equal(policyOf([]), null)

@@ -30,8 +30,8 @@ const BRANCH_RE = /^(?!-)(?!.*\.\.)(?!.*\/\/)(?!.*\.lock$)[A-Za-z0-9._/-]{1,200}
 /** Orca bot names as `orca bot list` prints them. */
 const BOT_RE = /^[A-Za-z0-9][A-Za-z0-9 ._-]{0,63}$/;
 const CHECK_RE = /^[^\n\r]{1,200}$/;
-/** A claim holder id (docs/CLAIM.md). */
-const HOLDER_RE = /^[A-Za-z0-9._:@/+-]{1,100}$/;
+/** A merger: a holder id, or a prefix pattern ending in `*` (`loomwright@*`). */
+const MERGER_RE = /^[A-Za-z0-9._:@/+-]{1,100}\*?$/;
 function isRepo(value) {
     return typeof value === 'string' && REPO_RE.test(value);
 }
@@ -72,8 +72,8 @@ function draftProblems(draft) {
     if (d.askVia !== undefined && !exports.ASK_VIA.includes(d.askVia))
         problems.push(`askVia must be one of ${exports.ASK_VIA.join(', ')}`);
     if (d.mergers !== undefined) {
-        if (!Array.isArray(d.mergers) || d.mergers.length > 20 || !d.mergers.every((m) => typeof m === 'string' && HOLDER_RE.test(m.trim()))) {
-            problems.push('mergers must be a list of at most 20 holder ids (letters, digits and . _ : @ / + -)');
+        if (!Array.isArray(d.mergers) || d.mergers.length > 20 || !d.mergers.every((m) => typeof m === 'string' && MERGER_RE.test(m.trim()))) {
+            problems.push('mergers must be a list of at most 20 holder ids or prefix patterns ending in * (letters, digits and . _ : @ / + -)');
         }
     }
     if (d.askBeforePush !== undefined && typeof d.askBeforePush !== 'boolean')

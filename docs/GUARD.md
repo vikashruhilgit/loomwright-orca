@@ -26,7 +26,7 @@ These are new fields in each project's settings ([PROJECTS.md](PROJECTS.md)), se
 
 | # | Rule | Setting (default) | Refused | Allowed |
 | --- | --- | --- | --- | --- |
-| 1 | Merges only by the merge bot | `mergers: string[]` (`[]`: `pr-merge` only; `pr-merge` is always allowed) | `gh pr merge` (any flags but `--disable-auto`, `--auto` included), `gh api -X PUT …/pulls/N/merge`, a GraphQL `mergePullRequest` / `enablePullRequestAutoMerge`, `merge-step.js … --apply`, when the session is not `pr-merge` or a listed merger. The reason points to the handoff (`handoff-step.js`, [HANDOFF.md](HANDOFF.md)). | the same, as `pr-merge` or a listed holder |
+| 1 | Merges only by the merge bot (and, on a Loomwright project, Loomwright) | `mergers: string[]`: holder ids or prefix patterns ending in `*` (`[]`: `pr-merge` only; with `loomwright: true`, `pr-merge` and `loomwright@*`) | `gh pr merge` (any flags but `--disable-auto`, `--auto` included), `gh api -X PUT …/pulls/N/merge`, a GraphQL `mergePullRequest` / `enablePullRequestAutoMerge`, `merge-step.js … --apply`, when the session is not `pr-merge` or a listed merger. The reason points to the handoff (`handoff-step.js`, [HANDOFF.md](HANDOFF.md)). | the same, as `pr-merge` or a listed holder |
 | 2a | No push to the base branch | always on (base: `baseBranch`) | `git push` to the base by any refspec (`main`, `HEAD:main`, `x:refs/heads/main`, `+main`), forced (`-f`, `--force`, `--force-with-lease`, `--force-if-includes`, `+`), deleting it (`:main`, `--delete main`), `--all` / `--branches` / `--mirror`, a plain `git push` from a checkout on the base, through any remote that resolves to the repo (origin, a named remote, a URL), and the API equivalents: `gh api` PATCH/DELETE `git/refs/heads/<base>`, POST `merges` into the base, PUT/DELETE `contents/…` with no `branch` (it lands on the default branch). **`pr-merge` too**: nobody pushes to the base. | pushes to any other branch |
 | 2b | No push, forced or not, to a PR branch someone else holds | always on (a live claim, [CLAIM.md](CLAIM.md)) | any push (force included) to the head branch of a PR whose live claim is someone else's | pushes to your own feature branch: unclaimed, or claimed by you |
 | 3 | Ask before push | `askBeforePush: boolean` (`false`) | every push to the repo without an owner approval for it | a push the owner approved (below) |
@@ -37,6 +37,21 @@ the strictest set-up project while any project is set up.
 
 Rule 2b is the claim guard that already shipped, and covers every kind of push, not only forced
 ones. Set-up projects outside `LOOMWRIGHT_CLAIM_OWNERS` now get their claims read too.
+
+### Loomwright projects (rule 1)
+
+The merge bot sits **on top of** Loomwright's trusted auto-merge: Loomwright merges first, and
+`pr-merge` takes only what Loomwright parks ([HANDOFF.md §5](HANDOFF.md#5-loomwright-projects-parked-prs)).
+So on a project saved with `loomwright: true`, the effective mergers are `pr-merge`, `loomwright@*`
+and whatever `mergers` lists. `loomwright@*` matches Loomwright's claim holders, `loomwright@<host>`
+and `loomwright@<host>/<run_id>`. It is implied and not stored, so turning `loomwright` off removes
+it. On a project with `loomwright: false`, a Loomwright holder is refused like any other session
+unless `mergers` lists it.
+
+A merger entry ending in `*` is a prefix pattern: `ci-bot@*` matches `ci-bot@` followed by at least
+one character. Any other entry must match exactly. Loomwright sessions name themselves with
+`LOOMWRIGHT_CLAIM_HOLDER`, which Loomwright sets (lw-dev item 13), so the session-identity rule below
+applies to them too. Rules 2 and 3 do not change: Loomwright never pushes to the base either.
 
 ### Who the session is (rule 1)
 

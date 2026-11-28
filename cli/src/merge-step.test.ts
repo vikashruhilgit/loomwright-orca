@@ -134,6 +134,20 @@ test("--apply refuses a holder that is not pr-merge or one of the project's merg
   assert.equal(b.applied?.merged, true)
 })
 
+test("--apply on a Loomwright project: Loomwright's holder merges, a dev bot does not", async () => {
+  const lw = setup({ holder: 'loomwright@my-mac/run-7', project: { loomwright: true } })
+  lw.claim('loomwright@my-mac/run-7')
+  assert.equal((await mergeStep(lw.args({ apply: true }), lw.deps)).applied?.merged, true)
+  const off = setup({ holder: 'loomwright@my-mac/run-7', project: { loomwright: false } })
+  off.claim('loomwright@my-mac/run-7')
+  const refused = await mergeStep(off.args({ apply: true }), off.deps)
+  assert.equal(refused.applied?.merged === false && refused.applied.refused, 'not-merger')
+  const dev = setup({ holder: 'widgets-dev', project: { loomwright: true } })
+  dev.claim('widgets-dev')
+  const devResult = await mergeStep(dev.args({ apply: true }), dev.deps)
+  assert.equal(devResult.applied?.merged === false && devResult.applied.refused, 'not-merger')
+})
+
 test('--apply refuses when someone else holds the claim, nobody does, or no holder is given', async () => {
   const held = setup()
   held.claim('widgets-dev')

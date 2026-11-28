@@ -26,6 +26,7 @@ import {
   type PanelContext,
   type TableRow
 } from 'orca'
+import { allowedMergers } from './policy'
 import { nextStepGuide, type AskVia, type MergeMethod, type MergeRule, type NextStep, type RepoProbe } from './project'
 import type { BotList, ProjectList } from './protocol'
 
@@ -304,8 +305,12 @@ function SetUpForm() {
             <Switch label="Delete branch after merge" checked={read(deleteBranch)} onChange={(v) => set(deleteBranch, v)} />
             <Switch label="Loomwright project (merge bot sits on top of Loomwright's auto-merge)" checked={read(loomwright)} onChange={(v) => set(loomwright, v)} />
             <Input
-              label="Also allowed to merge (holder ids, comma separated; pr-merge always is)"
-              placeholder="e.g. loomwright@my-mac"
+              label={
+                read(loomwright)
+                  ? 'Also allowed to merge (pr-merge and loomwright@* always are, for Loomwright\'s own auto-merge)'
+                  : 'Also allowed to merge (holder ids or prefix* patterns, comma separated; pr-merge always is)'
+              }
+              placeholder={read(loomwright) ? 'default: loomwright@*' : 'e.g. ci-bot@my-mac'}
               value={read(mergersInput)}
               onChange={(v) => set(mergersInput, v)}
             />
@@ -418,7 +423,7 @@ export default function Panel() {
                 ` · Loomwright: ${picked.loomwright ? 'yes' : 'no'} · ask via ${picked.askVia}`}
             </Text>
             <Text size="sm">
-              {`Guard: merges only by ${['pr-merge', ...(picked.mergers ?? [])].join(', ')} · no agent push to ${picked.baseBranch} ` +
+              {`Guard: merges only by ${allowedMergers({ mergers: picked.mergers ?? [], loomwright: picked.loomwright }).join(', ')} · no agent push to ${picked.baseBranch} ` +
                 `(direct, force or delete) · ask before push: ${picked.askBeforePush ? 'on' : 'off'}`}
             </Text>
             {picked.askBeforePush ? (

@@ -111,7 +111,7 @@ async function applyMerge(args, deps, decision, project) {
     //    guard refuses the command first; this holds when merge-step runs outside a hooked session.
     const policy = (0, policy_1.policyOf)(project);
     const mergers = policy ? (0, policy_1.allowedMergers)(policy) : [policy_1.PR_MERGE_HOLDER];
-    if (!mergers.includes(args.holder)) {
+    if (!(policy ? (0, policy_1.mayMerge)(policy, args.holder) : args.holder === policy_1.PR_MERGE_HOLDER)) {
         return {
             merged: false,
             refused: 'not-merger',

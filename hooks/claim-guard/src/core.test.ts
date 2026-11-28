@@ -268,7 +268,7 @@ function policyDeps(w: World, over: Partial<HookDeps> = {}, files: Record<string
   }
   return {
     ...deps(w),
-    projects: () => [{ repo: REPO, baseBranch: 'main', mergers: [], askBeforePush: false }],
+    projects: () => [{ repo: REPO, baseBranch: 'main', mergers: [], askBeforePush: false, loomwright: false }],
     remoteRepo: async (_path, remote) => (remote === 'upstream' ? REPO : null),
     approvals,
     ...over
@@ -316,7 +316,7 @@ test('policy: set-up projects outside LOOMWRIGHT_CLAIM_OWNERS get their claims r
 test('policy: ask before push consumes one owner approval, only after every other check passed', async () => {
   const w = world({ comments: {}, labeled: {} })
   const files: Record<string, string> = {}
-  const ask = { projects: () => [{ repo: REPO, baseBranch: 'main', mergers: [], askBeforePush: true }] }
+  const ask = { projects: () => [{ repo: REPO, baseBranch: 'main', mergers: [], askBeforePush: true, loomwright: false }] }
   const none = await evaluate(bash('git push origin feat/x'), policyDeps(w, ask, files))
   assert.equal(none.decision, 'deny')
   if (none.decision === 'deny') assert.match(none.reason, /asks before every push .*no owner approval.*Approve one push/)

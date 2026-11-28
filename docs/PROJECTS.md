@@ -19,7 +19,7 @@ One entry per repo, key `project:<owner>/<repo>` (lower-cased), in Orca's storag
 | `loomwright` | A Loomwright project: the merge bot sits on top of Loomwright's own auto-merge. | `false` |
 | `devBot` | The project's dev bot, adopted from `orca bot list` or typed. | none |
 | `askVia` | Where the owner is asked: `orca-item`, or `slack` (not built yet; falls back to an Orca item). | `orca-item` |
-| `mergers` | Holders besides `pr-merge` that may merge this repo's PRs ([GUARD.md](GUARD.md) rule 1). | `[]` (pr-merge only) |
+| `mergers` | Holders besides `pr-merge` that may merge this repo's PRs: exact holder ids, or prefix patterns ending in `*` ([GUARD.md](GUARD.md) rule 1). With `loomwright: true`, `loomwright@*` (Loomwright's `loomwright@<host>[/<run_id>]` holders) is implied, so Loomwright's trusted auto-merge can merge first. | `[]`: pr-merge only; Loomwright projects: pr-merge and `loomwright@*` |
 | `askBeforePush` | Every agent push to this repo needs the owner's one-shot approval ([GUARD.md](GUARD.md) rule 3). | `false` |
 | `protection` | What was read from GitHub at save (below). | |
 | `savedAt` | When it was saved. | |

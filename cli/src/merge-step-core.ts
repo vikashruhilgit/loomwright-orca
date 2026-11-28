@@ -1,7 +1,7 @@
 // What `node cli/lib/cli/src/merge-step.js` does, with GitHub and the store passed in so tests can
 // fake them. Reads one PR and the project's settings, decides with src/merge.ts, and with
 // `apply` merges, only as the claim holder and only the head SHA it evaluated. docs/HANDOFF.md.
-import { allowedMergers, policyOf, PR_MERGE_HOLDER } from '../../src/policy'
+import { allowedMergers, mayMerge, policyOf, PR_MERGE_HOLDER } from '../../src/policy'
 import { checkClaim, releaseClaim, type GitHubClient } from '../../src/claim'
 import type { GhRunner } from '../../src/gh'
 import { decideMerge, parsePrView, projectFromStore, PR_VIEW_FIELDS, THREADS_QUERY, unresolvedFrom, type Decision } from '../../src/merge'
@@ -143,7 +143,7 @@ async function applyMerge(
   //    guard refuses the command first; this holds when merge-step runs outside a hooked session.
   const policy = policyOf(project)
   const mergers = policy ? allowedMergers(policy) : [PR_MERGE_HOLDER]
-  if (!mergers.includes(args.holder)) {
+  if (!(policy ? mayMerge(policy, args.holder) : args.holder === PR_MERGE_HOLDER)) {
     return {
       merged: false,
       refused: 'not-merger',

@@ -162,13 +162,15 @@ test('guard fields: mergers (pr-merge is implied, so dropped) and askBeforePush,
   assert.deepEqual(saved.project.mergers, ['loomwright@ci'])
   assert.equal(saved.project.askBeforePush, true)
   assert.deepEqual(draftProblems({ ...draft, mergers: ['has space'] }), [
-    'mergers must be a list of at most 20 holder ids (letters, digits and . _ : @ / + -)'
+    'mergers must be a list of at most 20 holder ids or prefix patterns ending in * (letters, digits and . _ : @ / + -)'
   ])
   assert.deepEqual(draftProblems({ ...draft, mergers: 'pr-merge' }), [
-    'mergers must be a list of at most 20 holder ids (letters, digits and . _ : @ / + -)'
+    'mergers must be a list of at most 20 holder ids or prefix patterns ending in * (letters, digits and . _ : @ / + -)'
   ])
   assert.deepEqual(draftProblems({ ...draft, askBeforePush: 'yes' }), ['askBeforePush must be true or false'])
   assert.deepEqual(draftProblems({ ...draft, mergers: [], askBeforePush: false }), [])
+  assert.deepEqual(draftProblems({ ...draft, mergers: ['loomwright@*', 'ci-bot@host/*'] }), [])
+  assert.equal(draftProblems({ ...draft, mergers: ['a*b'] }).length, 1)
 })
 
 const BOTS: BotRow[] = parseBotList(

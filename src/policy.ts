@@ -18,9 +18,15 @@ export type ProjectPolicy = {
   /** Holders besides `pr-merge` that may merge. */
   mergers: string[]
   askBeforePush: boolean
+  /** A Loomwright project: Loomwright's trusted auto-merge merges first, so its holders
+   *  (`loomwright@<host>[/<run_id>]`) may merge too. */
+  loomwright: boolean
 }
 
-const HOLDER_RE = /^[A-Za-z0-9._:@/+-]{1,100}$/
+/** A holder id, or a prefix pattern ending in `*` (`loomwright@*`). */
+const MERGER_RE = /^[A-Za-z0-9._:@/+-]{1,100}\*?$/
+/** What a Loomwright project allows besides its listed mergers: Loomwright's claim holders. */
+export const LOOMWRIGHT_MERGERS = 'loomwright@*'
 
 /** The policy fields of one stored project, with defaults for settings saved before they existed
  *  (no mergers: pr-merge only; askBeforePush off). Null when the entry is not a project. */
@@ -29,8 +35,8 @@ export function policyOf(value: unknown): ProjectPolicy | null {
   const p = value as Record<string, unknown>
   if (typeof p.repo !== 'string' || !/^[^/\s]+\/[^/\s]+$/.test(p.repo)) return null
   if (typeof p.baseBranch !== 'string' || !p.baseBranch) return null
-  const mergers = Array.isArray(p.mergers) ? p.mergers.filter((m): m is string => typeof m === 'string' && HOLDER_RE.test(m)) : []
-  return { repo: p.repo, baseBranch: p.baseBranch, mergers, askBeforePush: p.askBeforePush === true }
+  const mergers = Array.isArray(p.mergers) ? p.mergers.filter((m): m is string => typeof m === 'string' && MERGER_RE.test(m)) : []
+  return { repo: p.repo, baseBranch: p.baseBranch, mergers, askBeforePush: p.askBeforePush === true, loomwright: p.loomwright === true }
 }
 
 /** Every project in the plugin store's JSON (`storage.json`, keys `project:<owner>/<repo>`). */
@@ -45,8 +51,20 @@ export function policiesFromStore(store: unknown): ProjectPolicy[] {
   return out
 }
 
-export function allowedMergers(policy: ProjectPolicy): string[] {
-  return [PR_MERGE_HOLDER, ...policy.mergers.filter((m) => m !== PR_MERGE_HOLDER)]
+/** Who may merge: pr-merge, the listed mergers, and on a Loomwright project `loomwright@*`. */
+export function allowedMergers(policy: Pick<ProjectPolicy, 'mergers' | 'loomwright'>): string[] {
+  const out = [PR_MERGE_HOLDER]
+  for (const m of [...(policy.loomwright ? [LOOMWRIGHT_MERGERS] : []), ...policy.mergers]) if (!out.includes(m)) out.push(m)
+  return out
+}
+
+/** Whether `holder` matches a merger entry: exact, or a prefix pattern ending in `*`. */
+export function mergerMatches(entry: string, holder: string): boolean {
+  return entry.endsWith('*') ? holder.startsWith(entry.slice(0, -1)) && holder.length > entry.length - 1 : entry === holder
+}
+
+export function mayMerge(policy: Pick<ProjectPolicy, 'mergers' | 'loomwright'>, holder: string | null): boolean {
+  return !!holder && allowedMergers(policy).some((m) => mergerMatches(m, holder))
 }
 
 export type PolicyInput = {
@@ -111,7 +129,7 @@ export function policyDenial(input: PolicyInput): PolicyDecision | null {
       const rules = project ? [project] : repo === null ? [...input.projects] : []
       if (rules.length > 0) {
         const identity = input.sessionHolder ?? target.declaredHolder
-        const refused = rules.find((p) => !identity || !allowedMergers(p).includes(identity))
+        const refused = rules.find((p) => !mayMerge(p, identity))
         if (refused) {
           const where = project ? project.repo : `an unknown repo (could be ${refused.repo}, set up in the Projects panel)`
           return {
