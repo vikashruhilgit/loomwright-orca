@@ -1,7 +1,8 @@
 // The Claude Code PreToolUse half of the claim guard: decides one Bash tool call from GitHub
 // directly, so it works in every Claude Code session — Orca terminal, Orca chat / structured
 // worker, Orca bot, or plain `claude` — where the plugin's agent.tool.before hook does not reach
-// (Orca hooks terminal agents only; see vikashruhilgit/loomwright-orca#3).
+// (Orca hooks terminal agents only; see vikashruhilgit/loomwright-orca#3). It also refuses agent
+// writes to the plugin's settings store (src/settings-guard.ts), on Bash and the file tools.
 //
 // It guards only repos whose owner is in `owners` (default vikashruhilgit, env
 // LOOMWRIGHT_CLAIM_OWNERS). A write to any other repo, or one whose repo cannot be resolved, is
@@ -13,6 +14,7 @@
 // claims on the repos it touches — and turns the answer into a hook decision.
 import { claimsFrom, CLAIM_LABEL, winner, type IssueComment } from '../../../src/claim'
 import { decide, findWrites, resolveCwd, type CommandContext, type IndexedClaim } from '../../../src/guard'
+import { settingsWriteDenial } from '../../../src/settings-guard'
 
 /** The PreToolUse fields this hook reads (Claude Code sends more). */
 export type HookPayload = {
@@ -95,6 +97,10 @@ async function liveClaims(deps: HookDeps, repo: string, extraPrs: Set<number>): 
 /** Decides one PreToolUse call. Fails closed: when a command writes to a PR and the claims on
  *  its repo cannot be read, it is refused (the reason says why and how to retry). */
 export async function evaluate(payload: HookPayload, deps: HookDeps): Promise<HookDecision> {
+  // The plugin's settings store (each project's merge rule) is read-only to agents, for every
+  // tool and every repo; decided from the tool call alone, with no GitHub call.
+  const settingsDeny = settingsWriteDenial(payload.tool_name, payload.tool_input)
+  if (settingsDeny) return { decision: 'deny', reason: settingsDeny }
   const command = commandOf(payload)
   if (command === null) return { decision: 'allow', why: 'not a Bash command' }
   // The claim protocol's own writes (posting or renewing a marker) are never refused.

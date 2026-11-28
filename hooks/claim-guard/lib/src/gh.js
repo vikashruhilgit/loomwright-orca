@@ -7,6 +7,10 @@ exports.prInfo = prInfo;
 exports.repoOfPath = repoOfPath;
 exports.parseGitHubRemote = parseGitHubRemote;
 exports.gitRunner = gitRunner;
+exports.repoInfo = repoInfo;
+exports.branchExists = branchExists;
+exports.branchProtection = branchProtection;
+exports.branchRules = branchRules;
 // The GitHubClient over the `gh` CLI, run as a child process of the worker. The worker does not
 // inherit GITHUB_TOKEN-style variables, so this relies on `gh auth login` having stored a login
 // in the keychain or ~/.config/gh, which `gh` reads with HOME alone.
@@ -173,4 +177,61 @@ function gitRunner() {
     return (args, options) => new Promise((resolve, reject) => {
         (0, node_child_process_1.execFile)('git', args, { cwd: options?.cwd, timeout: 10_000 }, (error, stdout) => error ? reject(error) : resolve(String(stdout)));
     });
+}
+/** The repo, or null when GitHub says it does not exist (or this login cannot see it). */
+async function repoInfo(run, repo) {
+    try {
+        const out = await run(['api', `repos/${checkRepo(repo)}`]);
+        const raw = JSON.parse(out);
+        return {
+            fullName: raw.full_name,
+            defaultBranch: raw.default_branch,
+            // Without admin rights GitHub leaves the allow_* fields out: unknown counts as allowed.
+            allowSquash: raw.allow_squash_merge ?? true,
+            allowMerge: raw.allow_merge_commit ?? true,
+            allowRebase: raw.allow_rebase_merge ?? true,
+            deleteBranchOnMerge: raw.delete_branch_on_merge ?? false
+        };
+    }
+    catch (error) {
+        if (/HTTP 404|Not Found/i.test(error.message))
+            return null;
+        throw error;
+    }
+}
+/** A branch name in a REST path: each segment encoded, the slashes kept. */
+function encodePath(branch) {
+    return branch.split('/').map(encodeURIComponent).join('/');
+}
+async function branchExists(run, repo, branch) {
+    try {
+        await run(['api', `repos/${checkRepo(repo)}/branches/${encodePath(branch)}`, '--jq', '.name']);
+        return true;
+    }
+    catch (error) {
+        if (/HTTP 404|Branch not found|Not Found/i.test(error.message))
+            return false;
+        throw error;
+    }
+}
+/** Classic branch protection. GitHub answers 404 "Branch not protected" for an unprotected branch
+ *  and a bare 404 / 403 when this login is not an admin, which is unreadable, not unprotected. */
+async function branchProtection(run, repo, branch) {
+    try {
+        const out = await run(['api', `repos/${checkRepo(repo)}/branches/${encodePath(branch)}/protection`]);
+        return { state: 'protected', body: JSON.parse(out) };
+    }
+    catch (error) {
+        const message = error.message;
+        if (/Branch not protected/i.test(message))
+            return { state: 'unprotected' };
+        if (/HTTP 40[34]|Not Found|Forbidden/i.test(message))
+            return { state: 'unreadable', why: 'needs admin on the repo' };
+        throw error;
+    }
+}
+/** The ruleset rules that apply to a branch (readable without admin). */
+async function branchRules(run, repo, branch) {
+    const out = await run(['api', '--paginate', '--slurp', `repos/${checkRepo(repo)}/rules/branches/${encodePath(branch)}`]);
+    return JSON.parse(out).flat();
 }

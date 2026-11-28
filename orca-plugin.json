@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "loomwright-orca",
   "name": "Loomwright",
-  "version": "0.2.0",
-  "description": "PR claims shared with Loomwright: take, renew, release and check a GitHub-backed claim, and keep Orca agents off PRs someone else holds.",
+  "version": "0.3.0",
+  "description": "PR claims shared with Loomwright (take, renew, release, check; agents kept off PRs someone else holds), and per-project merge settings set up in the panel.",
   "engines": {
     "orca": ">=1.4.248"
   },
@@ -17,6 +17,13 @@
         "title": "Loomwright",
         "icon": "flag",
         "entry": "src/panel.tsx",
+        "ui": "components"
+      },
+      {
+        "id": "loomwright-projects",
+        "title": "Projects",
+        "icon": "settings",
+        "entry": "src/projects-panel.tsx",
         "ui": "components"
       }
     ],
@@ -68,6 +75,7 @@
   },
   "capabilities": [
     { "kind": "settings:own" },
+    { "kind": "storage:own" },
     { "kind": "workspace:read" }
   ]
 }

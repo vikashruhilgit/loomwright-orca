@@ -8,6 +8,12 @@ declare module 'node:child_process' {
     callback: (error: (Error & { code?: unknown }) | null, stdout: string, stderr: string) => void
   ): unknown
 }
+declare module 'node:fs' {
+  export function existsSync(path: string): boolean
+  export function readdirSync(path: string): string[]
+}
 declare module 'node:os' {
   export function hostname(): string
+  export function homedir(): string
+  export function platform(): string
 }

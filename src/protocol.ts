@@ -1,6 +1,7 @@
 // The panel <-> worker contract, declared once: src/panel.tsx and src/worker.ts both read it.
 // The same requests are what `orca plugin dev request . claim.take --data '{...}'` calls.
 import type { CheckResult, ClaimKind, ReleaseResult, RenewResult, TakeResult } from './claim'
+import type { BotRow, NextStep, ProjectDraft, ProjectSettings, RepoProbe } from './project'
 
 export type ClaimTarget = {
   /** `owner/repo`. */
@@ -41,6 +42,26 @@ export type ClaimContext = {
   guard: { repos: string[]; claims: number; refreshedAt: number | null }
 }
 
+export type ProjectList = {
+  projects: ProjectSettings[]
+  /** Where Orca keeps them on this machine (the folder the settings guard protects). */
+  storeDir: string
+}
+
+export type ProjectSaveResult =
+  | { ok: true; project: ProjectSettings; notes: string[]; next: NextStep[] }
+  /** Refused, and why: unknown repo, missing base branch, a merge method the repo forbids. */
+  | { ok: false; reason: string }
+
+/** A bot from `orca bot list`, with the repos its description says it serves. */
+export type BotInfo = BotRow & { serves: string[] }
+
+export type BotList = {
+  bots: BotInfo[]
+  /** Set when the bot list could not be read; setup then takes a typed bot name. */
+  error?: string
+}
+
 declare module 'orca' {
   interface PluginRequests {
     /** Takes the claim, or refuses naming the live holder; taking your own claim renews it. */
@@ -58,9 +79,25 @@ declare module 'orca' {
     'claim.list': { input: { repo?: string }; output: ClaimList }
     /** The focused workspace's repo and this Orca's holder id. */
     'claim.context': { output: ClaimContext }
+    /** Every set-up project, from the plugin's own storage. */
+    'project.list': { output: ProjectList }
+    /** One project's settings, or null when it is not set up. */
+    'project.get': { input: { repo: string }; output: { project: ProjectSettings | null } }
+    /** Reads GitHub for setup (read-only): the repo, the base branch (default: the repo's
+     *  default), its protection and rulesets, allowed merge methods, whether Orca has the repo,
+     *  and the bots that serve it. */
+    'project.probe': { input: { repo: string; baseBranch?: string }; output: RepoProbe }
+    /** Validates against GitHub and stores the project; an approving-review requirement forces
+     *  the merge rule to `ask`. Refuses (ok: false) an unknown repo or missing base branch. */
+    'project.save': { input: ProjectDraft; output: ProjectSaveResult }
+    'project.remove': { input: { repo: string }; output: { removed: boolean } }
+    /** `orca bot list`, with which repos each bot serves. */
+    'project.bots': { output: BotList }
   }
   interface PluginPanelEvents {
     /** Posted after a take, renew or release through this worker, and after a background refresh. */
     'claim.changed': { repo: string }
+    /** Posted after a project is saved or removed. */
+    'project.changed': { repo: string }
   }
 }

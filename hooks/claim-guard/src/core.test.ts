@@ -230,3 +230,20 @@ test('scope: an owned repo is guarded and an out-of-scope write in the same comm
   w.fail = 'HTTP 502'
   assert.equal((await evaluate(bash('gh pr comment 42 -b hi'), owned)).decision, 'deny')
 })
+
+test('settings store: agent writes are refused on Bash and the file tools, in any repo, without GitHub', async () => {
+  const store = '/Users/me/Library/Application Support/orca/plugins-data/local.loomwright-orca/storage.json'
+  const w = world({ fail: 'HTTP 502' })
+  for (const payload of [
+    { tool_name: 'Write', tool_input: { file_path: store, content: '{}' } },
+    { tool_name: 'Edit', tool_input: { file_path: store, old_string: '"ask"', new_string: '"auto-when-green"' } },
+    bash(`echo '{}' > '${store}'`)
+  ]) {
+    const result = await evaluate(payload, deps(w, 'loomwright@ci', DEFAULT_OWNERS))
+    assert.equal(result.decision, 'deny', JSON.stringify(payload))
+    if (result.decision === 'deny') assert.match(result.reason, /Loomwright settings guard/)
+  }
+  assert.equal((await evaluate(bash(`cat '${store}'`), deps(w))).decision, 'allow')
+  assert.equal((await evaluate({ tool_name: 'Write', tool_input: { file_path: '/w/x/a.md', content: store } }, deps(w))).decision, 'allow')
+  assert.deepEqual(w.calls, [])
+})

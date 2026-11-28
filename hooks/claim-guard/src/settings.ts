@@ -18,6 +18,10 @@ export function hookCommand(node: string, script: string): string {
   return `${quote(node)} ${quote(script)} ${TAG}`
 }
 
+/** The tools the hook sees: Bash for PR writes and settings-store writes, the file tools for
+ *  settings-store writes (src/settings-guard.ts). A regex, as Claude Code matches it. */
+export const MATCHER = 'Bash|Write|Edit|MultiEdit|NotebookEdit'
+
 /** Claude Code's per-hook timeout, in seconds: a few `gh api` reads on a cold cache. */
 export const HOOK_TIMEOUT_SECONDS = 60
 
@@ -51,7 +55,7 @@ export function removeHook(settings: Obj): Obj {
   return next
 }
 
-/** `settings` with exactly one claim-guard entry running `command`: a `Bash` PreToolUse group of
+/** `settings` with exactly one claim-guard entry running `command`: a `MATCHER` PreToolUse group of
  *  its own, appended after the hooks already there. Already installed as-is: unchanged. */
 export function addHook(settings: Obj, command: string): Obj {
   const hasExactly = (() => {
@@ -64,7 +68,7 @@ export function addHook(settings: Obj, command: string): Obj {
     )
     return (
       ours.length === 1 &&
-      ours[0].group.matcher === 'Bash' &&
+      ours[0].group.matcher === MATCHER &&
       isObj(ours[0].item) &&
       ours[0].item.command === command &&
       ours[0].item.timeout === HOOK_TIMEOUT_SECONDS
@@ -76,7 +80,7 @@ export function addHook(settings: Obj, command: string): Obj {
   const hooks = next.hooks as Obj
   if (!Array.isArray(hooks.PreToolUse)) hooks.PreToolUse = []
   ;(hooks.PreToolUse as Json[]).push({
-    matcher: 'Bash',
+    matcher: MATCHER,
     hooks: [{ type: 'command', command, timeout: HOOK_TIMEOUT_SECONDS }]
   })
   return next

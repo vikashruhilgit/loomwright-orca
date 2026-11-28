@@ -1,6 +1,6 @@
 // install.sh / uninstall.sh's settings edits: idempotent, and leaving everything else alone.
 import { assert, test } from 'orca/testing'
-import { addHook, hookCommand, HOOK_TIMEOUT_SECONDS, parseSettings, removeHook, serialize, TAG } from './settings'
+import { addHook, hookCommand, HOOK_TIMEOUT_SECONDS, MATCHER, parseSettings, removeHook, serialize, TAG } from './settings'
 
 const CMD = hookCommand('/usr/bin/node', '/repo/hooks/claim-guard/lib/hooks/claim-guard/src/main.js')
 const OTHER = { matcher: '*', hooks: [{ type: 'command', command: 'orca-bridge.sh' }] }
@@ -9,13 +9,13 @@ test('the command quotes paths and ends with the tag', () => {
   assert.equal(hookCommand("/a b/node", "/it's/main.js"), `'/a b/node' '/it'\\''s/main.js' ${TAG}`)
 })
 
-test('install adds one Bash group after existing hooks and keeps other settings', () => {
+test('install adds one MATCHER group after existing hooks and keeps other settings', () => {
   const before = { model: 'x', hooks: { PreToolUse: [OTHER], Stop: [OTHER] } }
   const after = addHook(before, CMD)
   assert.deepEqual(after, {
     model: 'x',
     hooks: {
-      PreToolUse: [OTHER, { matcher: 'Bash', hooks: [{ type: 'command', command: CMD, timeout: HOOK_TIMEOUT_SECONDS }] }],
+      PreToolUse: [OTHER, { matcher: MATCHER, hooks: [{ type: 'command', command: CMD, timeout: HOOK_TIMEOUT_SECONDS }] }],
       Stop: [OTHER]
     }
   })

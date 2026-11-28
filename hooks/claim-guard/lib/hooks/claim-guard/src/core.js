@@ -9,7 +9,8 @@ exports.cached = cached;
 // The Claude Code PreToolUse half of the claim guard: decides one Bash tool call from GitHub
 // directly, so it works in every Claude Code session — Orca terminal, Orca chat / structured
 // worker, Orca bot, or plain `claude` — where the plugin's agent.tool.before hook does not reach
-// (Orca hooks terminal agents only; see vikashruhilgit/loomwright-orca#3).
+// (Orca hooks terminal agents only; see vikashruhilgit/loomwright-orca#3). It also refuses agent
+// writes to the plugin's settings store (src/settings-guard.ts), on Bash and the file tools.
 //
 // It guards only repos whose owner is in `owners` (default vikashruhilgit, env
 // LOOMWRIGHT_CLAIM_OWNERS). A write to any other repo, or one whose repo cannot be resolved, is
@@ -21,6 +22,7 @@ exports.cached = cached;
 // claims on the repos it touches — and turns the answer into a hook decision.
 const claim_1 = require("../../../src/claim");
 const guard_1 = require("../../../src/guard");
+const settings_guard_1 = require("../../../src/settings-guard");
 exports.DEFAULT_OWNERS = ['vikashruhilgit'];
 /** LOOMWRIGHT_CLAIM_OWNERS: comma- or space-separated owners. Unset or blank: the default. */
 function parseOwners(value) {
@@ -73,6 +75,11 @@ async function liveClaims(deps, repo, extraPrs) {
 /** Decides one PreToolUse call. Fails closed: when a command writes to a PR and the claims on
  *  its repo cannot be read, it is refused (the reason says why and how to retry). */
 async function evaluate(payload, deps) {
+    // The plugin's settings store (each project's merge rule) is read-only to agents, for every
+    // tool and every repo; decided from the tool call alone, with no GitHub call.
+    const settingsDeny = (0, settings_guard_1.settingsWriteDenial)(payload.tool_name, payload.tool_input);
+    if (settingsDeny)
+        return { decision: 'deny', reason: settingsDeny };
     const command = commandOf(payload);
     if (command === null)
         return { decision: 'allow', why: 'not a Bash command' };

@@ -4,8 +4,12 @@
 // machine's workspaces, refreshed in the background (setting `refreshSeconds`) and right after
 // every take / renew / release it makes. Orca keeps a worker that lists hooks running while the
 // plugin is enabled, which is what keeps the index warm.
-import { hostname } from 'node:os'
-import type { OrcaWorkerApi } from 'orca/worker'
+import { existsSync, readdirSync } from 'node:fs'
+import { homedir, hostname, platform } from 'node:os'
+import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
+
+type JsonObject = { [key: string]: JsonValue }
+declare const process: { env: Record<string, string | undefined> }
 import {
   checkClaim,
   CLAIM_LABEL,
@@ -22,16 +26,39 @@ import {
   type GitHubClient
 } from './claim'
 import {
+  branchExists,
+  branchProtection,
+  branchRules,
   ghClient,
   ghRunner,
   gitRunner,
   listLabeledPrs,
   prInfo,
+  repoInfo,
   repoOfPath,
-  type LabeledPr
+  type LabeledPr,
+  type RepoInfo
 } from './gh'
 import { decide, findWrites, type CommandContext, type IndexedClaim } from './guard'
-import type { ClaimList, ClaimRow } from './protocol'
+import { listBots, orcaCli } from './orca-cli'
+import {
+  botsServing,
+  draftProblems,
+  isRepo,
+  nextSteps,
+  parseProtection,
+  reposNamed,
+  settle,
+  storageKey,
+  STORAGE_PREFIX,
+  type BotRow,
+  type MergeMethod,
+  type ProjectDraft,
+  type ProjectSettings,
+  type RepoProbe
+} from './project'
+import type { BotList, ClaimList, ClaimRow, ProjectSaveResult } from './protocol'
+import { pluginsDataDir, settingsLineDenial, settingsStoreDir, settingsWriteDenial } from './settings-guard'
 
 /** What the worker reaches outside Orca; tests pass a fake. */
 export type Backend = {
@@ -39,6 +66,13 @@ export type Backend = {
   listLabeledPrs(repo: string): Promise<LabeledPr[]>
   prInfo(repo: string, pr: number): Promise<LabeledPr>
   repoOfPath(path: string): Promise<string | null>
+  /** Project setup reads (GET only). */
+  repoInfo(repo: string): Promise<RepoInfo | null>
+  branchExists(repo: string, branch: string): Promise<boolean>
+  branchProtection: (repo: string, branch: string) => ReturnType<typeof branchProtection>
+  branchRules(repo: string, branch: string): Promise<unknown[]>
+  /** `orca bot list --json`. */
+  listBots(): Promise<BotRow[]>
 }
 
 export type WorkerDeps = {
@@ -47,16 +81,24 @@ export type WorkerDeps = {
   hostname: () => string
   /** Background refresh; tests turn it off and call the requests instead. */
   timers: boolean
+  /** The folder the settings guard protects, as shown in the panel. */
+  storeDir: () => string
 }
 
 export function realBackend(settings: { ghPath?: string }): Backend {
   const run = ghRunner(settings.ghPath || undefined)
   const git = gitRunner()
+  const cli = orcaCli()
   return {
     github: ghClient(run),
     listLabeledPrs: (repo) => listLabeledPrs(run, repo, CLAIM_LABEL),
     prInfo: (repo, pr) => prInfo(run, repo, pr),
-    repoOfPath: (path) => repoOfPath(path, git)
+    repoOfPath: (path) => repoOfPath(path, git),
+    repoInfo: (repo) => repoInfo(run, repo),
+    branchExists: (repo, branch) => branchExists(run, repo, branch),
+    branchProtection: (repo, branch) => branchProtection(run, repo, branch),
+    branchRules: (repo, branch) => branchRules(run, repo, branch),
+    listBots: () => listBots(cli)
   }
 }
 
@@ -289,6 +331,11 @@ export function activateWith(orca: OrcaWorkerApi, deps: WorkerDeps): () => void 
   }
 
   orca.hooks.on('agent.tool.before', (event) => {
+    const settingsDeny = settingsWriteDenial(event.tool, event.input)
+    if (settingsDeny) {
+      orca.log(`denied: ${event.tool} on the settings store`)
+      return { deny: settingsDeny }
+    }
     if (event.tool !== 'Bash') return undefined
     const input = event.input
     const command =
@@ -309,6 +356,11 @@ export function activateWith(orca: OrcaWorkerApi, deps: WorkerDeps): () => void 
   })
 
   orca.hooks.on('terminal.send', (event) => {
+    const settingsDeny = settingsLineDenial(event.text)
+    if (settingsDeny) {
+      orca.log('denied: terminal text on the settings store')
+      return { deny: settingsDeny }
+    }
     const workspace = workspaces.find((w) => w.id === terminalWorkspace.get(event.terminalId))
     return guard(event.text, contextOf(workspace))
   })
@@ -418,6 +470,157 @@ export function activateWith(orca: OrcaWorkerApi, deps: WorkerDeps): () => void 
     }
   })
 
+  // --- Projects --------------------------------------------------------------------------------
+
+  const hasStorage = () => orca.grantedCapabilities.includes('storage:own')
+
+  async function readProjects(): Promise<ProjectSettings[]> {
+    if (!hasStorage()) throw Object.assign(new Error('storage:own is not granted'), { code: 'capability_denied' })
+    const keys = (await orca.storage.keys()).filter((key) => key.startsWith(STORAGE_PREFIX)).sort()
+    const out: ProjectSettings[] = []
+    for (const key of keys) {
+      const value = await orca.storage.get(key)
+      if (value && typeof value === 'object' && !Array.isArray(value) && isRepo((value as { repo?: unknown }).repo)) {
+        out.push(value as unknown as ProjectSettings)
+      }
+    }
+    return out
+  }
+
+  /** Whether an Orca project (repo) on this machine has `repo` as its origin; null when Orca
+   *  does not say. */
+  async function orcaHasRepo(repo: string): Promise<boolean | null> {
+    const key = repo.toLowerCase()
+    if (workspaces.some((w) => w.repo?.toLowerCase() === key)) return true
+    if (!orca.host.has('project.list')) return null
+    try {
+      const { projects } = await orca.host.call('project.list', {})
+      for (const project of projects) {
+        if (project.kind !== 'git' || !isLocal({ hostId: project.hostId, path: project.path })) continue
+        if (!repoOfPathCache.has(project.path)) repoOfPathCache.set(project.path, await backend.repoOfPath(project.path))
+        if (repoOfPathCache.get(project.path)?.toLowerCase() === key) return true
+      }
+      return false
+    } catch (error) {
+      orca.log(`project.list failed: ${(error as Error).message}`)
+      return null
+    }
+  }
+
+  async function readBots(): Promise<BotList> {
+    try {
+      const bots = await backend.listBots()
+      return { bots: bots.map((bot) => ({ ...bot, serves: reposNamed(bot.specialty) })) }
+    } catch (error) {
+      orca.log(`orca bot list failed: ${(error as Error).message}`)
+      return { bots: [], error: (error as Error).message }
+    }
+  }
+
+  async function probe(repo: string, baseBranch: string | undefined): Promise<RepoProbe> {
+    const base: RepoProbe = {
+      repo,
+      status: 'ok',
+      defaultBranch: null,
+      baseBranch: null,
+      allowedMergeMethods: [],
+      deleteBranchOnMerge: null,
+      protection: null,
+      inOrca: null,
+      servingBots: []
+    }
+    let info: RepoInfo | null
+    try {
+      info = await backend.repoInfo(repo)
+    } catch (error) {
+      return { ...base, status: 'error', reason: `GitHub could not be read: ${(error as Error).message}` }
+    }
+    if (!info) {
+      return { ...base, status: 'unknown-repo', reason: `${repo} was not found on GitHub (or this gh login cannot see it)` }
+    }
+    const branch = baseBranch?.trim() || info.defaultBranch
+    const methods: MergeMethod[] = []
+    if (info.allowSquash) methods.push('squash')
+    if (info.allowMerge) methods.push('merge')
+    if (info.allowRebase) methods.push('rebase')
+    const known = {
+      ...base,
+      repo: info.fullName,
+      defaultBranch: info.defaultBranch,
+      baseBranch: branch,
+      allowedMergeMethods: methods,
+      deleteBranchOnMerge: info.deleteBranchOnMerge
+    }
+    try {
+      if (!(await backend.branchExists(repo, branch))) {
+        return { ...known, status: 'unknown-branch', reason: `${info.fullName} has no branch ${branch}` }
+      }
+      const classic = await backend.branchProtection(repo, branch)
+      let rules: unknown[] = []
+      try {
+        rules = await backend.branchRules(repo, branch)
+      } catch (error) {
+        orca.log(`rules ${repo}@${branch} unreadable: ${(error as Error).message}`)
+      }
+      known.protection = parseProtection(classic, rules)
+    } catch (error) {
+      return { ...known, status: 'error', reason: `GitHub could not be read: ${(error as Error).message}` }
+    }
+    known.inOrca = await orcaHasRepo(info.fullName)
+    const bots = await readBots()
+    known.servingBots = botsServing(bots.bots, info.fullName)
+    return known
+  }
+
+  function checkRepoInput(input: { repo?: unknown } | undefined): string {
+    const repo = input?.repo
+    if (!isRepo(repo)) throw invalid(`repo must be owner/name, got ${JSON.stringify(repo ?? null)}`)
+    return repo
+  }
+
+  orca.panels.handle('project.list', async () => ({ projects: await readProjects(), storeDir: deps.storeDir() }))
+
+  orca.panels.handle('project.get', async (input) => {
+    const repo = checkRepoInput(input)
+    if (!hasStorage()) throw Object.assign(new Error('storage:own is not granted'), { code: 'capability_denied' })
+    const value = await orca.storage.get(storageKey(repo))
+    return { project: value && typeof value === 'object' && !Array.isArray(value) ? (value as unknown as ProjectSettings) : null }
+  })
+
+  orca.panels.handle('project.probe', async (input) => {
+    const repo = checkRepoInput(input)
+    if (input.baseBranch !== undefined && typeof input.baseBranch !== 'string') throw invalid('baseBranch must be a string')
+    await loadSettings()
+    return probe(repo, input.baseBranch)
+  })
+
+  orca.panels.handle('project.save', async (input): Promise<ProjectSaveResult> => {
+    const problems = draftProblems(input)
+    if (problems.length) throw invalid(problems.join('; '))
+    if (!hasStorage()) throw Object.assign(new Error('storage:own is not granted'), { code: 'capability_denied' })
+    await loadSettings()
+    const draft = input as ProjectDraft
+    const found = await probe(draft.repo, draft.baseBranch)
+    const settled = settle({ ...draft, repo: found.repo }, found, deps.now())
+    if (!settled.ok) return settled
+    await orca.storage.set(storageKey(settled.project.repo), settled.project as unknown as JsonObject)
+    const bots = await readBots()
+    orca.panels.post('project.changed', { repo: settled.project.repo })
+    return { ...settled, next: nextSteps(settled.project, bots.error ? null : bots.bots.map((b) => b.name)) }
+  })
+
+  orca.panels.handle('project.remove', async (input) => {
+    const repo = checkRepoInput(input)
+    if (!hasStorage()) throw Object.assign(new Error('storage:own is not granted'), { code: 'capability_denied' })
+    const key = storageKey(repo)
+    const existed = (await orca.storage.get(key)) !== null
+    if (existed) await orca.storage.delete(key)
+    orca.panels.post('project.changed', { repo })
+    return { removed: existed }
+  })
+
+  orca.panels.handle('project.bots', () => readBots())
+
   // --- Start -----------------------------------------------------------------------------------
 
   void loadSettings().then(() => {
@@ -439,7 +642,17 @@ export default function activate(orca: OrcaWorkerApi): void {
     backend: realBackend,
     now: () => Date.now(),
     hostname: () => hostname().replace(/\.local$/, ''),
-    timers: true
+    timers: true,
+    storeDir: () => {
+      const dataDir = pluginsDataDir(platform(), homedir(), process.env.APPDATA)
+      let entries: string[] = []
+      try {
+        entries = readdirSync(dataDir)
+      } catch {
+        // No plugins-data yet: Orca makes it on the first write.
+      }
+      return settingsStoreDir(dataDir, entries, (dir) => existsSync(`${dir}/storage.json`))
+    }
   })
 }
 
