@@ -1,6 +1,6 @@
 // The handoff and reply bodies (src/handoff.ts, docs/HANDOFF.md).
 import { assert, test } from 'orca/testing'
-import { formatHandoff, formatReply, HANDOFF_HEADER, parseHandoff, parseReply, type Handoff } from './handoff'
+import { formatHandoff, formatReply, HANDOFF_HEADER, parseHandoff, parseReply, replyRecipient, type Handoff } from './handoff'
 
 const SHA = '0123456789abcdef0123456789abcdef01234567'
 const H: Handoff = { repo: 'vikashruhilgit/studio-sandbox', pr: 42, project: 'studio-sandbox', devBot: 'studio-sandbox-dev', head: SHA, round: 1 }
@@ -54,4 +54,37 @@ test('replies: merged <sha>, fix-needed <reason>, waiting-owner <why>', () => {
   assert.throws(() => parseReply('done!'), /not a pr-merge reply/)
   assert.throws(() => formatReply({ kind: 'merged', sha: 'abc' }))
   assert.throws(() => formatReply({ kind: 'waiting-owner', reason: '  ' }))
+})
+
+test('dev-bot: none (a Loomwright park): parsed as no dev bot, its holder and reason lines skipped', () => {
+  const body = [
+    HANDOFF_HEADER,
+    'repo: vikashruhilgit/loomwright',
+    'pr: 412',
+    'project: loomwright',
+    'dev-bot: none',
+    `head: ${SHA}`,
+    'round: 1',
+    'holder: loomwright@my-mac',
+    'reason: trusted auto-merge parked: approval required'
+  ].join('\n')
+  const parsed = parseHandoff(body)
+  assert.deepEqual(parsed, { repo: 'vikashruhilgit/loomwright', pr: 412, project: 'loomwright', devBot: null, head: SHA, round: 1 })
+  assert.equal(parseHandoff(body.replace('dev-bot: none', 'dev-bot: NONE')).devBot, null)
+  // A repeated holder/reason line is not a field: still parsed.
+  assert.equal(parseHandoff(`${body}\nholder: loomwright@other`).pr, 412)
+  // dev-bot stays required: none must be said, not left out.
+  assert.throws(() => parseHandoff(body.replace('dev-bot: none\n', '')), /dev-bot is missing/)
+  // Formatting round-trips the null, and no dev bot may be called "none".
+  assert.match(formatHandoff({ ...H, devBot: null }), /\ndev-bot: none\n/)
+  assert.deepEqual(parseHandoff(formatHandoff({ ...H, devBot: null })), { ...H, devBot: null })
+})
+
+test("replyRecipient: the handoff's dev bot, else the project's, else the owner", () => {
+  assert.deepEqual(replyRecipient('studio-dev', 'other-dev'), { kind: 'bot', bot: 'studio-dev' })
+  assert.deepEqual(replyRecipient(null, 'lw-dev'), { kind: 'bot', bot: 'lw-dev' })
+  assert.equal(replyRecipient(null, null).kind, 'owner')
+  assert.equal(replyRecipient(null, undefined).kind, 'owner')
+  assert.equal(replyRecipient(null, 'none').kind, 'owner')
+  assert.equal(replyRecipient(null, 'has space').kind, 'owner')
 })

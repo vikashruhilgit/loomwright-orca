@@ -1,6 +1,8 @@
-// Runs the `orca` CLI from the worker, for what the plugin host API does not offer: today only
+// Runs the `orca` CLI, for what the plugin host API does not offer: in the worker, only
 // `orca bot list --json` (which bots exist, so setup can adopt the dev bot already serving a
-// repo). Read-only. Orca's launch PATH can miss the CLI, so the app bundle's copy is tried next.
+// repo; read-only); in cli/handoff-step, the `orca orchestration send` of the handoff. Orca's
+// launch PATH can miss the CLI, so the app bundle's copy is tried next. `configured` replaces the
+// candidates (handoff-step's LOOMWRIGHT_ORCA_BIN, for tests).
 import { execFile } from 'node:child_process'
 import { parseBotList, type BotRow } from './project'
 
@@ -8,7 +10,8 @@ const CANDIDATES = ['orca', '/Applications/Orca.app/Contents/Resources/bin/orca'
 
 export type OrcaCli = (args: string[]) => Promise<string>
 
-export function orcaCli(): OrcaCli {
+export function orcaCli(configured?: string): OrcaCli {
+  const candidates = configured ? [configured] : CANDIDATES
   let resolved: string | null = null
   const runWith = (bin: string, args: string[]) =>
     new Promise<string>((resolve, reject) => {
@@ -25,7 +28,7 @@ export function orcaCli(): OrcaCli {
   return async (args) => {
     if (resolved) return runWith(resolved, args)
     let last: unknown = new Error('orca CLI not found')
-    for (const bin of CANDIDATES) {
+    for (const bin of candidates) {
       try {
         const out = await runWith(bin, args)
         resolved = bin

@@ -1,0 +1,240 @@
+// handoff-step against a fake gh, the in-memory GitHub and a fake Orca send: readiness refusals,
+// the claim moving to pr-merge with no gap, the claim coming back when the send fails, and the
+// round counting.
+import { assert, test } from 'orca/testing'
+import { claimCommentBody, claimsFrom, isoSeconds, parseMarker, winner, type GitHubClient } from '../../src/claim'
+import { fakeGitHub, type FakeGitHub } from '../../src/fake-github'
+import type { GhRunner } from '../../src/gh'
+import { parseHandoff } from '../../src/handoff'
+import { handoffStep, MAX_ROUND, notReady, orcaSender, parseHandoffArgs, type HandoffArgs, type SendRequest } from './handoff-step-core'
+import { parsePrView } from '../../src/merge'
+
+const REPO = 'acme/widgets'
+const SHA = 'a'.repeat(40)
+const OTHER = 'b'.repeat(40)
+const GREEN = [{ __typename: 'CheckRun', name: 'ci', status: 'COMPLETED', conclusion: 'SUCCESS' }]
+
+function view(over: Record<string, unknown> = {}) {
+  return {
+    number: 7,
+    url: `https://github.com/${REPO}/pull/7`,
+    state: 'OPEN',
+    isDraft: false,
+    mergeable: 'MERGEABLE',
+    mergeStateStatus: 'CLEAN',
+    reviewDecision: '',
+    statusCheckRollup: GREEN,
+    headRefOid: SHA,
+    headRefName: 'feat',
+    baseRefName: 'main',
+    ...over
+  }
+}
+
+/** Wraps the fake so every write is followed by a read of who holds the PR: the handoff must
+ *  never leave a moment with no holder. */
+function watched(gh: FakeGitHub): GitHubClient & { holders: (string | null)[] } {
+  const holders: (string | null)[] = []
+  const after = () => holders.push(winner(claimsFrom(gh.comments(REPO, 7)), gh.clock.now)?.holder ?? null)
+  return {
+    holders,
+    listComments: (r, p) => gh.listComments(r, p),
+    createComment: async (r, p, b) => {
+      const c = await gh.createComment(r, p, b)
+      after()
+      return c
+    },
+    updateComment: async (r, id, b) => {
+      await gh.updateComment(r, id, b)
+      after()
+    },
+    deleteComment: async (r, id) => {
+      await gh.deleteComment(r, id)
+      after()
+    },
+    addLabel: (r, p, l) => gh.addLabel(r, p, l),
+    removeLabel: (r, p, l) => gh.removeLabel(r, p, l)
+  }
+}
+
+function setup(over: { view?: Record<string, unknown>; headAfter?: string; send?: (r: SendRequest) => Promise<{ ok: boolean; detail: string }> } = {}) {
+  const gh = fakeGitHub()
+  const github = watched(gh)
+  const sent: SendRequest[] = []
+  const run: GhRunner = async (args) => {
+    if (args[0] === 'pr' && args[1] === 'view') {
+      const fields = args[args.indexOf('--json') + 1]
+      if (fields === 'headRefOid') return JSON.stringify({ headRefOid: over.headAfter ?? SHA })
+      return JSON.stringify(view(over.view))
+    }
+    throw new Error(`unexpected gh ${args.join(' ')}`)
+  }
+  const send = async (r: SendRequest) => {
+    sent.push(r)
+    return over.send ? over.send(r) : { ok: true, detail: 'sent to bot:pr-merge' }
+  }
+  const deps = { run, github, send, now: () => gh.clock.now }
+  const claim = (holder: string) => gh.seed(REPO, 7, claimCommentBody({ holder, kind: 'orca-bot', leaseUntil: isoSeconds(gh.clock.now + 30 * 60_000) }))
+  const args = (a: Partial<HandoffArgs> = {}): HandoffArgs => ({
+    repo: REPO, pr: 7, project: 'widgets', devBot: 'widgets-dev', round: 1, to: 'pr-merge', leaseMinutes: 60, allowNoChecks: false, ...a
+  })
+  const markers = () => gh.comments(REPO, 7).map((c) => parseMarker(c.body)?.holder)
+  return { gh, github, sent, deps, claim, args, markers }
+}
+
+test('parseHandoffArgs: dev bot from env, must match it, round and lease bounds', () => {
+  const base = ['--repo', REPO, '--pr', '7', '--project', 'widgets']
+  const a = parseHandoffArgs(base, { LOOMWRIGHT_CLAIM_HOLDER: 'widgets-dev' })
+  assert.equal(a.devBot, 'widgets-dev')
+  assert.equal(a.to, 'pr-merge')
+  assert.equal(a.round, 1)
+  assert.equal(a.leaseMinutes, 60)
+  assert.equal(parseHandoffArgs([...base, '--dev-bot', 'widgets-dev', '--round', '2'], {}).round, 2)
+  assert.throws(() => parseHandoffArgs([...base, '--dev-bot', 'widgets-dev'], { LOOMWRIGHT_CLAIM_HOLDER: 'pr-merge' }), /must be the same bot/)
+  assert.throws(() => parseHandoffArgs(base, {}), /--dev-bot/)
+  assert.throws(() => parseHandoffArgs([...base, '--dev-bot', 'pr-merge'], {}), /another bot/)
+  assert.throws(() => parseHandoffArgs([...base, '--dev-bot', 'none'], {}), /not "none"/)
+  assert.throws(() => parseHandoffArgs([...base, '--dev-bot', 'x', '--round', '0'], {}), /round/)
+  assert.throws(() => parseHandoffArgs([...base, '--dev-bot', 'x', '--lease-minutes', '121'], {}), /1-120/)
+  assert.throws(() => parseHandoffArgs(['--repo', REPO, '--pr', '7', '--dev-bot', 'x'], {}), /--project/)
+})
+
+test('ready: hands the claim to pr-merge with no gap, then sends the handoff body', async () => {
+  const { github, sent, deps, claim, args, markers } = setup()
+  claim('widgets-dev')
+  const result = await handoffStep(args(), deps)
+  assert.equal(result.ok, true)
+  assert.equal(result.holder, 'pr-merge')
+  assert.deepEqual(markers(), ['pr-merge'])
+  // post pr-merge's (dev still holds, older), delete dev's (pr-merge holds): never nobody.
+  assert.deepEqual(github.holders, ['widgets-dev', 'pr-merge'])
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0].to, 'pr-merge')
+  assert.equal(sent[0].subject, `handoff ${REPO}#7`)
+  assert.deepEqual(parseHandoff(sent[0].body), { repo: REPO, pr: 7, project: 'widgets', devBot: 'widgets-dev', head: SHA, round: 1 })
+})
+
+test('send fails (no such bot): the claim comes back to the dev bot, never unclaimed', async () => {
+  const { github, sent, deps, claim, args, markers } = setup({
+    send: async () => {
+      throw new Error('orca orchestration send failed: error: runtime_error: There is no bot named pr-merge on this computer')
+    }
+  })
+  claim('widgets-dev')
+  const result = await handoffStep(args(), deps)
+  assert.equal(result.ok, false)
+  assert.equal(result.refused, 'send-failed')
+  assert.equal(result.restored, true)
+  assert.equal(result.holder, 'widgets-dev')
+  assert.match(result.reason, /There is no bot named pr-merge/)
+  assert.match(result.reason, /back with widgets-dev/)
+  assert.deepEqual(markers(), ['widgets-dev'])
+  assert.equal(sent.length, 1)
+  assert.ok(github.holders.length >= 4)
+  assert.ok(github.holders.every((h) => h !== null), `a moment with no holder: ${JSON.stringify(github.holders)}`)
+})
+
+test('send refused with ok: false is a failure too', async () => {
+  const { deps, claim, args, markers } = setup({ send: async () => ({ ok: false, detail: 'bot is paused' }) })
+  claim('widgets-dev')
+  const result = await handoffStep(args(), deps)
+  assert.equal(result.refused, 'send-failed')
+  assert.deepEqual(markers(), ['widgets-dev'])
+})
+
+test('not ready: refused before any write, naming why', async () => {
+  const cases: [Record<string, unknown>, RegExp][] = [
+    [{ statusCheckRollup: [{ __typename: 'CheckRun', name: 'ci', status: 'COMPLETED', conclusion: 'FAILURE' }] }, /checks failed: ci \(failure\)/],
+    [{ statusCheckRollup: [{ __typename: 'CheckRun', name: 'ci', status: 'IN_PROGRESS', conclusion: null }] }, /checks still running: ci/],
+    [{ statusCheckRollup: [] }, /reports no checks/],
+    [{ isDraft: true }, /draft/],
+    [{ mergeable: 'CONFLICTING', mergeStateStatus: 'DIRTY' }, /merge conflict with main/],
+    [{ state: 'MERGED' }, /PR is merged/]
+  ]
+  for (const [over, why] of cases) {
+    const { gh, sent, deps, claim, args, markers } = setup({ view: over })
+    claim('widgets-dev')
+    const before = gh.calls.length
+    const result = await handoffStep(args(), deps)
+    assert.equal(result.refused, 'not-ready')
+    assert.match(result.reason, why)
+    assert.equal(result.holder, 'widgets-dev')
+    assert.deepEqual(markers(), ['widgets-dev'])
+    assert.deepEqual(gh.calls.slice(before).filter((c) => !c.startsWith('list')), [])
+    assert.equal(sent.length, 0)
+  }
+})
+
+test('--allow-no-checks hands off a PR that reports no checks', async () => {
+  const { deps, claim, args } = setup({ view: { statusCheckRollup: [] } })
+  claim('widgets-dev')
+  assert.equal((await handoffStep(args({ allowNoChecks: true }), deps)).ok, true)
+})
+
+test('claim not the dev bot\'s: refused, nothing sent', async () => {
+  const free = setup()
+  const a = await handoffStep(free.args(), free.deps)
+  assert.equal(a.refused, 'claim')
+  assert.match(a.reason, /not-held.*take it first/)
+  assert.equal(free.sent.length, 0)
+
+  const merged = setup()
+  merged.claim('pr-merge')
+  const b = await handoffStep(merged.args(), merged.deps)
+  assert.equal(b.refused, 'claim')
+  assert.match(b.reason, /already handed over/)
+  assert.deepEqual(merged.markers(), ['pr-merge'])
+
+  const other = setup()
+  other.claim('loomwright@ci')
+  const c = await handoffStep(other.args(), other.deps)
+  assert.match(c.reason, /loomwright@ci holds it.*tell the owner/)
+  assert.deepEqual(other.markers(), ['loomwright@ci'])
+})
+
+test('head moved during the handover: the claim comes back, nothing sent', async () => {
+  const { sent, deps, claim, args, markers } = setup({ headAfter: OTHER })
+  claim('widgets-dev')
+  const result = await handoffStep(args(), deps)
+  assert.equal(result.refused, 'head-moved')
+  assert.equal(result.restored, true)
+  assert.deepEqual(markers(), ['widgets-dev'])
+  assert.equal(sent.length, 0)
+})
+
+test('round counting: the round goes into the body; past the last round the owner decides', async () => {
+  const two = setup()
+  two.claim('widgets-dev')
+  const r2 = await handoffStep(two.args({ round: 2 }), two.deps)
+  assert.equal(r2.ok, true)
+  assert.equal(parseHandoff(two.sent[0].body).round, 2)
+
+  const last = setup()
+  last.claim('widgets-dev')
+  assert.equal((await handoffStep(last.args({ round: MAX_ROUND }), last.deps)).ok, true)
+
+  const past = setup()
+  past.claim('widgets-dev')
+  const r4 = await handoffStep(past.args({ round: MAX_ROUND + 1 }), past.deps)
+  assert.equal(r4.refused, 'not-ready')
+  assert.match(r4.reason, /owner decides/)
+  assert.deepEqual(past.markers(), ['widgets-dev'])
+  assert.equal(past.sent.length, 0)
+})
+
+test('notReady ignores neutral and skipped checks', () => {
+  const pr = parsePrView(view({ statusCheckRollup: [...GREEN, { __typename: 'CheckRun', name: 'lint', status: 'COMPLETED', conclusion: 'SKIPPED' }] }), 0)
+  assert.equal(notReady(pr, false), null)
+})
+
+test('orcaSender: the exact orca command, and its JSON answer', async () => {
+  const calls: string[][] = []
+  const ok = orcaSender(async (a) => {
+    calls.push(a)
+    return JSON.stringify({ ok: true, result: {} })
+  })
+  assert.deepEqual(await ok({ to: 'pr-merge', subject: 's', body: 'b' }), { ok: true, detail: 'sent to bot:pr-merge' })
+  assert.deepEqual(calls[0], ['orchestration', 'send', '--to', 'bot:pr-merge', '--type', 'handoff', '--subject', 's', '--body', 'b', '--json'])
+  const no = orcaSender(async () => JSON.stringify({ ok: false, error: { message: 'There is no bot named pr-merge' } }))
+  assert.deepEqual(await no({ to: 'pr-merge', subject: 's', body: 'b' }), { ok: false, detail: 'There is no bot named pr-merge' })
+})

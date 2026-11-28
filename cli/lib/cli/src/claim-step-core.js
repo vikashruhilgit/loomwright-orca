@@ -4,10 +4,11 @@ exports.DEFAULT_LEASE_MINUTES = exports.CLAIM_OPS = void 0;
 exports.parseClaimArgs = parseClaimArgs;
 exports.claimStep = claimStep;
 // The claim operations for bots, over any GitHubClient (claim-step.ts wires gh). Adds what the
-// handoff needs on top of src/claim.ts: the 120-minute lease cap, and removing the
-// `loomwright:parked` label when a take succeeds (docs/CLAIM.md).
+// handoff needs on top of src/claim.ts: the 120-minute lease cap, removing the
+// `loomwright:parked` label when a take succeeds, and `unpark` for a holder that got the claim
+// by handover (docs/CLAIM.md).
 const claim_1 = require("../../src/claim");
-exports.CLAIM_OPS = ['check', 'take', 'renew', 'release', 'handover'];
+exports.CLAIM_OPS = ['check', 'take', 'renew', 'release', 'handover', 'unpark'];
 exports.DEFAULT_LEASE_MINUTES = 30;
 function parseClaimArgs(argv, env) {
     const [op, ...rest] = argv;
@@ -83,6 +84,18 @@ async function claimStep(args, options) {
             return { ...(await (0, claim_1.renewClaim)(options, { repo, pr, holder, leaseMs })) };
         case 'release':
             return { ok: true, ...(await (0, claim_1.releaseClaim)(options, { repo, pr, holder })) };
+        case 'unpark': {
+            // Loomwright hands a parked PR over to pr-merge, then labels it (docs/HANDOFF.md §5): the
+            // holder ends the park. Only the live holder may, so a label is never removed from a PR
+            // that someone else is about to pick up.
+            const claim = await (0, claim_1.checkClaim)(options, repo, pr);
+            if (claim.status !== 'held')
+                return { ok: false, reason: 'not-held' };
+            if (claim.claim.holder !== holder)
+                return { ok: false, reason: 'held', heldBy: claim.claim };
+            await options.github.removeLabel(repo, pr, claim_1.PARKED_LABEL);
+            return { ok: true, unparked: true, claim: claim.claim };
+        }
         case 'handover':
             return { ...(await (0, claim_1.handoverClaim)(options, { repo, pr, from: holder, to: args.to, toKind: 'orca-bot', leaseMs })) };
     }

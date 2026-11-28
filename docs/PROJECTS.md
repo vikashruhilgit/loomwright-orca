@@ -90,9 +90,16 @@ no review (`auto-when-green` allowed).
 a repo when its description names it (`github vikashruhilgit/loomwright` → `lw-dev`). When the list
 cannot be read, the panel says so and takes a typed name.
 
-## Not built here
+## Next steps after a save
 
-A plugin cannot create bots. After a save the worker returns `next` — adopt the dev bot, or propose
-`<project>-dev`, and propose the shared `pr-merge` bot while none exists — and the panel shows it
-with a disabled *Propose dev bot / pr-merge bot* button. The Create bot cards come with the bot
-pieces (B, C of the design).
+A plugin cannot create or change bots. After a save the worker returns `next`: adopt the dev bot,
+or create `<project>-dev`, and create the shared `pr-merge` bot while none exists. The panel shows
+each as the exact text to send (`nextStepGuide` in `src/project.ts`):
+
+- **Adopt** an existing bot: "give `<bot>` the loomwright-handoff skill", the message for the bot
+  to install it ([bots/dev-bot.md](bots/dev-bot.md)).
+- **New** dev bot or `pr-merge`: the `orca bot create --offer --name … --purpose "…"` line for a
+  bot's chat to run (Orca shows the owner a card; nothing exists until they press Create bot),
+  then the skill (dev bot) or the SOUL in [bots/pr-merge.md](bots/pr-merge.md) (pr-merge).
+
+`<checkout>` in that text stays for the owner to fill in: the plugin cannot learn its own folder.

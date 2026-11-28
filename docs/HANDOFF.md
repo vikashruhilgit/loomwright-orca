@@ -7,21 +7,29 @@ and what it answers. The pieces:
   `parseReply`); `src/handoff.test.ts` is their spec.
 - `src/claim.ts` `handoverClaim`: moves the claim with no gap and never two holders.
 - `src/merge.ts` `decideMerge`: the decision table; `src/merge.test.ts` tests every row.
-- `cli/`: the two commands a bot runs, compiled to plain node in `cli/lib/` (committed; CI checks
+- `src/handoff.ts` `replyRecipient`: who pr-merge answers (the handoff's dev bot, else the
+  project's, else the owner).
+- `cli/`: the commands the bots run, compiled to plain node in `cli/lib/` (committed; CI checks
   it matches the sources with `cli/build.sh --check`):
 
 ```sh
-node <checkout>/cli/lib/cli/src/claim-step.js <check|take|renew|release|handover> --repo o/r --pr N [--to <holder>] [--lease-minutes M]
+node <checkout>/cli/lib/cli/src/claim-step.js <check|take|renew|release|handover|unpark> --repo o/r --pr N [--to <holder>] [--lease-minutes M]
 node <checkout>/cli/lib/cli/src/merge-step.js --repo o/r --pr N [--expect-sha <sha>] [--fix-rounds N] [--apply]
+node <checkout>/cli/lib/cli/src/handoff-step.js --repo o/r --pr N --project P --dev-bot BOT [--round R]
+node <checkout>/cli/lib/cli/src/reply-step.js --body-file <file|-> --repo o/r --pr N --dev-bot BOT [--round R] [--item N] [--worktree SEL] [--checkout PATH]
 ```
 
-Both act as `LOOMWRIGHT_CLAIM_HOLDER` (or `--holder`) and print JSON. The dev bot's holder id is
+`merge-step` and `claim-step` are pr-merge's (and claim-step everyone's); `handoff-step` and
+`reply-step` are the dev bot's, packaged for it as the `loomwright-handoff` skill
+([bots/dev-bot.md](bots/dev-bot.md)). All act as `LOOMWRIGHT_CLAIM_HOLDER` (or `--holder`, or
+`--dev-bot`) and print JSON. The dev bot's holder id is
 its Orca bot name (e.g. `studio-sandbox-dev`); the merge bot's is `pr-merge`.
 
 ## 1. The handoff
 
 When its PR is ready (its own checks pass, nothing left to push), the dev bot, which holds the
-claim, does these three steps in this order:
+claim, does these three steps in this order. **`handoff-step.js` does all three** (below); the
+steps are spelled out so another tool (Loomwright, §5) can follow the same contract:
 
 1. **Hand the claim over:**
    `LOOMWRIGHT_CLAIM_HOLDER=<dev-bot> node …/claim-step.js handover --repo o/r --pr N --to pr-merge --lease-minutes 60`
@@ -46,11 +54,46 @@ claim, does these three steps in this order:
    full 40-char head SHA the dev bot handed off. `round` is 1 on the first handoff and goes up by
    one each time the dev bot hands off again after a `fix-needed` (left out: 1). Text before the
    header and after the fields is ignored, so a note for people may go around it.
+
+   `dev-bot: none` says the sender does not know the project's dev bot (a Loomwright park, §5).
+   It must be said, not left out. pr-merge then answers the project's dev bot from its settings
+   (docs/PROJECTS.md `devBot`), else the owner (`replyRecipient`). No bot may be named `none`.
+   Other `key: value` lines are skipped: Loomwright adds `holder: <its holder id>` and
+   `reason: <why it parked>`, for people.
 3. **Stop writing to the PR.** From step 1 on, the claim guard refuses the dev bot's pushes and
    PR writes there.
 
 If step 1 is refused, the dev bot does not send the handoff: `not-held` (its lease ran out: take
 the claim again first), `held` (someone else has it: tell the owner), `lost-race` (retry once).
+
+### handoff-step: the three steps, and the way back
+
+```sh
+LOOMWRIGHT_CLAIM_HOLDER=<dev-bot> node …/handoff-step.js --repo o/r --pr N --project P --dev-bot <dev-bot> [--round R]
+```
+
+1. **Ready, from the dev bot's side** (`notReady`): open, not a draft, no conflict, and every check
+   the PR reports passed (none still running). A PR with no checks at all is refused unless
+   `--allow-no-checks`. Refused here, nothing is written (`refused: not-ready`). pr-merge still
+   decides everything else (reviews, protection, the owner's rule).
+2. **Hand over** with `handoverClaim` (`refused: claim` with the holder when the dev bot does not
+   hold it; `already handed over` when pr-merge does).
+3. **Re-read the head**: still the SHA judged ready, else hand back (`refused: head-moved`).
+4. **Send** `orca orchestration send --to bot:pr-merge --type handoff --subject "handoff o/r#N"
+   --body <body> --json`. Orca refuses a bot that does not exist ("There is no bot named
+   pr-merge on this computer …", exit 1); then, or on any other refusal, handoff-step **hands the
+   claim back** (`handoverClaim` pr-merge → dev bot, the same no-gap order) and exits 1 with
+   `refused: send-failed`, `restored: true`, `holder: <dev-bot>`.
+
+At every instant one of the two holds the PR. If handing back fails too, pr-merge's marker stays
+live until its 60-minute lease ends (`restored: false`, tell the owner): never unclaimed. A crash
+between hand-over and send leaves pr-merge's marker with nothing sent; it expires the same way.
+If Orca reports a failure for a send that was in fact delivered, pr-merge finds the dev bot holding
+the claim and answers `fix-needed hand the claim over before the handoff`.
+
+`--round` above `3` (`MAX_FIX_ROUNDS + 1`) is refused: pr-merge has sent its last fix round, the
+owner decides. Exit codes: 0 handed off, 1 refused, 2 bad arguments or a failed GitHub read.
+`LOOMWRIGHT_ORCA_BIN` replaces the `orca` binary for the send (tests).
 
 ### Why this order: no gap, never two holders
 
@@ -75,10 +118,13 @@ take is refused while the dev bot holds the PR, and releasing first opens a gap.
 On a handoff message (and on a parked Loomwright PR, below):
 
 1. `parseHandoff` the body. Malformed: reply `waiting-owner malformed handoff: …` to the sender.
+   Who it answers from here on is `replyRecipient(handoff.devBot, settings.devBot)` (merge-step
+   prints the settings' `devBot`): the handoff's dev bot, else the project's, else the owner.
 2. `claim-step.js check`: the holder must be `pr-merge`. If the dev bot still holds it, it skipped
-   step 1: reply `fix-needed hand the claim over before the handoff` (round unchanged). Free
-   (a parked Loomwright PR): `claim-step.js take` as `pr-merge` (this also removes
-   `loomwright:parked`).
+   step 1: reply `fix-needed hand the claim over before the handoff` (round unchanged). Held by
+   `pr-merge` with `loomwright:parked` on the PR (Loomwright handed it over, §5):
+   `claim-step.js unpark`. Free with the label (Loomwright's fallback): `claim-step.js take` as
+   `pr-merge` (this also removes `loomwright:parked`).
 3. `merge-step.js --repo o/r --pr N --expect-sha <head> --fix-rounds <round - 1>` and act on
    `decision`:
 
@@ -93,12 +139,23 @@ On a handoff message (and on a parked Loomwright PR, below):
 **Max 2 fix rounds.** `merge-step` turns a third `fix` into `ask-owner` ("2 fix rounds already
 sent to the dev bot"). The round comes from the handoff (`--fix-rounds = round - 1`).
 
-The dev bot, on each reply (`parseReply`):
+**No dev bot to answer** (`replyRecipient` is the owner): `fix` becomes a *Needs you* item with the
+fix reason (there is nobody to hand the claim to), the claim kept until the owner decides, as for
+`ask-owner`; `merged` and `waiting-owner` go on the item too.
 
-- `merged <sha>`: close out (item done, worktree cleanup, pull the base) and carry on.
-- `fix-needed <reason>`: it holds the claim again (pr-merge handed it back first). Fix, push, then
-  hand off again with `round` + 1.
-- `waiting-owner <why>`: nothing; the owner and pr-merge take it from there.
+The dev bot, on each reply, runs `reply-step.js` (`parseReply`, then a read-only check against
+GitHub; it writes nothing) and does the `steps` it prints:
+
+- `merged <sha>`: GitHub must say merged at that SHA (else `verified: false`: do not close out,
+  tell the owner). Then pull the base, remove the PR's worktree (`orca worktree rm --worktree
+  <selector>` when `--worktree` is given; otherwise ask the owner first) and close the item
+  (`orca bot item done <n>`).
+- `fix-needed <reason>`: the claim must be the dev bot's again (pr-merge handed it back first;
+  else `verified: false` and do not push). Fix, push as the holder, then the printed
+  `handoff-step.js … --round <round + 1>`. After round 3 it prints *Needs you* for the item instead.
+- `waiting-owner <why>`: `orca bot item set <n> --status waiting`; nothing on the PR.
+
+Exit codes: 0 verified, 1 GitHub disagrees with the reply, 2 not a pr-merge reply or a failed read.
 
 ## 3. The decision table
 
@@ -169,14 +226,26 @@ enforces it, the same accident-guard-not-sandbox limit as the settings guard.
 ## 5. Loomwright projects (parked PRs)
 
 Loomwright's drain holds the claim while it reviews and tries its trusted auto-merge. When it parks
-instead of merging, it releases its claim and then adds `loomwright:parked` (docs/CLAIM.md). That
-PR has no dev-bot handoff: pr-merge picks it up by the label, takes the claim (which removes the
-label), and runs the same table. Its replies go to the project's dev bot when the settings name
-one, else to the owner. Making Loomwright add the label is a Loomwright change (design piece D).
+instead of merging (agreed with lw-dev, 2026-11-28; the Loomwright side is design piece D):
 
-How pr-merge wakes on the label: Orca offers a `github.labeled label=loomwright:parked` automation
-trigger, but it does not fire for labels the owner's own account adds, which is how Loomwright
-runs `gh`. Details and the workaround: [bots/pr-merge.md](bots/pr-merge.md#wake-ups-what-orca-offers-checked-2026-11-28-orca-14277).
+1. **`handover --to pr-merge`** (its claim to pr-merge, the same no-gap order as §1);
+2. **add `loomwright:parked`**;
+3. **send the handoff** to `bot:pr-merge`, `dev-bot:` the project's dev bot if Loomwright knows it,
+   else `dev-bot: none`, plus `holder:` and `reason:` lines.
+
+**Fallback**, when the handover or the send cannot be done (no pr-merge bot, Orca not reachable):
+release its claim, then add `loomwright:parked` (release first, so a reader that sees the label
+finds the PR free).
+
+pr-merge removes the label once it holds the claim: `claim-step.js unpark` after a handover (it
+refuses unless the caller is the live holder), or `claim-step.js take` on the fallback path (a
+take removes it). Then it runs the same table; its replies go to `replyRecipient` (the project's
+dev bot when the settings name one, else the owner).
+
+How pr-merge wakes on the fallback's label: Orca offers a `github.labeled label=loomwright:parked`
+automation trigger, but it does not fire for labels the owner's own account adds, which is how
+Loomwright runs `gh`. Details and the workaround: [bots/pr-merge.md](bots/pr-merge.md#wake-ups-what-orca-offers-checked-2026-11-28-orca-14277).
+The handoff message (step 3) is what wakes pr-merge on the main path.
 
 ## Verified live
 
@@ -204,3 +273,26 @@ settings built with `settle()` from the repo's real protection read and passed w
   and as `studio-sandbox-dev`, allowed as `pr-merge`; the same line without `--apply` allowed.
 
 #31–#33 were closed and their branches deleted.
+
+### Piece C: the dev bot's side (2026-11-28, studio-sandbox PR #34)
+
+Test dev bot `lwo-test-dev` (a holder id only, no bot created); settings built with `settle()` from
+the repo's live protection read (`ci` required, no review) and passed with `--store`:
+
+- `claim-step take` as `lwo-test-dev`, then `handoff-step` with the real `orca`: the send was
+  refused ("There is no bot named pr-merge on this computer …"), exit 1, `refused: send-failed`,
+  `restored: true`; the PR had one marker, `lwo-test-dev`'s (a new one: handed back, not kept).
+- `--round 4`: refused before any write ("pr-merge has already sent 2 fix rounds back").
+- `reply-step` on `fix-needed required check failed: ci (failure)`: `verified: true` (the claim is
+  `lwo-test-dev`'s) and the printed next step `handoff-step.js … --round 2`.
+- `handoff-step --round 2` with `LOOMWRIGHT_ORCA_BIN` set to a stand-in that records its argv and
+  answers `{"ok":true}`: exit 0, holder `pr-merge` (one marker); the stand-in got exactly
+  `orchestration send --to bot:pr-merge --type handoff --subject "handoff …#34" --body <v1 body,
+  round: 2> --json`.
+- As `pr-merge`: `parseHandoff` of that body, `claim-step check` (holder `pr-merge`), `merge-step
+  --expect-sha <head> --fix-rounds 1`: `merge`. The same with `--apply` as `lwo-test-dev` was
+  refused by the installed claim-guard hook before it ran; as `pr-merge` it merged (`11ee3df`,
+  squash), deleted the branch and released the claim (no comments, no labels left).
+- `reply-step` on `merged 11ee3df…`: `verified: true`, steps pull main (run: fast-forwarded to
+  `11ee3df`), ask the owner about the worktree (none given), `orca bot item done`. A `merged` with
+  another SHA: `verified: false`; a body that is not a reply: exit 2.

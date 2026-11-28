@@ -78,8 +78,9 @@ export type ProjectSettings = {
   savedAt: string
 }
 
-/** The hook the setup flow leaves for the bot pieces (B, C): what to propose next. Nothing here
- *  creates a bot; a plugin cannot, and Create bot cards come later. */
+/** What the owner does next after a save: adopt the dev bot, or create one, and create the shared
+ *  pr-merge bot once. A plugin cannot create bots, so each step is text the owner sends to a bot
+ *  (`nextStepGuide`); nothing here creates one. */
 export type NextStep =
   | { kind: 'adopt-dev-bot'; bot: string }
   | { kind: 'propose-dev-bot'; name: string }
@@ -200,6 +201,55 @@ export function nextSteps(project: ProjectSettings, bots: readonly string[] | nu
   // An unreadable bot list (null) proposes nothing it cannot check: pr-merge may already exist.
   if (bots && !bots.some((b) => b.toLowerCase() === PR_MERGE_BOT)) steps.push({ kind: 'propose-pr-merge-bot', name: PR_MERGE_BOT })
   return steps
+}
+
+/** One thing to do for a next step: who to tell or where to run it, and the exact text. */
+export type GuideLine = { where: string; text: string | null }
+export type StepGuide = { title: string; description: string; lines: GuideLine[] }
+
+/** `install.sh` of the skill a dev bot needs, from a loomwright-orca checkout. The plugin cannot
+ *  learn where its checkout is, so `<checkout>` stays for the owner to fill in. */
+export function skillInstallCommand(bot: string): string {
+  return `bash <checkout>/skills/loomwright-handoff/install.sh ${bot}`
+}
+
+/** The text the panel shows for a next step. Bot creation goes through `orca bot create --offer`,
+ *  which only a bot's chat can run, and creates nothing until the owner presses Create bot. */
+export function nextStepGuide(step: NextStep, repo: string): StepGuide {
+  const skillText = (bot: string) =>
+    `Install the loomwright-handoff skill: run \`${skillInstallCommand(bot)}\` (<checkout> is a loomwright-orca checkout that stays put), then follow it for every PR you open on ${repo}: take the claim when you open it, hand it to pr-merge with handoff-step.js when it is ready, and close out with reply-step.js when pr-merge answers.`
+  if (step.kind === 'adopt-dev-bot') {
+    return {
+      title: `Give ${step.bot} the loomwright-handoff skill`,
+      description: `${step.bot} serves ${repo}. Its PRs go to pr-merge once it has the skill.`,
+      lines: [{ where: `Send this to ${step.bot} (or to Tony, naming ${step.bot}):`, text: skillText(step.bot) }]
+    }
+  }
+  if (step.kind === 'propose-dev-bot') {
+    return {
+      title: `Create dev bot ${step.name}`,
+      description: 'A plugin cannot create bots. A bot proposes one as a card in its chat; it exists once you press Create bot.',
+      lines: [
+        {
+          where: "Ask a bot (Tony, say) to run this in its chat, then press Create bot on the card:",
+          text: `orca bot create --offer --name ${step.name} --purpose "I develop ${repo} in child worktrees, take the PR claim on each PR I open, and hand ready PRs to pr-merge with the loomwright-handoff skill."`
+        },
+        { where: `Then send this to ${step.name}:`, text: skillText(step.name) },
+        { where: `Then pick ${step.name} as this project's dev bot here and save again.`, text: null }
+      ]
+    }
+  }
+  return {
+    title: `Create the shared ${step.name} bot`,
+    description: 'Once, for every project. It merges under each project\'s rule and never writes code.',
+    lines: [
+      {
+        where: 'Ask a bot (Tony, say) to run this in its chat, then press Create bot on the card:',
+        text: `orca bot create --offer --name ${step.name} --purpose "I merge finished pull requests for every project set up in the Loomwright Projects panel, under each project's rule, and I never write code."`
+      },
+      { where: `Then give ${step.name} the SOUL drafted in docs/bots/pr-merge.md (ask it to adopt that text as its SOUL.md).`, text: null }
+    ]
+  }
 }
 
 // --- Reading GitHub's answers -------------------------------------------------------------------

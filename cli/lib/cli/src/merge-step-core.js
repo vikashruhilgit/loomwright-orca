@@ -71,7 +71,9 @@ async function mergeStep(args, deps) {
         mergeMethod: project.mergeMethod,
         deleteBranch: project.deleteBranch,
         requiredChecks: project.requiredChecks,
-        baseBranch: project.baseBranch
+        baseBranch: project.baseBranch,
+        // Who pr-merge answers when a handoff says `dev-bot: none` (src/handoff.ts replyRecipient).
+        devBot: project.devBot ?? null
     };
     const state = await readPr(deps, repo, pr);
     let decision = (0, merge_1.decideMerge)({ pr: state, project, fixRounds: args.fixRounds });

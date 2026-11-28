@@ -55,3 +55,28 @@ test('handover dev bot → pr-merge, then back', async () => {
   assert.equal(back.ok, true)
   assert.deepEqual(gh.comments(REPO, 7).map((c) => parseMarker(c.body)?.holder), ['widgets-dev'])
 })
+
+test('unpark: the holder removes the parked label after a handover; anyone else is refused', async () => {
+  const gh = fakeGitHub()
+  const options = { github: gh, now: () => gh.clock.now }
+  // Loomwright's drain holds it, hands it to pr-merge, then labels it.
+  await claimStep(parseClaimArgs(['take', ...base], { LOOMWRIGHT_CLAIM_HOLDER: 'loomwright@ci' }), options)
+  await claimStep(parseClaimArgs(['handover', ...base, '--to', 'pr-merge'], { LOOMWRIGHT_CLAIM_HOLDER: 'loomwright@ci' }), options)
+  await gh.addLabel(REPO, 7, PARKED_LABEL)
+
+  const other = await claimStep(parseClaimArgs(['unpark', ...base], { LOOMWRIGHT_CLAIM_HOLDER: 'widgets-dev' }), options)
+  assert.equal(other.ok, false)
+  assert.equal(other.reason, 'held')
+  assert.ok(gh.labels(REPO, 7).includes(PARKED_LABEL))
+
+  const mine = await claimStep(parseClaimArgs(['unpark', ...base], { LOOMWRIGHT_CLAIM_HOLDER: 'pr-merge' }), options)
+  assert.equal(mine.ok, true)
+  assert.deepEqual(gh.labels(REPO, 7), [CLAIM_LABEL])
+
+  // Fallback path: Loomwright released and labelled; nobody holds it, so unpark refuses (take it).
+  const free = fakeGitHub()
+  await free.addLabel(REPO, 7, PARKED_LABEL)
+  const none = await claimStep(parseClaimArgs(['unpark', ...base], { LOOMWRIGHT_CLAIM_HOLDER: 'pr-merge' }), { github: free, now: () => free.clock.now })
+  assert.equal(none.reason, 'not-held')
+  assert.deepEqual(free.labels(REPO, 7), [PARKED_LABEL])
+})

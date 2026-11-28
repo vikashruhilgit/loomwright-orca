@@ -18,10 +18,14 @@ implementation and `src/claim.test.ts` its executable spec.
 **`loomwright:parked`** says "Loomwright's trusted auto-merge parked this PR instead of merging
 it; the `pr-merge` bot should pick it up" ([HANDOFF.md](HANDOFF.md#5-loomwright-projects-parked-prs)).
 
-- **Loomwright adds it** after releasing its claim on a trusted-auto-merge park: release first,
-  then the label, so a reader that sees the label finds the PR free.
-- **`pr-merge` removes it** when it takes the claim (`claim-step.js take` removes it after every
-  successful take).
+- **Loomwright adds it** on a trusted-auto-merge park, after handing its claim over to `pr-merge`
+  (`handover --to pr-merge`, then the label, then the handoff message:
+  [HANDOFF.md §5](HANDOFF.md#5-loomwright-projects-parked-prs)). When it cannot hand over, it
+  releases its claim and then adds the label: release first, so a reader that sees the label
+  finds the PR free.
+- **`pr-merge` removes it** once it holds the claim: `claim-step.js unpark` when the claim was
+  handed to it (refused unless the caller is the live holder), or `claim-step.js take`, which
+  removes it after every successful take.
 - **Loomwright removes it too** if it re-takes the claim itself (a new drain round).
 
 Like `loomwright:claimed`, it is a signal for finding PRs, never a claim: a parked PR is taken
@@ -87,6 +91,9 @@ expired markers).
 `lease_until`, and delete any duplicate markers of yours. Someone else live → refuse. Yours has
 expired → refuse (`expired`); take again instead, so a late renew can never beat someone who
 took the PR while it was free.
+
+**unpark(holder)** — the live holder removes `loomwright:parked` (it got the claim by handover, so
+no take removed it). Not the holder → refuse (`not-held` / `held`), label left.
 
 **handover(from, to, lease)** — the live holder `from` moves the claim to `to` with no gap and
 never two holders: post `to`'s marker (`from`'s, older, still wins), re-read (`from` must still
