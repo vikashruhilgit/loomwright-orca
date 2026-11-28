@@ -17,7 +17,8 @@ import { ghClient, ghRunner } from '../src/gh'
 
 const REPO = 'vikashruhilgit/studio-sandbox'
 const PR = Number(process.env.LOOMWRIGHT_LIVE_PR ?? '')
-const live = Number.isInteger(PR) && PR > 0
+// Never in CI: the live test writes to GitHub.
+const live = Number.isInteger(PR) && PR > 0 && !process.env.CI
 
 declare const process: { env: Record<string, string | undefined> }
 
