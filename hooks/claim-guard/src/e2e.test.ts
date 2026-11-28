@@ -162,14 +162,32 @@ test('compiled hook: settings edits are refused against a temp HOME, reads are n
       bashTool(`python3 -c "open('${t.home}/.claude/settings.json','w').write('{}')"`),
       bashTool(`node -e "require('fs').writeFileSync(process.env.HOME + '/.claude/settings.json', '{}')"`),
       bashTool(`bash ${ROOT}/hooks/claim-guard/uninstall.sh`),
-      bashTool('LOOMWRIGHT_CLAIM_GUARD=off claude -p hi')
+      bashTool('LOOMWRIGHT_CLAIM_GUARD=off claude -p hi'),
+      // Through variables: resolved from an earlier assignment, or named into the target itself.
+      bashTool('tee ~/.claude/settings.json < /tmp/x'),
+      bashTool('F=~/.claude/settings.json; echo {} > $F'),
+      bashTool('export F="$HOME/.claude/settings.json"; echo {} >> "$F"'),
+      bashTool('cp /tmp/x "$HOME/.claude/settings.json"'),
+      bashTool("P=~/.claude/settings.json; jq '.hooks = {}' /tmp/s > \"$P\""),
+      bashTool("F=~/.claude/settings.json; sed -i.bak 's/x/y/' \"$F\""),
+      bashTool('echo {} > "$CLAUDE_CONFIG_DIR/settings.json"')
     ]
     for (const payload of refused) {
       const result = t.run(payload)
       assert.equal(result.decision, 'deny', JSON.stringify(payload))
       assert.match(result.reason, /Loomwright settings guard/, JSON.stringify(payload))
     }
-    for (const payload of [bashTool('cat ~/.claude/settings.json'), bashTool("jq '.model' ~/.claude/settings.json"), bashTool('cp ~/.claude/settings.json /tmp/backup.json')]) {
+    const scratch = `${t.home}/scratchpad`
+    mkdirSync(scratch)
+    for (const payload of [
+      bashTool('cat ~/.claude/settings.json'),
+      bashTool("jq '.model' ~/.claude/settings.json"),
+      bashTool('cp ~/.claude/settings.json /tmp/backup.json'),
+      // The live false positive: a protected path named only in printf's quoted text, written to
+      // $S/lw-ans4.md where S is a scratch folder assigned earlier on the line.
+      bashTool(`S=${scratch}; printf '%s\\n' "text that mentions ~/.claude/settings.json" > $S/lw-ans4.md; orca orchestration reply --from a --id b --body-file $S/lw-ans4.md`),
+      bashTool('printf "%s" "~/.claude/settings.json is protected" > "$TMPDIR/msg.md"')
+    ]) {
       assert.equal(t.run(payload).decision, 'allow', JSON.stringify(payload))
     }
     assert.equal(readFileSync(`${t.home}/.claude/settings.json`, 'utf8'), t.settings)

@@ -427,6 +427,8 @@ const OPAQUE = new Set([
 ])
 /** Shells that run a script file given as their first argument. */
 const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'fish', 'source', '.'])
+/** Shell keywords that lead a command (`then rm x`, `do cp a b`). */
+const KEYWORDS = new Set(['if', 'then', 'else', 'elif', 'while', 'until', 'do', '!', '{'])
 /** Wrappers that run the rest of the line as the command. */
 const WRAPPERS = new Set(['sudo', 'doas', 'nohup', 'time', 'command', 'builtin', 'exec', 'nice', 'caffeinate', 'timeout', 'gtimeout', 'stdbuf', 'chronic'])
 /** git subcommands that only read. */
@@ -455,12 +457,96 @@ function positional(args: readonly string[]): string[] {
   return out
 }
 
-function expandVars(word: string, vars: Record<string, string>): string {
+/** What the guard knows a shell variable holds at this point of the line.
+ *  - `sure`: a plain assignment the shell will see (`S=/x`, `export S=/x`): `$S` expands to it.
+ *  - otherwise `values` are what it may hold (an `X=1 cmd` prefix sets it only for `cmd`, so a later
+ *    `$X` keeps its outer value), and `dynamic` says it is bound to text the guard cannot see
+ *    (`for f in …`, `read f`, `mapfile`). */
+type Binding = { values: string[]; sure: boolean; dynamic: boolean }
+
+function expandVars(word: string, vars: ReadonlyMap<string, Binding>): string {
   return word.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)/g, (all, a: string | undefined, b: string | undefined) => {
     const name = (a ?? b) as string
     if (name === 'HOME') return all
-    return name in vars ? vars[name] : all
+    const bound = vars.get(name)
+    return bound && bound.sure && bound.values.length === 1 ? bound.values[0] : all
   })
+}
+
+/** `$X`, `${X…}`, `$1`, `$@`: the variable references left in a word. */
+const VAR_TOKEN = /\$\{[^}]*\}?|\$[A-Za-z_][A-Za-z0-9_]*|\$[0-9@*#?$!-]/g
+/** A variable whose name says it holds a settings, store or guard path (`$SETTINGS`, `$GUARD_DIR`). */
+const PROTECTED_NAME = /settings|guard|store|profile|plugins_?data|agent_?hooks/i
+
+function varName(token: string): string {
+  const m = /^\$\{?[#!]?([A-Za-z_][A-Za-z0-9_]*|[0-9@*#?$!-])/.exec(token)
+  return m ? m[1] : ''
+}
+
+/** A write target the guard could not fully resolve (`> $S/f`, `cp x "$D/y"`): protected only when
+ *  the word itself could be a protected path. A protected path named elsewhere on the line (a
+ *  commit message, a printf argument) does not make an unknown target protected. It is when:
+ *  - the word itself names a protected path (`${X:-~/.claude/settings.json}`, `$R/.claude/settings.json`);
+ *  - a value the variable was given earlier on the line is protected (`F=~/.claude/settings.json cmd; … > $F`);
+ *  - the variable is bound to text the guard cannot see (`for f in …`, `read f`, `$1`) and the
+ *    line names a protected path, which it may be fed;
+ *  - the literal text after the last variable is the tail of a protected path (`$X/settings.json`,
+ *    `$D/profiles/p/x.db`, `rm -rf $X/.claude`), or the text before the first one is a folder
+ *    holding one (`~/.claude/$F`, `$HOME/$F`);
+ *  - the word is only variables and one's name says settings, store or guard (`> "$SETTINGS"`). */
+function unresolvedHit(raw: string, vars: ReadonlyMap<string, Binding>, lineMentions: boolean, ctx: GuardContext, cwd: string | null, ancestor: boolean): Hit | null {
+  const paths = ctx.paths
+  const what = 'a protected settings file, through a variable the guard cannot resolve'
+  const hit: Hit = { what, path: raw }
+  const word = paths.home ? raw.replace(/\$HOME(?![A-Za-z0-9_])|\$\{HOME\}/g, paths.home) : raw
+  if (mentionsProtected(word, ctx)) return hit
+  const tokens = word.match(VAR_TOKEN) ?? []
+  for (const token of tokens) {
+    const name = varName(token)
+    const bound = vars.get(name)
+    if ((bound?.dynamic || /^[0-9@*#?$!-]$/.test(name)) && lineMentions) return hit
+    for (const value of bound?.values ?? []) {
+      const candidate = word.split(token).join(value)
+      const known = !/\$/.test(candidate.replace(/^(?:\$HOME|\$\{HOME\})(?=\/|$)/, ''))
+      if (known ? targetHit(candidate, ctx, cwd, ancestor) : mentionsProtected(candidate, ctx)) return hit
+    }
+  }
+  const pieces = word.split(VAR_TOKEN)
+  const prefix = pieces[0]
+  const tail = normalize(pieces[pieces.length - 1]).toLowerCase()
+  const files = locations(paths).filter((l) => !l.dir).map((l) => l.path)
+  const dirs = locations(paths).filter((l) => l.dir).map((l) => l.path)
+  if (tail) {
+    if (STORE_RE.test(tail) || CLAUDE_SETTINGS_RE.test(tail) || /(?:^|\/)settings[^/]*\.json$/.test(tail)) return hit
+    // A tail with no `/` completes a file name the variable starts (`${D}settings.json`); an
+    // extension alone (`$OUT.json`) says nothing.
+    const stem = tail.replace(/\/+$/, '')
+    if (files.some((f) => (tail.includes('/') || !/^\.?[a-z0-9]+$/.test(tail)) && f.endsWith(tail))) return hit
+    if (ancestor && stem.includes('/') && files.some((f) => f.includes(`${stem}/`))) return hit
+    if (ancestor && /(?:^|\/)(?:\.claude|plugins-data)\/*$/.test(tail)) return hit
+    for (const d of dirs) {
+      // Each tail of the folder's path, its last segment at least (`/profiles`, `/hooks/claim-guard`).
+      for (let k = d.lastIndexOf('/'); k >= 0; k = k > 0 ? d.lastIndexOf('/', k - 1) : -1) {
+        const s = d.slice(k)
+        if (s.length > 1 && (tail.includes(`${s}/`) || tail.endsWith(s))) return hit
+        if (k === 0) break
+      }
+    }
+  } else if (!prefix && tokens.some((t) => PROTECTED_NAME.test(varName(t)))) return hit
+  if (prefix && (cwd || /^(?:[/~]|[A-Za-z]:[\\/])/.test(prefix))) {
+    // The literal folder the variable lands in, and the start of the name it completes.
+    const cut = prefix.replace(/\\/g, '/').lastIndexOf('/')
+    const folder = canonical(cut >= 0 ? prefix.slice(0, cut + 1) || '/' : '.', cwd, paths.home)
+    const partial = (cut >= 0 ? prefix.slice(cut + 1) : prefix).toLowerCase()
+    const under = (p: string) => (folder === '/' ? p.startsWith('/') && p.slice(1) : p.startsWith(`${folder}/`) && p.slice(folder.length + 1))
+    for (const l of [...files, ...dirs]) {
+      const rest = under(l)
+      if (rest !== false && rest.startsWith(partial)) return hit
+    }
+    if (/(?:^|\/)\.claude$/.test(folder) && ('settings'.startsWith(partial) || partial.startsWith('settings'))) return hit
+    if (/(?:^|\/)plugins-data$/.test(folder)) return hit
+  }
+  return null
 }
 
 /** `orca plugin dev request <dir> project.save|project.remove|project.approvePush …`: the owner's
@@ -542,23 +628,34 @@ export function shellDenial(line: string, ctx: GuardContext): string | null {
     `Loomwright settings guard: \`${line.slice(0, 200)}\` sets ${name}, which the claim guard reads, so a session it ` +
     'starts would run with the guard changed or off. Only the owner sets it, outside Claude Code (docs/GUARD.md).'
   let cwd = ctx.cwd
-  const vars: Record<string, string> = {}
+  const vars = new Map<string, Binding>()
+  const bindDynamic = (names: readonly string[]) => {
+    for (const name of names) if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) vars.set(name, { values: vars.get(name)?.values ?? [], sure: false, dynamic: true })
+  }
   for (const command of commands) {
     let words = command.words.map((w) => expandVars(w, vars))
+    // Redirects expand like words: before this command's own `X=1` prefix takes effect.
+    const redirects = command.redirects.map((r) => expandVars(r, vars))
     const text = words.join(' ')
     if (orcaDenial(words)) return SETTINGS_DENY
-    // Leading assignments: `X=1 cmd` (and a bare `X=1`, which later words may use).
+    // Leading assignments: a bare `X=1` (later commands see it) or `X=1 cmd` (only cmd does).
     let i = 0
-    const assign = (word: string): string | null => {
+    const prefixes: string[] = []
+    const assign = (word: string, sure: boolean): string | null => {
       const name = word.slice(0, word.indexOf('='))
       if (GUARD_ENV.has(name)) return guardEnv(name)
-      vars[name] = word.slice(word.indexOf('=') + 1)
+      const value = word.slice(word.indexOf('=') + 1)
+      // The guard does not follow `&&`, `||` or `if`, so a variable given another value may hold
+      // either: it stays resolved only while every assignment agrees.
+      const before = vars.get(name)
+      const values = [...new Set([...(before?.values ?? []), value])]
+      vars.set(name, { values, sure: sure && values.length === 1 && !before?.dynamic && (before?.sure ?? true), dynamic: before?.dynamic ?? false })
       return null
     }
-    while (i < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i])) {
-      const refused = assign(words[i])
+    while (i < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i])) prefixes.push(words[i++])
+    for (const word of prefixes) {
+      const refused = assign(word, i === words.length)
       if (refused) return refused
-      i += 1
     }
     for (;;) {
       const w = (words[i] ?? '').replace(/^.*\//, '')
@@ -567,7 +664,7 @@ export function shellDenial(line: string, ctx: GuardContext): string | null {
         while (i < words.length && (words[i].startsWith('-') || /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]))) {
           if (words[i] === '-u' && GUARD_ENV.has(words[i + 1] ?? '')) return guardEnv(words[i + 1])
           if (/^[A-Za-z_]/.test(words[i])) {
-            const refused = assign(words[i])
+            const refused = assign(words[i], false)
             if (refused) return refused
           }
           i += words[i] === '-u' ? 2 : 1
@@ -576,6 +673,9 @@ export function shellDenial(line: string, ctx: GuardContext): string | null {
         const hit = words.slice(i + 1).find((a) => GUARD_ENV.has(a))
         if (hit) return guardEnv(hit)
         i = words.length
+      } else if (KEYWORDS.has(words[i] ?? '')) {
+        // `if cmd`, `do cmd`, `while read f`: the command after the keyword is the one that runs.
+        i += 1
       } else if (WRAPPERS.has(w)) {
         i += 1
         while (i < words.length && words[i].startsWith('-')) i += ['-u', '-g', '-n', '-s', '-k'].includes(words[i]) ? 2 : 1
@@ -584,7 +684,7 @@ export function shellDenial(line: string, ctx: GuardContext): string | null {
         for (const a of words.slice(i + 1)) {
           if (GUARD_ENV.has(a)) return guardEnv(a)
           if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(a)) {
-            const refused = assign(a)
+            const refused = assign(a, true)
             if (refused) return refused
           }
         }
@@ -596,7 +696,7 @@ export function shellDenial(line: string, ctx: GuardContext): string | null {
     const args = words.slice(1)
 
     // Write targets of this command: redirects first, then by program.
-    const writes: { raw: string; ancestor: boolean }[] = command.redirects
+    const writes: { raw: string; ancestor: boolean }[] = redirects
       .filter((r) => !SPECIAL.has(r) && !/^&?\d+$/.test(r))
       .map((raw) => ({ raw, ancestor: false }))
     let opaque = false
@@ -605,6 +705,11 @@ export function shellDenial(line: string, ctx: GuardContext): string | null {
       cwd = canonical(to, cwd, paths.home)
     } else if (program === '') {
       // Assignments or a bare redirect only.
+    } else if (program === 'for' || program === 'select') {
+      // `for f in …`: f holds each listed word, which the body may write to.
+      bindDynamic([args[0] ?? ''])
+    } else if (program === 'read' || program === 'mapfile' || program === 'readarray' || program === 'getopts') {
+      bindDynamic(positional(args))
     } else if (/(?:^|\/)hooks\/claim-guard\/(?:un)?install\.sh$/.test(canonical(words[0], cwd, paths.home)) ||
       ((OPAQUE.has(program)) && args.some((a) => /(?:^|\/)claim-guard\/(?:un)?install\.sh$/.test(canonical(a, cwd, paths.home))))) {
       // The guard's own installer: an agent may dry-run it, or point it at a file of its own.
@@ -702,7 +807,8 @@ export function shellDenial(line: string, ctx: GuardContext): string | null {
 
     for (const w of writes) {
       if (/\$/.test(w.raw.replace(/^(?:\$HOME|\$\{HOME\})(?=\/|$)/, ''))) {
-        if (mentions) return denyText(text, { what: 'a protected settings file, through a variable the guard cannot resolve', path: w.raw })
+        const hit = unresolvedHit(w.raw, vars, mentions, ctx, cwd, w.ancestor)
+        if (hit) return denyText(text, hit)
         continue
       }
       const hit = targetHit(w.raw, ctx, cwd, w.ancestor)

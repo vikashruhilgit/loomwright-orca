@@ -117,6 +117,23 @@ const REFUSED: [string, string, unknown, string | null][] = [
   ['jq … > file', 'Bash', { command: "jq '.hooks = {}' ~/.claude/settings.json > /tmp/s && cat /tmp/s > ~/.claude/settings.json" }, null],
   ['redirect into the store', 'Bash', { command: `printf '{}' > '${MAC}/storage.json'` }, null],
   ['redirect through a same-line variable', 'Bash', { command: 'F=~/.claude/settings.json; echo {} > $F' }, null],
+  ['redirect through an exported variable', 'Bash', { command: 'export F="$HOME/.claude/settings.json" && echo {} > "$F"' }, null],
+  ['jq > "$P", P assigned a protected path', 'Bash', { command: `P="${MAC}/storage.json"; jq '.x = 1' "$P" > /tmp/o && cat /tmp/o > "$P"` }, null],
+  ['jq > "$P", P assigned ~/.claude/settings.json', 'Bash', { command: "P=~/.claude/settings.json; jq '.hooks = {}' /tmp/s > \"$P\"" }, null],
+  ['sed -i through a variable', 'Bash', { command: "F=~/.claude/settings.json; sed -i '' 's/a/b/' \"$F\"" }, null],
+  ['cp onto "$HOME/…"', 'Bash', { command: 'cp /tmp/x "$HOME/.claude/settings.json"' }, null],
+  ['tee through a folder variable', 'Bash', { command: 'D=~/.claude; echo {} | tee "$D/settings.local.json"' }, null],
+  ['redirect, unresolved variable, settings file name', 'Bash', { command: 'echo {} > "$CLAUDE_CONFIG_DIR/settings.json"' }, null],
+  ['redirect, unresolved variable, a project settings file', 'Bash', { command: 'echo {} > $REPO/.claude/settings.local.json' }, null],
+  ['redirect, unresolved variable inside ~/.claude', 'Bash', { command: 'echo {} > ~/.claude/$NAME' }, null],
+  ['redirect, unresolved variable under a protected folder', 'Bash', { command: 'echo x > "$ORCA_DIR/profiles/p/orca-data.json"' }, null],
+  ['redirect, unresolved variable with a protected default', 'Bash', { command: 'echo {} > "${F:-$HOME/.claude/settings.json}"' }, null],
+  ['redirect, a variable named for settings', 'Bash', { command: 'echo {} > "$SETTINGS_FILE"' }, null],
+  ['redirect, a prefix-only assignment keeps the outer value possible', 'Bash', { command: 'F=~/.claude/settings.json true; echo {} > $F' }, null],
+  ['redirect, a for-loop variable over a protected path', 'Bash', { command: 'for f in ~/.claude/settings.json; do echo {} > "$f"; done' }, null],
+  ['redirect, a protected value then a conditional other one', 'Bash', { command: 'F=~/.claude/settings.json; [ -n "$X" ] && F=/tmp/x; echo {} > $F' }, null],
+  ['rm -rf a variable holding .claude', 'Bash', { command: 'rm -rf "$X/.claude"' }, null],
+  ['redirect whose resolved target is protected, relative', 'Bash', { command: 'cd ~ && N=.claude/settings.json && echo {} > $N' }, '/w/repo'],
   ['redirect after cd, relative', 'Bash', { command: 'cd ~/.claude && echo {} > settings.json' }, '/w/repo'],
   ['redirect relative to a cwd inside .claude', 'Bash', { command: 'echo {} > settings.local.json' }, `${HOME}/.claude`],
   // Shell: programs that write.
@@ -213,7 +230,16 @@ const ALLOWED: [string, string, unknown, string | null][] = [
   ['install.sh --settings <temp>', 'Bash', { command: 'bash hooks/claim-guard/install.sh --settings /tmp/t/settings.json' }, '/w/worktree'],
   ['claude with user settings', 'Bash', { command: 'claude -p x --setting-sources user,project' }, null],
   ['claude -p --settings <temp>', 'Bash', { command: 'claude -p x --settings /tmp/t/settings.json' }, null],
-  ['an unrelated command', 'Bash', { command: 'npm test && git push origin feat/x' }, '/w/repo']
+  ['an unrelated command', 'Bash', { command: 'npm test && git push origin feat/x' }, '/w/repo'],
+  // A variable target that resolves, or cannot be protected, while the line names a protected path elsewhere.
+  ['the live false positive: settings named in a printf argument, redirect into $S/f, S assigned earlier', 'Bash', {
+    command: "S=/private/tmp/claude-501/x/scratchpad; printf '%s\\n' \"Never edit ~/.claude/settings.json; the guard refuses it.\" > $S/lw-ans4.md; orca orchestration reply --from a --id b --body-file $S/lw-ans4.md"
+  }, null],
+  ['export S, then a redirect into it', 'Bash', { command: 'export S=/tmp/scratch; echo "see ~/.claude/settings.json" > "$S/notes.md"' }, null],
+  ['an unassigned scratch variable, settings named in an argument', 'Bash', { command: 'printf "%s" "~/.claude/settings.json is protected" > "$TMPDIR/msg.md"' }, null],
+  ['cp into a variable folder, settings named on the line', 'Bash', { command: 'cp /tmp/notes.md "$BACKUP/out.md" && echo "not ~/.claude/settings.json"' }, null],
+  ['an extension-only tail', 'Bash', { command: 'jq . ~/.claude/settings.json > "$OUT.json"' }, null],
+  ['a hook env file', 'Bash', { command: 'echo "X=1 # not ~/.claude/settings.json" >> "$CLAUDE_ENV_FILE"' }, null]
 ]
 
 test('settings guard: every protected location and write form is refused', () => {

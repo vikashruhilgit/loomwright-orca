@@ -131,7 +131,13 @@ whose target path is protected.
   `os.path.join(home, '.claude', 'settings.json')`;
 - editors and unknown programs given a protected path;
 - globs that could match one (`rm ~/.claude/*.json`), and variables set on the same line
-  (`F=~/.claude/settings.json; echo > $F`);
+  (`F=~/.claude/settings.json; echo > $F`, `export P=…; jq … > "$P"`). A target with a variable the
+  guard cannot resolve is refused only when that word itself could be protected: it names a
+  protected path (`"${F:-~/.claude/settings.json}"`), ends in the tail of one (`$D/settings.json`,
+  `$X/profiles/…`), starts inside a folder holding one (`~/.claude/$F`), the variable was given a
+  protected value earlier on the line or loops over the line's words (`for f in …`, `read f`), or
+  its name says settings, store or guard (`"$SETTINGS_FILE"`). A protected path named only in
+  another argument (`printf '… ~/.claude/settings.json …' > $S/note.md`) does not count;
 - a line with `$(…)`, backticks or `<(…)` that names a protected path (the guard does not parse
   those);
 - running `claim-guard/install.sh` / `uninstall.sh` against the real user settings (`--dry-run` and
