@@ -55,7 +55,7 @@ node <checkout>/cli/lib/cli/src/reply-step.js --body-file <file> --repo <owner/r
   --item <your item number> [--worktree <selector>] [--checkout <path to your clone>]
 ```
 
-It reads GitHub (it writes nothing) and prints `steps`: run each `command` in order, and do each
+It reads GitHub (it writes nothing there; it logs the reply for the owner's Work panel) and prints `steps`: run each `command` in order, and do each
 `do` that has none. With `"verified": false`, do not close out: tell the owner what `finding` says.
 
 - **`merged <sha>`**: pull the base, remove the worktree that built the PR (pass `--worktree`, as

@@ -91,6 +91,9 @@ between hand-over and send leaves pr-merge's marker with nothing sent; it expire
 If Orca reports a failure for a send that was in fact delivered, pr-merge finds the dev bot holding
 the claim and answers `fix-needed hand the claim over before the handoff`.
 
+Every attempt that gets past step 1 is appended to the plugin's handoff log (round, outcome, head;
+[WORK.md](WORK.md)), which the **Work** panel reads; the result's `log` says whether it was written.
+
 `--round` above `3` (`MAX_FIX_ROUNDS + 1`) is refused: pr-merge has sent its last fix round, the
 owner decides. Exit codes: 0 handed off, 1 refused, 2 bad arguments or a failed GitHub read.
 `LOOMWRIGHT_ORCA_BIN` replaces the `orca` binary for the send (tests).
@@ -144,7 +147,8 @@ fix reason (there is nobody to hand the claim to), the claim kept until the owne
 `ask-owner`; `merged` and `waiting-owner` go on the item too.
 
 The dev bot, on each reply, runs `reply-step.js` (`parseReply`, then a read-only check against
-GitHub; it writes nothing) and does the `steps` it prints:
+GitHub; it writes nothing to GitHub, only a line in the plugin's handoff log, [WORK.md](WORK.md))
+and does the `steps` it prints:
 
 - `merged <sha>`: GitHub must say merged at that SHA (else `verified: false`: do not close out,
   tell the owner). Then pull the base, remove the PR's worktree (`orca worktree rm --worktree

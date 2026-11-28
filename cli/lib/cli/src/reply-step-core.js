@@ -6,7 +6,8 @@ exports.replyStep = replyStep;
 // What `node cli/lib/cli/src/reply-step.js` does: the dev bot's side of pr-merge's reply
 // (docs/HANDOFF.md §2). It parses the reply (`parseReply`), checks it against GitHub, read-only
 // (never act on the message alone), and prints the close-out checklist as the exact commands the
-// dev bot runs. It writes nothing itself.
+// dev bot runs. Its one write is a line in the plugin's handoff log (cli/src/log-writer.ts), for
+// the Work panel; it never writes to GitHub.
 //
 //   merged <sha>          the PR is merged at that SHA → pull the base, remove the worktree (or ask
 //                         the owner), close the item;
@@ -79,7 +80,27 @@ function parseReplyArgs(argv, env, readFile) {
 function sh(value) {
     return /^[A-Za-z0-9_./:@%+=-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`;
 }
+/** Checks the reply, then appends it to the handoff log: the only write reply-step makes, and
+ *  never to GitHub or the PR. */
 async function replyStep(args, deps) {
+    const result = await checkReply(args, deps);
+    if (!deps.log)
+        return result;
+    const log = deps.log({
+        v: 1,
+        at: new Date(deps.now()).toISOString(),
+        event: 'reply',
+        repo: args.repo,
+        pr: args.pr,
+        round: args.round,
+        devBot: args.devBot,
+        reply: result.reply.kind,
+        detail: result.reply.kind === 'merged' ? result.reply.sha : result.reply.reason,
+        verified: result.verified
+    });
+    return { ...result, log };
+}
+async function checkReply(args, deps) {
     const reply = (0, handoff_1.parseReply)(args.body);
     const { repo, pr } = args;
     const item = args.item ?? '<item>';

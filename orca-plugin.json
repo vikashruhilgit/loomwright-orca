@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "loomwright-orca",
   "name": "Loomwright",
-  "version": "0.4.0",
-  "description": "PR claims shared with Loomwright (take, renew, release, check; agents kept off PRs someone else holds), per-project merge settings set up in the panel, and the merge decision and handoff for a pr-merge bot.",
+  "version": "0.5.0",
+  "description": "PR claims shared with Loomwright (take, renew, release, check; agents kept off PRs someone else holds), per-project merge settings set up in the panel, and the merge decision and handoff for a pr-merge bot, and who is working what per project.",
   "engines": {
     "orca": ">=1.4.248"
   },
@@ -31,6 +31,13 @@
         "title": "Runs",
         "icon": "activity",
         "entry": "src/runs-panel.tsx",
+        "ui": "components"
+      },
+      {
+        "id": "loomwright-work",
+        "title": "Work",
+        "icon": "bot",
+        "entry": "src/work-panel.tsx",
         "ui": "components"
       }
     ],

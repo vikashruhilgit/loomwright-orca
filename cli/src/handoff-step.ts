@@ -6,11 +6,13 @@
 // says who holds the PR); 2 on bad arguments or a GitHub read that failed.
 //
 // LOOMWRIGHT_ORCA_BIN replaces the `orca` binary used for the send (tests); LOOMWRIGHT_CLAIM_GH
-// replaces gh, as for claim-step.
+// replaces gh, as for claim-step. Each attempt past the readiness check is appended to the handoff
+// log in the plugin's store (cli/src/log-writer.ts), which the Work panel reads.
 import { ghClient, ghRunner, type GhRunner } from '../../src/gh'
 import { orcaCli } from '../../src/orca-cli'
 import { tmpdir } from 'node:os'
 import { handoffStep, orcaSender, parseHandoffArgs } from './handoff-step-core'
+import { fileLogWriter, storeLogFile } from './log-writer'
 
 declare const process: {
   argv: string[]
@@ -36,7 +38,8 @@ async function main(): Promise<void> {
       run,
       github: ghClient(run),
       send: orcaSender(orcaCli(process.env.LOOMWRIGHT_ORCA_BIN || undefined)),
-      now: () => Date.now()
+      now: () => Date.now(),
+      log: fileLogWriter(storeLogFile())
     })
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
     if (!result.ok) process.exitCode = 1

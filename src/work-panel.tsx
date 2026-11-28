@@ -1,0 +1,221 @@
+// Work: who is working what, per project set up in the Projects panel. Read-only: every value
+// comes from `work.status` (src/work-worker.ts): the bot list, GitHub's open PRs and claim markers,
+// and the handoff log the dev bot's CLIs append to. Nothing here takes, releases or hands a claim.
+// Warnings first. Refresh: on open, every refreshSeconds (≥ 60) while visible, and on press.
+import {
+  atom,
+  Badge,
+  Button,
+  Callout,
+  Card,
+  Collapsible,
+  Heading,
+  Link,
+  plugin,
+  read,
+  RelativeTime,
+  Row,
+  Stack,
+  set,
+  Text,
+  type PanelContext
+} from 'orca'
+import { ago, handoffLine, type BotPresence, type PrWork, type ProjectWork, type WorkWarning } from './work'
+import type { WorkStatus } from './work-protocol'
+
+const status = atom<WorkStatus | null>(null)
+const error = atom<string | null>(null)
+const loading = atom(false)
+
+function errorText(e: unknown): string {
+  return e instanceof Error ? e.message : String(e)
+}
+
+export async function refresh(force = false): Promise<void> {
+  if (read(loading)) return
+  set(loading, true)
+  try {
+    set(status, await plugin.request('work.status', force ? { force: true } : undefined, { timeoutMs: 90_000 }))
+    set(error, null)
+  } catch (e) {
+    set(error, `Could not read who is working what: ${errorText(e)}`)
+  } finally {
+    set(loading, false)
+  }
+}
+
+export function setup(ctx: PanelContext): () => void {
+  void refresh()
+  let timer: ReturnType<typeof setInterval> | null = null
+  let every = 0
+  const arm = (seconds: number) => {
+    if (timer && seconds === every) return
+    if (timer) clearInterval(timer)
+    every = seconds
+    timer = setInterval(() => {
+      if (read(ctx.visible)) void refresh()
+      const next = read(status)?.refreshSeconds
+      if (next && next !== every) arm(Math.max(60, next))
+    }, seconds * 1000)
+    ;(timer as { unref?: () => void }).unref?.()
+  }
+  arm(60)
+  const stop = () => {
+    if (timer) clearInterval(timer)
+    timer = null
+  }
+  ctx.signal.addEventListener('abort', stop)
+  return stop
+}
+
+function Warnings({ list }: { list: WorkWarning[] }) {
+  if (!list.length) return null
+  const urgent = list.some((w) => w.kind === 'no-pr-merge' || w.kind === 'parked-unheld')
+  return (
+    <Callout tone={urgent ? 'danger' : 'warning'} title={`${list.length} need${list.length === 1 ? 's' : ''} attention`}>
+      <Stack gap="xs">
+        {list.map((w) => (
+          <Text key={`${w.repo}-${w.pr}-${w.kind}`} size="sm">
+            {`${w.repo}: ${w.text}`}
+          </Text>
+        ))}
+      </Stack>
+    </Callout>
+  )
+}
+
+function Bot({ label, bot }: { label: string; bot: BotPresence }) {
+  if (!bot.name) {
+    return (
+      <Row gap="xs">
+        <Text size="sm">{`${label}:`}</Text>
+        <Text muted size="sm">none set up</Text>
+      </Row>
+    )
+  }
+  return (
+    <Row gap="xs">
+      <Text size="sm">{`${label}: ${bot.name}`}</Text>
+      <Badge tone={bot.exists === true ? 'success' : bot.exists === false ? 'danger' : 'neutral'}>
+        {bot.exists === true ? 'exists' : bot.exists === false ? 'not in bot list' : 'unknown'}
+      </Badge>
+      {bot.source === 'bot-list' ? <Text muted size="xs">from its description</Text> : null}
+    </Row>
+  )
+}
+
+function claimText(p: PrWork): string {
+  if (p.claimRead === 'error') return `claim unreadable: ${p.claimError ?? 'GitHub error'}`
+  if (p.claimRead === 'not-read') return 'no claim label'
+  if (!p.claim) return 'unclaimed'
+  const lease = p.claim.live ? `${ago(p.claim.minutesLeft)} left` : `expired ${ago(p.claim.minutesLeft)} ago`
+  return `${p.claim.holder} (${p.claim.kind}) · ${lease}`
+}
+
+function Pr({ p, now }: { p: PrWork; now: number }) {
+  const line = handoffLine(p.handoffs, now)
+  return (
+    <Stack gap="xs">
+      <Row gap="xs" wrap>
+        <Link href={p.url}>{`#${p.pr}`}</Link>
+        <Text size="sm" weight="semibold">
+          {p.title}
+        </Text>
+        {p.draft ? <Badge tone="neutral">draft</Badge> : null}
+        {p.handedToPrMerge ? <Badge tone="accent">handed to pr-merge</Badge> : null}
+        {p.parked ? <Badge tone="warning">loomwright:parked</Badge> : null}
+      </Row>
+      <Text size="sm" tone={p.claim && !p.claim.live ? 'warning' : undefined} muted={!p.claim}>
+        {claimText(p)}
+      </Text>
+      {line ? (
+        <Text muted size="xs">
+          {line}
+        </Text>
+      ) : null}
+    </Stack>
+  )
+}
+
+function Project({ w, now }: { w: ProjectWork; now: number }) {
+  const claimed = w.prs.filter((p) => p.claimRead !== 'not-read' || p.handoffs)
+  const others = w.prs.filter((p) => p.claimRead === 'not-read' && !p.handoffs)
+  return (
+    <Card title={w.repo}>
+      <Stack gap="sm">
+        <Bot label="Dev bot" bot={w.devBot} />
+        <Bot label="Merge bot" bot={{ name: 'pr-merge', source: null, exists: w.prMerge.exists }} />
+        {w.error ? <Text tone="warning" size="sm">{w.error}</Text> : null}
+        {!w.error && w.prs.length === 0 ? (
+          <Text muted size="sm">
+            No open PRs.
+          </Text>
+        ) : null}
+        {claimed.map((p) => (
+          <Pr key={p.pr} p={p} now={now} />
+        ))}
+        {others.length ? (
+          <Collapsible title={`${others.length} other open PR(s), no claim label`}>
+            <Stack gap="sm">
+              {others.map((p) => (
+                <Pr key={p.pr} p={p} now={now} />
+              ))}
+            </Stack>
+          </Collapsible>
+        ) : null}
+        {w.morePrs ? <Text muted size="xs">{`${w.morePrs} more open PR(s) not shown`}</Text> : null}
+      </Stack>
+    </Card>
+  )
+}
+
+export default function Panel() {
+  const s = read(status)
+  const failed = read(error)
+  const busy = read(loading)
+  return (
+    <Stack gap="md">
+      <Row justify="between">
+        <Heading>Who is working what</Heading>
+        <Button icon="refresh" variant="ghost" onPress={() => refresh(true)} disabled={busy}>
+          Refresh
+        </Button>
+      </Row>
+      {failed ? <Callout tone="danger">{failed}</Callout> : null}
+      <Warnings list={s?.warnings ?? []} />
+      {s?.botsError ? (
+        <Callout tone="warning" title="Bot list unreadable">
+          {`orca bot list failed, so whether the bots exist is unknown: ${s.botsError}`}
+        </Callout>
+      ) : null}
+      {s && s.projects.length === 0 ? (
+        <Text muted size="sm">
+          No project is set up. Set one up in the Projects panel.
+        </Text>
+      ) : null}
+      {(s?.projects ?? []).map((w) => (
+        <Project key={w.repo} w={w} now={s!.refreshedAt} />
+      ))}
+      {s ? (
+        <Stack gap="xs">
+          <Text muted size="xs">
+            {s.log.error
+              ? `Handoff log unreadable (${s.log.file}): ${s.log.error}`
+              : s.log.missing
+                ? `No handoff log yet (${s.log.file}): rounds and replies show once a dev bot runs handoff-step.js.`
+                : `Handoff log: ${s.log.entries} entr${s.log.entries === 1 ? 'y' : 'ies'}${s.log.skipped ? `, ${s.log.skipped} unreadable line(s) skipped` : ''} (${s.log.file})`}
+          </Text>
+          <Text muted size="xs">
+            {'Read-only · refreshed '}
+            <RelativeTime at={s.refreshedAt} />
+            {` · every ${s.refreshSeconds}s while open`}
+          </Text>
+        </Stack>
+      ) : (
+        <Text muted size="sm">
+          Reading projects, PRs and claims…
+        </Text>
+      )}
+    </Stack>
+  )
+}

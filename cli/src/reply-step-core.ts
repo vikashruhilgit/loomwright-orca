@@ -1,7 +1,8 @@
 // What `node cli/lib/cli/src/reply-step.js` does: the dev bot's side of pr-merge's reply
 // (docs/HANDOFF.md §2). It parses the reply (`parseReply`), checks it against GitHub, read-only
 // (never act on the message alone), and prints the close-out checklist as the exact commands the
-// dev bot runs. It writes nothing itself.
+// dev bot runs. Its one write is a line in the plugin's handoff log (cli/src/log-writer.ts), for
+// the Work panel; it never writes to GitHub.
 //
 //   merged <sha>          the PR is merged at that SHA → pull the base, remove the worktree (or ask
 //                         the owner), close the item;
@@ -12,6 +13,7 @@ import type { GhRunner } from '../../src/gh'
 import { parseReply, type Reply } from '../../src/handoff'
 import { PR_MERGE_BOT } from '../../src/project'
 import { MAX_ROUND } from './handoff-step-core'
+import type { LogOutcome, LogWriter } from './log-writer'
 
 export type ReplyArgs = {
   body: string
@@ -35,6 +37,8 @@ export type ReplyDeps = {
   now: () => number
   /** Where handoff-step.js lives, for the next-round command. */
   cliDir: string
+  /** Appends the reply and whether GitHub agreed to the handoff log (cli/src/log-writer.ts). */
+  log?: LogWriter
 }
 
 export type Step = { do: string; command?: string }
@@ -47,6 +51,8 @@ export type ReplyResult = {
   verified: boolean
   finding: string
   steps: Step[]
+  /** Whether the handoff log got this reply. */
+  log?: LogOutcome
 }
 
 export function parseReplyArgs(argv: readonly string[], env: Record<string, string | undefined>, readFile: (path: string) => string): ReplyArgs {
@@ -93,7 +99,27 @@ export function sh(value: string): string {
   return /^[A-Za-z0-9_./:@%+=-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`
 }
 
+/** Checks the reply, then appends it to the handoff log: the only write reply-step makes, and
+ *  never to GitHub or the PR. */
 export async function replyStep(args: ReplyArgs, deps: ReplyDeps): Promise<ReplyResult> {
+  const result = await checkReply(args, deps)
+  if (!deps.log) return result
+  const log = deps.log({
+    v: 1,
+    at: new Date(deps.now()).toISOString(),
+    event: 'reply',
+    repo: args.repo,
+    pr: args.pr,
+    round: args.round,
+    devBot: args.devBot,
+    reply: result.reply.kind,
+    detail: result.reply.kind === 'merged' ? result.reply.sha : result.reply.reason,
+    verified: result.verified
+  })
+  return { ...result, log }
+}
+
+async function checkReply(args: ReplyArgs, deps: ReplyDeps): Promise<ReplyResult> {
   const reply = parseReply(args.body)
   const { repo, pr } = args
   const item = args.item ?? '<item>'
