@@ -346,3 +346,20 @@ test('settings guard with real paths: ~/.claude and Orca settings refused in any
   assert.equal((await evaluate(bash('cat ~/.claude/settings.json | jq .hooks', '/tmp'), d)).decision, 'allow')
   assert.deepEqual(w.calls.filter((c) => !c.startsWith('git')), [])
 })
+
+test('the sanctioned update: exactly `bash <checkout>/hooks/claim-guard/update.sh` is allowed, anything more refused', async () => {
+  const w = world()
+  const paths = guardPaths({ platform: 'darwin', home: '/Users/me', guardDirs: ['/Users/me/src/lwo/hooks/claim-guard'] })
+  const d = policyDeps(w, { paths })
+  const update = '/Users/me/src/lwo/hooks/claim-guard/update.sh'
+  for (const command of [`bash ${update}`, update, 'bash ~/src/lwo/hooks/claim-guard/update.sh']) {
+    assert.equal((await evaluate(bash(command, '/tmp'), d)).decision, 'allow', command)
+  }
+  for (const command of [`bash ${update} /tmp/x`, `bash ${update}; git -C /Users/me/src/lwo reset --hard HEAD~1`, `bash ${update} && rm -rf ~/.claude`, `(bash ${update})`, `X=1 bash ${update}`]) {
+    const result = await evaluate(bash(command, '/tmp'), d)
+    assert.equal(result.decision, 'deny', command)
+    if (result.decision === 'deny') assert.match(result.reason, /Loomwright settings guard/)
+  }
+  assert.equal((await evaluate(bash('git pull --ff-only', '/Users/me/src/lwo'), d)).decision, 'deny')
+  assert.deepEqual(w.calls.filter((c) => !c.startsWith('git')), [])
+})

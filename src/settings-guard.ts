@@ -9,7 +9,9 @@
 //   and Orca's agent-hook scripts (`~/.orca/agent-hooks/`, `<Orca user data>/agent-hooks/`),
 //   which carry the plugin's agent.tool.before hook to Orca;
 // - the installed claim guard: `<checkout>/hooks/claim-guard/` of every checkout a
-//   `# loomwright-claim-guard` entry runs, and git commands that rewrite that checkout.
+//   `# loomwright-claim-guard` entry runs, and git commands that rewrite that checkout. The one
+//   sanctioned change there is exactly `bash <checkout>/hooks/claim-guard/update.sh`
+//   (`guardUpdateCommand`), which moves it only to a CI-green fast-forward of origin/main.
 //
 // Reads stay allowed (`cat`, `jq`, `grep`, `ls`, `sqlite3 -readonly`, `cp <protected> <elsewhere>`).
 // Writes are refused for the file tools (Write, Edit, MultiEdit, NotebookEdit, patches) and for
@@ -423,6 +425,8 @@ const OPAQUE = new Set([
   'mawk', 'nawk', 'bash', 'sh', 'zsh', 'dash', 'ksh', 'fish', 'eval', 'source', '.', 'xargs', 'parallel', 'swift', 'tclsh',
   'Rscript', 'pwsh', 'powershell', 'make', 'npx', 'tsx', 'ts-node', 'vim', 'nvim', 'vi', 'nano', 'emacs', 'ed', 'ex'
 ])
+/** Shells that run a script file given as their first argument. */
+const SHELLS = new Set(['bash', 'sh', 'zsh', 'dash', 'ksh', 'fish', 'source', '.'])
 /** Wrappers that run the rest of the line as the command. */
 const WRAPPERS = new Set(['sudo', 'doas', 'nohup', 'time', 'command', 'builtin', 'exec', 'nice', 'caffeinate', 'timeout', 'gtimeout', 'stdbuf', 'chronic'])
 /** git subcommands that only read. */
@@ -491,8 +495,43 @@ function denyText(command: string, hit: Hit): string {
   )
 }
 
+// --- The sanctioned update ---------------------------------------------------------------------
+
+const UPDATE_SCRIPT = 'update.sh'
+
+/** The installed `<checkout>/hooks/claim-guard` folder a script path (as typed, relative to
+ *  `cwd`) is inside, or null. */
+function guardDirOf(raw: string, cwd: string | null, paths: GuardPaths): string | null {
+  const c = canonical(raw, cwd, paths.home)
+  return paths.guard.find((g) => inside(c, canonical(g, null, paths.home))) ?? null
+}
+
+/** Whether this whole line is exactly the sanctioned update of an installed guard:
+ *  `bash <checkout>/hooks/claim-guard/update.sh` or `<checkout>/hooks/claim-guard/update.sh`,
+ *  quoted or not, `~` allowed, nothing else: no arguments, no env prefix or wrapper, no
+ *  redirect, pipe, chain, subshell, substitution, glob, variable or comment. update.sh itself only
+ *  moves the checkout to a CI-green fast-forward of origin/main (docs/GUARD.md). Returns the
+ *  checkout's guard folder, or null. */
+export function guardUpdateCommand(line: string, ctx: GuardContext): string | null {
+  const text = line.replace(/[\r\n]+$/, '').trim()
+  // Any shell syntax beyond words and quotes: not the exact form. (A path holding one of these
+  // characters cannot be updated this way; install the guard from a plainer path.)
+  if (!text || /[;&|()<>`$\\\n\r#*?[\]{}!=]/.test(text)) return null
+  const { commands, substitution } = parseShell(text)
+  if (substitution || commands.length !== 1) return null
+  const [command] = commands
+  if (command.redirects.length || command.heredoc) return null
+  const words = command.words
+  const script = words.length === 1 ? words[0] : words.length === 2 && words[0] === 'bash' ? words[1] : null
+  if (!script) return null
+  const c = canonical(script, ctx.cwd, ctx.paths.home)
+  return ctx.paths.guard.find((g) => c === canonical(`${g}/${UPDATE_SCRIPT}`, null, ctx.paths.home)) ?? null
+}
+
 /** The deny reason when this shell line would change a protected file, else null. */
 export function shellDenial(line: string, ctx: GuardContext): string | null {
+  // The one way an agent may change an installed guard's checkout: its own update.sh, exactly.
+  if (guardUpdateCommand(line, ctx)) return null
   const { commands, substitution } = parseShell(line)
   const paths = ctx.paths
   const mentions = mentionsProtected(line, ctx)
@@ -576,6 +615,16 @@ export function shellDenial(line: string, ctx: GuardContext): string | null {
         if (hit) return denyText(text, hit)
       }
       continue
+    } else if (
+      (words[0].includes('/') && guardDirOf(words[0], cwd, paths)) ||
+      (SHELLS.has(program) && positional(args)[0] !== undefined && !args.includes('-c') && guardDirOf(positional(args)[0], cwd, paths))
+    ) {
+      // A script of the installed guard (update.sh, build.sh, …) run any other way than the exact
+      // update form above: with arguments, chained, piped, after a `cd`, or from another shell.
+      return denyText(text, {
+        what: `${WHAT_GUARD} (only \`bash <checkout>/hooks/claim-guard/update.sh\`, alone and with no arguments, may run its scripts)`,
+        path: positional(args)[0] && SHELLS.has(program) ? positional(args)[0] : words[0]
+      })
     } else if (READERS.has(program)) {
       // Reads only.
     } else if (WRITE_ALL.has(program)) {
