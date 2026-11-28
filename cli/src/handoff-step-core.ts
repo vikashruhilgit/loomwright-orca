@@ -15,6 +15,7 @@ import type { GhRunner } from '../../src/gh'
 import { formatHandoff, NO_DEV_BOT, type Handoff } from '../../src/handoff'
 import { MAX_FIX_ROUNDS, parsePrView, PR_VIEW_FIELDS, type PrState } from '../../src/merge'
 import { PR_MERGE_BOT } from '../../src/project'
+import type { LogOutcome, LogWriter } from './log-writer'
 
 /** The highest round a dev bot hands off: pr-merge sends at most MAX_FIX_ROUNDS fixes back, so
  *  round MAX_FIX_ROUNDS + 1 is the last handoff; after that the owner decides. */
@@ -44,6 +45,8 @@ export type HandoffDeps = {
   github: GitHubClient
   send: Sender
   now: () => number
+  /** Appends the outcome to the handoff log the Work panel reads (cli/src/log-writer.ts). */
+  log?: LogWriter
 }
 
 export type Refusal = 'not-ready' | 'claim' | 'head-moved' | 'send-failed'
@@ -62,6 +65,8 @@ export type HandoffResult = {
   restored?: boolean
   body?: string
   sent?: string
+  /** Whether the handoff log got this attempt (absent: not logged, e.g. refused not-ready). */
+  log?: LogOutcome
 }
 
 export function parseHandoffArgs(argv: readonly string[], env: Record<string, string | undefined>): HandoffArgs {
@@ -137,7 +142,29 @@ async function holderNow(deps: HandoffDeps, repo: string, pr: number): Promise<s
   }
 }
 
+/** Runs the handoff, then logs every attempt that got past the readiness check (a claim write
+ *  may have happened): the round, the outcome, and the head. */
 export async function handoffStep(args: HandoffArgs, deps: HandoffDeps): Promise<HandoffResult> {
+  const result = await runHandoff(args, deps)
+  if (!deps.log || result.refused === 'not-ready') return result
+  const log = deps.log({
+    v: 1,
+    at: new Date(deps.now()).toISOString(),
+    event: 'handoff',
+    repo: args.repo,
+    pr: args.pr,
+    round: args.round,
+    devBot: args.devBot,
+    to: args.to,
+    head: result.head && /^[0-9a-f]{40}$/.test(result.head) ? result.head : null,
+    ok: result.ok,
+    ...(result.refused ? { refused: result.refused } : {}),
+    reason: result.reason
+  })
+  return { ...result, log }
+}
+
+async function runHandoff(args: HandoffArgs, deps: HandoffDeps): Promise<HandoffResult> {
   const { repo, pr, round } = args
   const base = { repo, pr, round }
   const options = { github: deps.github, now: deps.now }

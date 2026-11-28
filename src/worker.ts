@@ -5,7 +5,7 @@
 // every take / renew / release it makes. Orca keeps a worker that lists hooks running while the
 // plugin is enabled, which is what keeps the index warm.
 import { execFile } from 'node:child_process'
-import { existsSync, readdirSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { homedir, hostname, platform } from 'node:os'
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 
@@ -61,6 +61,8 @@ import {
 import type { BotList, ClaimList, ClaimRow, ProjectSaveResult } from './protocol'
 import { realRunsDeps, registerRuns, type RunsDeps } from './runs-worker'
 import { pluginsDataDir, settingsLineDenial, settingsStoreDir, settingsWriteDenial } from './settings-guard'
+import { listOpenPulls } from './work'
+import { registerWork, type WorkDeps } from './work-worker'
 
 /** What the worker reaches outside Orca; tests pass a fake. */
 export type Backend = {
@@ -87,6 +89,8 @@ export type WorkerDeps = {
   storeDir: () => string
   /** The Runs panel's `runs.status` (src/runs-worker.ts); absent: not registered. */
   runs?: RunsDeps
+  /** The Work panel's `work.status` (src/work-worker.ts); absent: not registered. */
+  work?: WorkDeps
 }
 
 export function realBackend(settings: { ghPath?: string }): Backend {
@@ -626,6 +630,7 @@ export function activateWith(orca: OrcaWorkerApi, deps: WorkerDeps): () => void 
   orca.panels.handle('project.bots', () => readBots())
 
   if (deps.runs) registerRuns(orca, deps.runs)
+  if (deps.work) registerWork(orca, deps.work)
 
   // --- Start -----------------------------------------------------------------------------------
 
@@ -643,6 +648,33 @@ export function activateWith(orca: OrcaWorkerApi, deps: WorkerDeps): () => void 
 
 let stop: (() => void) | null = null
 
+function realStoreDir(): string {
+  const dataDir = pluginsDataDir(platform(), homedir(), process.env.APPDATA)
+  let entries: string[] = []
+  try {
+    entries = readdirSync(dataDir)
+  } catch {
+    // No plugins-data yet: Orca makes it on the first write.
+  }
+  return settingsStoreDir(dataDir, entries, (dir) => existsSync(`${dir}/storage.json`))
+}
+
+/** The Work panel's reads: gh (REST pulls list and comments), `orca bot list`, the handoff log. */
+function realWorkDeps(): WorkDeps {
+  const cli = orcaCli()
+  return {
+    github: (settings) => {
+      const run = ghRunner(settings.ghPath)
+      const client = ghClient(run)
+      return { openPulls: (repo) => listOpenPulls(run, repo), listComments: (repo, pr) => client.listComments(repo, pr) }
+    },
+    listBots: () => listBots(cli),
+    storeDir: realStoreDir,
+    readText: (path) => (existsSync(path) ? readFileSync(path, 'utf8') : null),
+    now: () => Date.now()
+  }
+}
+
 export default function activate(orca: OrcaWorkerApi): void {
   stop = activateWith(orca, {
     backend: realBackend,
@@ -650,16 +682,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     hostname: () => hostname().replace(/\.local$/, ''),
     timers: true,
     runs: realRunsDeps({ execFile, readdir: readdirSync, exists: existsSync, home: homedir(), repoOfPath: (path) => repoOfPath(path, gitRunner()) }),
-    storeDir: () => {
-      const dataDir = pluginsDataDir(platform(), homedir(), process.env.APPDATA)
-      let entries: string[] = []
-      try {
-        entries = readdirSync(dataDir)
-      } catch {
-        // No plugins-data yet: Orca makes it on the first write.
-      }
-      return settingsStoreDir(dataDir, entries, (dir) => existsSync(`${dir}/storage.json`))
-    }
+    work: realWorkDeps(),
+    storeDir: realStoreDir
   })
 }
 

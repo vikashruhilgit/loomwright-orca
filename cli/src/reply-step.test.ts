@@ -4,6 +4,7 @@ import { assert, test } from 'orca/testing'
 import { claimCommentBody, isoSeconds } from '../../src/claim'
 import { fakeGitHub } from '../../src/fake-github'
 import type { GhRunner } from '../../src/gh'
+import type { LogEntry } from '../../src/handoff-log'
 import { parseReplyArgs, replyStep, sh, type ReplyArgs } from './reply-step-core'
 
 const REPO = 'acme/widgets'
@@ -123,4 +124,30 @@ test('sh quotes for a POSIX shell', () => {
   assert.equal(sh('plain-1.2'), 'plain-1.2')
   assert.equal(sh("it's"), `'it'\\''s'`)
   assert.equal(sh('a b'), "'a b'")
+})
+
+test('every reply is logged with its round and whether GitHub agreed; nothing is written to GitHub', async () => {
+  const entries: LogEntry[] = []
+  const log = (e: LogEntry) => {
+    entries.push(e)
+    return { written: true as const, file: '/store/handoff-log.jsonl' }
+  }
+  const merged = setup()
+  const ok = await replyStep(merged.args(`merged ${MERGED}`, { round: 2 }), { ...merged.deps, log })
+  assert.equal(ok.log?.written, true)
+  const wrong = setup({ state: 'OPEN', mergeCommit: null })
+  await replyStep(wrong.args(`merged ${MERGED}`), { ...wrong.deps, log })
+  const fix = setup()
+  fix.claim('widgets-dev')
+  await replyStep(fix.args('fix-needed required check failed: ci (failure)', { round: 3 }), { ...fix.deps, log })
+  assert.deepEqual(
+    entries.map((e) => e.event === 'reply' && [e.repo, e.pr, e.round, e.devBot, e.reply, e.detail, e.verified]),
+    [
+      [REPO, 7, 2, 'widgets-dev', 'merged', MERGED, true],
+      [REPO, 7, 1, 'widgets-dev', 'merged', MERGED, false],
+      [REPO, 7, 3, 'widgets-dev', 'fix-needed', 'required check failed: ci (failure)', true]
+    ]
+  )
+  for (const s of [merged, wrong, fix]) assert.deepEqual(s.calls.filter((c) => c[0] !== 'pr' || c[1] !== 'view'), [])
+  assert.ok(fix.gh.calls.every((c) => !/create|update|delete|label/i.test(c)))
 })

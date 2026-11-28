@@ -9,6 +9,9 @@ The dev bot → `pr-merge` handoff, the merge decision and the commands the bots
 [docs/bots/pr-merge.md](docs/bots/pr-merge.md), and the dev bots' side is the
 [`loomwright-handoff`](skills/loomwright-handoff/SKILL.md) skill ([docs/bots/dev-bot.md](docs/bots/dev-bot.md)).
 
+Who is working what per project (bots, claims, handoff rounds and replies) is in the **Work** panel:
+[docs/WORK.md](docs/WORK.md).
+
 Per-project merge settings (merge rule, method, checks, dev bot) are set up in the **Projects**
 panel and kept in the plugin's own storage, which agents may read but not change:
 [docs/PROJECTS.md](docs/PROJECTS.md).
@@ -28,6 +31,8 @@ panel and kept in the plugin's own storage, which agents may read but not change
 | `src/runs-worker.ts`, `src/runs-protocol.ts` | `runs.status`: runs Loomwright's `lane-status --json` and `status-line.sh` in each Loomwright checkout (read-only). [docs/RUNS.md](docs/RUNS.md). |
 | `src/runs-panel.tsx` | "Runs": warnings first, then each project's run, waves, lanes and steps; refreshes while open. |
 | `src/orca-cli.ts` | The `orca` CLI: `orca bot list --json` from the worker (read-only); the handoff send in `handoff-step`. |
+| `src/work.ts`, `src/work-worker.ts`, `src/work-panel.tsx` | "Work": per set-up project, the dev bot and pr-merge, each open PR's claim (holder, kind, lease left, handed to pr-merge, parked) and its handoff round / last reply, warnings first. Read-only. [docs/WORK.md](docs/WORK.md). |
+| `src/handoff-log.ts` | The append-only handoff log `handoff-step` and `reply-step` write to the plugin's store, and its reader. Pure. |
 | `src/merge.ts` | The merge decision table for the `pr-merge` bot: PR state + project settings → merge / ask-owner / fix / wait / stop. Pure. |
 | `src/handoff.ts` | The dev bot → `pr-merge` handoff body and the replies (`merged`, `fix-needed`, `waiting-owner`). Pure. |
 | `cli/` | `merge-step.js` (decide, and `--apply` to merge as the claim holder), `claim-step.js` (take / renew / release / handover / unpark for bots), `handoff-step.js` (the dev bot hands a ready PR to pr-merge) and `reply-step.js` (pr-merge's reply → the close-out steps), compiled to `cli/lib/`. [docs/HANDOFF.md](docs/HANDOFF.md). |
@@ -38,7 +43,7 @@ Requests (also callable as `orca plugin dev request . <name> --data '<json>'`):
 `claim.take {repo, pr, holder?, kind?, leaseMinutes?}`, `claim.renew {repo, pr, holder?, leaseMinutes?}`,
 `claim.release {repo, pr, holder?}`, `claim.check {repo, pr}`, `claim.list {repo?}`, `claim.context`,
 `project.list`, `project.get {repo}`, `project.probe {repo, baseBranch?}`, `project.save {repo, baseBranch, mergeRule, …}`,
-`project.remove {repo}`, `project.bots`, `runs.status {force?}`.
+`project.remove {repo}`, `project.bots`, `runs.status {force?}`, `work.status {force?}`.
 
 Settings: `holderId` (default `orca-bot@<hostname>`), `leaseMinutes` (30), `refreshSeconds` (60),
 `ghPath` (gh on PATH, then Homebrew's), `statusRefreshSeconds` (60, at least 30).

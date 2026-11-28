@@ -1,0 +1,105 @@
+# Work: who is working what
+
+The **Work** panel shows, for each project set up in the **Projects** panel ([PROJECTS.md](PROJECTS.md)),
+who is on it right now. It is read-only: it never takes, releases or hands over a claim, and the
+only file anything here writes is the handoff log below, written by the dev bot's CLIs.
+
+## What it shows
+
+Warnings first, across all projects, most urgent first:
+
+1. **handed off, no pr-merge bot**: pr-merge holds the PR's claim (or the handoff log has a sent
+   handoff with no reply after it), and `orca bot list` has no `pr-merge`. Nobody will merge or
+   answer it.
+2. **parked, nobody holding**: the PR carries `loomwright:parked` and no live claim. pr-merge has
+   not picked it up ([HANDOFF.md §5](HANDOFF.md#5-loomwright-projects-parked-prs)).
+3. **round at max**: the last handoff or reply is at round 3 (`MAX_FIX_ROUNDS + 1`) and the PR
+   was not merged. No more fix rounds, so the owner decides.
+4. **expired lease, still marked**: the newest marker's lease has ended but the marker (and
+   usually `loomwright:claimed`) is still on the PR. The PR counts as free ([CLAIM.md](CLAIM.md#liveness)).
+   A `loomwright:claimed` label with no marker at all is reported here too.
+
+Then one card per project:
+
+- **Dev bot**: the project's `devBot` setting, else a bot whose `orca bot list` description names
+  the repo (the same rule as setup, `botsServing`). It is marked *exists*, *not in bot list*, or
+  *unknown* when the list could not be read.
+- **Merge bot**: whether `pr-merge` is in `orca bot list`.
+- **Each open PR** (newest first, at most 30): link and title, *draft*; the claim as
+  `holder (kind) · 12m left` or `· expired 5m ago`, or *unclaimed*; *handed to pr-merge* when
+  pr-merge is the live holder; *loomwright:parked*; and from the handoff log
+  `round 2 of 3 handed off 12m ago · last reply fix-needed: … 45m ago · waiting for pr-merge`.
+  PRs with neither label and no log entry fold away under *other open PRs, no claim label*.
+
+## Where the data comes from
+
+The worker (`src/work-worker.ts`) reads, per refresh, all GET:
+
+| Read | For |
+| --- | --- |
+| `orca bot list --json` (once) | the dev bot and pr-merge exist (`src/orca-cli.ts`, the setup's own read) |
+| `GET repos/{o}/{r}/pulls?state=open` | open PRs, their labels and draft state (the REST list, not search: its label index lags) |
+| `GET repos/{o}/{r}/issues/{n}/comments` | the claim markers ([CLAIM.md](CLAIM.md)), only for PRs carrying `loomwright:claimed` or `loomwright:parked`, or known to the handoff log (at most 20 per repo) |
+| the handoff log | rounds and replies |
+
+A PR with a marker but neither label (and no log entry) is not read, so its claim is not shown:
+the label is how tools find claims ([CLAIM.md](CLAIM.md#where-a-claim-lives)).
+
+## The handoff log
+
+Orca keeps the handoff and pr-merge's replies as orchestration messages, and
+`orca orchestration inbox` can list them, but they cannot be tied back to a PR reliably:
+pr-merge's replies are `merged <sha>` / `fix-needed <reason>` / `waiting-owner <why>` with no
+repo or PR in them, and the round is only in the handoff's body. GitHub has neither. So the dev
+bot's two CLIs append one JSON line each time they run to
+
+```
+<Orca user data>/plugins-data/[local.]loomwright-orca/handoff-log.jsonl
+```
+
+beside `storage.json` (the folder `merge-step` reads, [PROJECTS.md](PROJECTS.md#where-it-is-on-disk)):
+
+- `handoff-step.js`: every attempt that got past the readiness check (a claim write may have
+  happened): `{"v":1,"at":…,"event":"handoff","repo","pr","round","devBot","to","head","ok","refused"?,"reason"}`.
+  A `not-ready` refusal writes nothing to GitHub and is not logged.
+- `reply-step.js`: every reply it parsed, after its GitHub check:
+  `{"v":1,"at":…,"event":"reply","repo","pr","round","devBot","reply","detail","verified"}`.
+
+Each CLI's JSON output has `log: {written, file | note}`. When the store folder does not exist (the
+plugin never stored anything on this machine) nothing is written: the CLI does not create a folder
+Orca would not read. Text fields are flattened to one line and cut at 300 characters.
+
+**Who may write it.** Agents append only by running the two CLIs. The settings guard
+([PROJECTS.md](PROJECTS.md#the-guard)) refuses any agent tool call that writes into the store folder,
+and that covers this file: `echo … >> …/handoff-log.jsonl`, `sed -i`, Write / Edit on it are
+refused (tested in `src/handoff-log.test.ts`); reading it is allowed. The CLIs' own command lines
+do not name the folder, so the guard lets them run. Nothing rewrites or deletes a line.
+
+Limits, stated plainly:
+
+- It is a record of what the dev bot's CLIs did, not proof. reply-step logs `verified` (whether
+  GitHub agreed), and the panel marks a reply GitHub disagreed with. A bot could run reply-step
+  with a made-up body; the line would say so only through `verified`. The guard is an accident
+  guard, not a sandbox (the same limit as the settings guard).
+- Only the dev bot's side is logged. pr-merge's own decisions are not, and when pr-merge answers
+  the owner instead of a dev bot (no dev bot known), no reply line is written.
+- A handoff done by hand (Loomwright's park, §5, or a bare `orca orchestration send`) is not in the
+  log: the panel then shows the claim (*handed to pr-merge*) and the label, without a round.
+- The reader reads the last 512 KB (about 1500 entries); the file is never trimmed.
+
+## Refresh
+
+On open, then every `statusRefreshSeconds` while the panel is visible but never more often than
+every 60 s, and on **Refresh**. The worker answers repeat requests from a 30 s cache.
+
+## Request
+
+`work.status {force?}` returns `WorkStatus` (`src/work-protocol.ts`).
+
+## Tests
+
+`src/fixtures/work.ts` (REST pulls shaped like a real studio-sandbox capture, marker comments in
+the exact format `src/claim.ts` writes, a log with three rounds), `src/work.test.ts` (the view and
+every warning), `src/handoff-log.test.ts` (the format, the reader, the guard), `src/work-worker.test.ts`
+(what is read and what is not, the cache, no storage writes), `src/work-panel.test.tsx`, and the
+log lines in `cli/src/handoff-step.test.ts` and `cli/src/reply-step.test.ts`.

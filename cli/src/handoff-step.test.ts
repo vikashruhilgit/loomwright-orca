@@ -8,6 +8,8 @@ import type { GhRunner } from '../../src/gh'
 import { parseHandoff } from '../../src/handoff'
 import { handoffStep, MAX_ROUND, notReady, orcaSender, parseHandoffArgs, type HandoffArgs, type SendRequest } from './handoff-step-core'
 import { parsePrView } from '../../src/merge'
+import { formatLogEntry, parseLog, type LogEntry } from '../../src/handoff-log'
+import { fileLogWriter } from './log-writer'
 
 const REPO = 'acme/widgets'
 const SHA = 'a'.repeat(40)
@@ -237,4 +239,46 @@ test('orcaSender: the exact orca command, and its JSON answer', async () => {
   assert.deepEqual(calls[0], ['orchestration', 'send', '--to', 'bot:pr-merge', '--type', 'handoff', '--subject', 's', '--body', 'b', '--json'])
   const no = orcaSender(async () => JSON.stringify({ ok: false, error: { message: 'There is no bot named pr-merge' } }))
   assert.deepEqual(await no({ to: 'pr-merge', subject: 's', body: 'b' }), { ok: false, detail: 'There is no bot named pr-merge' })
+})
+
+test('the handoff log gets every attempt past readiness: sent, and send-failed; not-ready is not logged', async () => {
+  const entries: LogEntry[] = []
+  const log = (e: LogEntry) => {
+    entries.push(e)
+    return { written: true as const, file: '/store/handoff-log.jsonl' }
+  }
+  const ok = setup()
+  ok.claim('widgets-dev')
+  const sent = await handoffStep(ok.args({ round: 2 }), { ...ok.deps, log })
+  assert.deepEqual(sent.log, { written: true, file: '/store/handoff-log.jsonl' })
+  assert.deepEqual(entries.map((e) => e.event === 'handoff' && [e.repo, e.pr, e.round, e.devBot, e.to, e.head, e.ok, e.refused]), [
+    [REPO, 7, 2, 'widgets-dev', 'pr-merge', SHA, true, undefined]
+  ])
+  assert.equal(parseLog(`${formatLogEntry(entries[0])}\n`).entries.length, 1)
+
+  const failed = setup({ send: async () => ({ ok: false, detail: 'There is no bot named pr-merge' }) })
+  failed.claim('widgets-dev')
+  await handoffStep(failed.args(), { ...failed.deps, log })
+  assert.deepEqual(entries[1].event === 'handoff' && [entries[1].ok, entries[1].refused], [false, 'send-failed'])
+
+  const draft = setup({ view: { isDraft: true } })
+  draft.claim('widgets-dev')
+  const refused = await handoffStep(draft.args(), { ...draft.deps, log })
+  assert.equal(refused.refused, 'not-ready')
+  assert.equal(refused.log, undefined)
+  assert.equal(entries.length, 2)
+})
+
+test('fileLogWriter: appends one line; no store folder or a failed write is reported, never thrown', () => {
+  const writes: [string, string][] = []
+  const entry: LogEntry = { v: 1, at: '2026-11-28T12:00:00.000Z', event: 'handoff', repo: REPO, pr: 7, round: 1, devBot: 'widgets-dev', to: 'pr-merge', head: null, ok: true, reason: 'r' }
+  assert.deepEqual(fileLogWriter('/s/handoff-log.jsonl', (p, d) => writes.push([p, d]))(entry), { written: true, file: '/s/handoff-log.jsonl' })
+  assert.equal(writes.length, 1)
+  assert.ok(writes[0][1].endsWith('}\n') && writes[0][1].split('\n').length === 2)
+  const none = fileLogWriter(null)(entry)
+  assert.equal(none.written, false)
+  const broken = fileLogWriter('/s/x', () => {
+    throw new Error('EACCES: permission denied')
+  })(entry)
+  assert.deepEqual(broken.written === false && broken.note, 'handoff log not written: EACCES: permission denied')
 })

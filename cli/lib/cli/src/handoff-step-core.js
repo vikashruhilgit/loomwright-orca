@@ -120,7 +120,29 @@ async function holderNow(deps, repo, pr) {
         return null;
     }
 }
+/** Runs the handoff, then logs every attempt that got past the readiness check (a claim write
+ *  may have happened): the round, the outcome, and the head. */
 async function handoffStep(args, deps) {
+    const result = await runHandoff(args, deps);
+    if (!deps.log || result.refused === 'not-ready')
+        return result;
+    const log = deps.log({
+        v: 1,
+        at: new Date(deps.now()).toISOString(),
+        event: 'handoff',
+        repo: args.repo,
+        pr: args.pr,
+        round: args.round,
+        devBot: args.devBot,
+        to: args.to,
+        head: result.head && /^[0-9a-f]{40}$/.test(result.head) ? result.head : null,
+        ok: result.ok,
+        ...(result.refused ? { refused: result.refused } : {}),
+        reason: result.reason
+    });
+    return { ...result, log };
+}
+async function runHandoff(args, deps) {
     const { repo, pr, round } = args;
     const base = { repo, pr, round };
     const options = { github: deps.github, now: deps.now };
