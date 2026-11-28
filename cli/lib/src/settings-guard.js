@@ -497,6 +497,17 @@ function orcaDenial(words) {
         return true;
     return false;
 }
+/** `cp a b dir`, `mv a dir`: the destination itself (a file it replaces), and `dir/<name of each
+ *  source>` for when it is a folder. A folder that only holds settings is not itself a target. */
+function intoDest(dest, sources) {
+    const out = [{ raw: dest, ancestor: false }];
+    for (const source of sources) {
+        const name = source.replace(/\/+$/, '').replace(/^.*\//, '');
+        if (name && name !== '.' && name !== '..')
+            out.push({ raw: `${dest.replace(/\/+$/, '')}/${name}`, ancestor: true });
+    }
+    return out;
+}
 function denyText(command, hit) {
     if (hit.what === WHAT_STORE)
         return exports.SETTINGS_DENY;
@@ -610,15 +621,33 @@ function shellDenial(line, ctx) {
             // Reads only.
         }
         else if (WRITE_ALL.has(program)) {
-            for (const a of positional(args))
-                writes.push({ raw: a, ancestor: program !== 'tee' && program !== 'sponge' });
+            const files = positional(args);
+            if (program === 'mv' && files.length >= 2) {
+                // The sources go away (a folder holding settings counts); the destination gets their names.
+                for (const a of files.slice(0, -1))
+                    writes.push({ raw: a, ancestor: true });
+                writes.push(...intoDest(files.slice(-1)[0], files.slice(0, -1)));
+            }
+            else {
+                // Creating a folder or touching one cannot change a settings file in it: only an exact hit.
+                const ancestor = !['tee', 'sponge', 'mkdir', 'touch', 'mkfifo'].includes(program);
+                for (const a of files)
+                    writes.push({ raw: a, ancestor });
+            }
         }
         else if (WRITE_LAST.has(program)) {
             const t = args.findIndex((a) => a === '-t' || a === '--target-directory');
             const inline = args.find((a) => a.startsWith('--target-directory='));
-            const dest = t >= 0 ? args[t + 1] : inline ? inline.slice(inline.indexOf('=') + 1) : positional(args).slice(-1)[0];
-            if (dest && positional(args).length + (t >= 0 || inline ? 1 : 0) >= 2)
-                writes.push({ raw: dest, ancestor: true });
+            const files = positional(args);
+            const dest = t >= 0 ? args[t + 1] : inline ? inline.slice(inline.indexOf('=') + 1) : files.slice(-1)[0];
+            const sources = t >= 0 ? files.filter((f) => f !== dest) : inline ? files : files.slice(0, -1);
+            // rsync and ditto merge whole trees into the destination: any folder holding settings counts.
+            if (dest && sources.length >= 1) {
+                if (program === 'rsync' || program === 'ditto')
+                    writes.push({ raw: dest, ancestor: true });
+                else
+                    writes.push(...intoDest(dest, sources));
+            }
             // rsync --remove-source-files / --delete reach the sources too.
             if (program === 'rsync' && args.some((a) => a === '--remove-source-files'))
                 for (const a of positional(args))
