@@ -136,6 +136,11 @@ test('a GitHub URL remote names the repo for git push', () => {
   assert.equal(decide(input('git push https://github.com/acme/other.git feat/x')), null)
 })
 
+test('a branch whose name contains loomwright-claim is still guarded', () => {
+  const claims = [claim({}, { branch: 'loomwright-claim-hook-test-1' })]
+  assert.ok(decide(input('git -C /tmp/clone push origin loomwright-claim-hook-test-1', { claims })))
+})
+
 test('an unknown repo matches the PR number in any watched repo', () => {
   const decision = decide(input('gh pr merge 42', { context: { repo: null, branch: null, path: null } }))
   assert.ok(decision)

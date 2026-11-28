@@ -140,23 +140,21 @@ export function ghClient(run: GhRunner): GitHubClient {
 
 export type LabeledPr = { number: number; title: string; headRefName: string; url: string }
 
-/** Open PRs carrying the claim label: where the panel and the guard look for claims. */
+/** Open PRs carrying the claim label: where the panel and the guard look for claims. Uses the
+ *  REST pulls list, not `gh pr list --label`: that goes through GitHub search, whose index lags
+ *  a label by seconds, so a refresh right after a take would drop the claim it just made. */
 export async function listLabeledPrs(run: GhRunner, repo: string, label: string): Promise<LabeledPr[]> {
   const out = await run([
-    'pr',
-    'list',
-    '-R',
-    checkRepo(repo),
-    '--label',
-    label,
-    '--state',
-    'open',
-    '--limit',
-    '100',
-    '--json',
-    'number,title,headRefName,url'
+    'api',
+    '--paginate',
+    '--slurp',
+    `repos/${checkRepo(repo)}/pulls?state=open&per_page=100`
   ])
-  return JSON.parse(out) as LabeledPr[]
+  type RestPull = { number: number; title: string; html_url: string; head: { ref: string }; labels: { name: string }[] }
+  const pulls = (JSON.parse(out) as RestPull[][]).flat()
+  return pulls
+    .filter((pull) => pull.labels.some((l) => l.name === label))
+    .map((pull) => ({ number: pull.number, title: pull.title, headRefName: pull.head.ref, url: pull.html_url }))
 }
 
 export async function prInfo(run: GhRunner, repo: string, pr: number): Promise<LabeledPr> {

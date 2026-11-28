@@ -35,7 +35,7 @@ async function start() {
       'workspace.list': {
         workspaces: [
           { id: 'w-ours', kind: 'worktree', name: 'ours', path: '/w/ours', branch: 'feat/ours', hostId: 'local' },
-          { id: 'w-theirs', kind: 'worktree', name: 'theirs', path: '/w/theirs', branch: 'feat/theirs', hostId: 'local' }
+          { id: 'w-theirs', kind: 'worktree', name: 'theirs', path: '/w/theirs', branch: 'refs/heads/feat/theirs', hostId: 'local' }
         ],
         truncated: false
       },
@@ -111,12 +111,17 @@ test('the hooks refuse Orca agents writing to a PR someone else holds', async ()
 
   const denied = await worker.hooks.fire('agent.tool.before', {
     agent: 'claude',
-    workspaceId: 'w-ours',
+    // As the real Orca sends it: the worktree id `<repoId>::<path>`, not workspace.list's id.
+    workspaceId: 'repo-1::/w/ours',
     tool: 'Bash',
     input: { command: 'gh pr merge 8 --squash' }
   })
   assert.equal(denied.kind, 'deny')
   if (denied.kind === 'deny') assert.match(denied.reason, /acme\/widgets#8 is claimed by loomwright@ci/)
+  assert.ok(
+    worker.logs.some((line) => /workspaceId=repo-1::\/w\/ours .*matched=workspaceId repo=acme\/widgets branch=feat\/ours/.test(line)),
+    worker.logs.join('\n')
+  )
 
   const ownPr = await worker.hooks.fire('agent.tool.before', {
     agent: 'claude',

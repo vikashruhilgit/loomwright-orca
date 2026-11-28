@@ -76,6 +76,10 @@ function checkTarget(input: { repo: string; pr: number }): void {
   if (!Number.isInteger(input.pr) || input.pr <= 0) throw invalid(`pr must be a PR number, got ${input.pr}`)
 }
 
+export function shortBranch(branch: string | null): string | null {
+  return branch ? branch.replace(/^refs\/heads\//, '') : null
+}
+
 function isLocal(workspace: { hostId: string | null; path: string }): boolean {
   if (workspace.hostId !== null && workspace.hostId !== 'local') return false
   return !/^(\\\\wsl\.localhost\\|\\\\wsl\$\\|\/\/wsl\.localhost\/)/i.test(workspace.path)
@@ -175,7 +179,8 @@ export function activateWith(orca: OrcaWorkerApi, deps: WorkerDeps): () => void 
         next.push({
           id: row.id,
           path: row.path,
-          branch: row.branch,
+          // Orca reports `refs/heads/<name>`; claims index the PR's bare head ref name.
+          branch: shortBranch(row.branch),
           name: row.name,
           repo: repoOfPathCache.get(row.path) ?? null
         })
@@ -248,6 +253,14 @@ export function activateWith(orca: OrcaWorkerApi, deps: WorkerDeps): () => void 
     return out
   }
 
+  /** The hook's `workspaceId` is Orca's worktree id, `<repoId>::<path>`, which is not the id
+   *  `workspace.list` gives (seen in the real-Orca run); match it by id, then by its path. */
+  function workspaceOfHookId(id: string | null): Workspace | undefined {
+    if (!id) return undefined
+    const path = id.includes('::') ? id.slice(id.indexOf('::') + 2) : null
+    return workspaces.find((w) => w.id === id) ?? (path ? workspaces.find((w) => w.path === path) : undefined)
+  }
+
   function contextOf(workspace: Workspace | undefined): CommandContext {
     return workspace
       ? { repo: workspace.repo, branch: workspace.branch, path: workspace.path }
@@ -281,14 +294,14 @@ export function activateWith(orca: OrcaWorkerApi, deps: WorkerDeps): () => void 
     const command =
       input && typeof input === 'object' && !Array.isArray(input) ? input.command : undefined
     if (typeof command !== 'string') return undefined
-    const byId = workspaces.find((w) => w.id === event.workspaceId)
+    const byId = workspaceOfHookId(event.workspaceId)
     const workspace =
       byId ?? workspaces.find((w) => w.id === terminalWorkspace.get(event.terminalId ?? ''))
     if (findWrites(command).length > 0) {
       // Which id the hook carries, and whether workspace.list knows it: see docs/CLAIM.md.
       orca.log(
         `agent.tool.before write: workspaceId=${event.workspaceId ?? 'null'} terminalId=${event.terminalId ?? 'none'} ` +
-          `matched=${byId ? 'workspace.list id' : workspace ? 'terminal map' : 'none'} repo=${workspace?.repo ?? 'unknown'} ` +
+          `matched=${byId ? 'workspaceId' : workspace ? 'terminal map' : 'none'} repo=${workspace?.repo ?? 'unknown'} ` +
           `branch=${workspace?.branch ?? 'unknown'}`
       )
     }
@@ -368,7 +381,9 @@ export function activateWith(orca: OrcaWorkerApi, deps: WorkerDeps): () => void 
         if (context) {
           focused =
             workspaces.find((w) => w.id === context.workspaceId) ??
-            workspaces.find((w) => w.branch === context.branch && w.name === context.displayName)
+            workspaces.find(
+              (w) => w.branch === shortBranch(context.branch) && w.name === context.displayName
+            )
         }
       } catch (error) {
         orca.log(`workspace.readContext failed: ${(error as Error).message}`)

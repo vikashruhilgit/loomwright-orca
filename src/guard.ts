@@ -247,7 +247,9 @@ function contextForCwd(input: GuardInput, cwd: string): CommandContext {
 /** The first write that a live claim held by someone else refuses, or null to let it run. */
 export function decide(input: GuardInput): GuardDecision {
   // The claim protocol's own writes (take / renew a marker) must never be blocked by the guard.
-  if (input.line.includes('loomwright-claim')) return null
+  // Match the marker itself, not the bare word: a branch named `loomwright-claim-…` must still
+  // be guarded (found in the real-Orca run, where exactly that let a push through).
+  if (input.line.includes('<!-- loomwright-claim v1')) return null
   const live = input.claims.filter((entry) => isLive(entry.claim, input.now))
   if (live.length === 0) return null
   for (const target of findWrites(input.line)) {

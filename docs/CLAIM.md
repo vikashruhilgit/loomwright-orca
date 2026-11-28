@@ -118,6 +118,19 @@ Limits, stated plainly:
 - Failure passes (`onError: pass`): if the worker is down or slow, commands run.
 - Agents on SSH/WSL hosts are not hooked by Orca yet; other agents than Claude Code only report
   tool calls, so their Bash calls cannot be refused (their `terminal.send` input still can).
+- Only agents in Orca **terminals** are hooked. An Orca chat / structured worker session
+  (`ORCA_STRUCTURED_SESSION=1`) runs its tools outside `agent.tool.before`, so its commands are
+  not refused (seen in the real-Orca run: a chat worker's `gh pr comment` went through).
+- Repos opened only in the panel are watched until the worker restarts; the repos of this
+  machine's local worktrees are always watched.
+
+Verified in a real Orca (1.4.277, dev-loaded, against vikashruhilgit/studio-sandbox): a terminal
+Claude Code agent's `gh pr comment` and `git -C <clone> push origin <branch>` were refused with
+`PreToolUse:Bash hook error: local.loomwright-orca: Loomwright claim: …` while another holder's
+claim was live, and both went through after release; `orca terminal send` of the same comment was
+refused with `terminal.send denied by plugin local.loomwright-orca: …`. The hook's `workspaceId`
+is Orca's worktree id `<repoId>::<path>`, not a `workspace.list` id; the worker matches it by
+path.
 
 ## Live test
 
