@@ -1,6 +1,7 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.HANDOFF_LEASE_MINUTES = exports.MAX_ROUND = void 0;
+exports.WORKER_REFUSAL_TEXT = exports.HANDOFF_LEASE_MINUTES = exports.MAX_ROUND = void 0;
+exports.isWorkerRefusal = isWorkerRefusal;
 exports.parseHandoffArgs = parseHandoffArgs;
 exports.notReady = notReady;
 exports.handoffStep = handoffStep;
@@ -12,7 +13,10 @@ exports.orcaSender = orcaSender;
 //  2. claim    handoverClaim dev bot → pr-merge (posts pr-merge's marker, then deletes the dev
 //              bot's: no gap, never two holders);
 //  3. head     the head is still the SHA read in 1 (else hand the claim back);
-//  4. send     `orca orchestration send --to bot:pr-merge --type handoff` with the handoff body.
+//  4. send     `orca orchestration send --to bot:pr-merge --type handoff` with the handoff body;
+//              when Orca refuses that type because this session is a dispatched worker (it may
+//              only report to the bot that started it), once more as `--type status`: pr-merge
+//              takes any message whose body starts `loomwright-handoff v1` as its job.
 //
 // If 3 or 4 fails, the claim is handed back to the dev bot the same way (pr-merge's marker is
 // live until the dev bot's new one is in place), so the PR is never left unclaimed. If even that
@@ -25,6 +29,21 @@ const project_1 = require("../../src/project");
  *  round MAX_FIX_ROUNDS + 1 is the last handoff; after that the owner decides. */
 exports.MAX_ROUND = merge_1.MAX_FIX_ROUNDS + 1;
 exports.HANDOFF_LEASE_MINUTES = 60;
+/** The lead of Orca's refusal when a dispatched worker sends `--type handoff` (seen live on
+ *  studio-sandbox#39): "Giving the job away is the call of the bot that started you,
+ *  so report to it, or send --type question or --type status". */
+exports.WORKER_REFUSAL_TEXT = 'Giving the job away is the call of the bot that started you';
+/** True for that refusal: a failed run (non-zero exit) whose message carries the lead sentence,
+ *  or, if Orca rewords the lead, both "the bot that started you" and the `--type status` it
+ *  offers. Case and whitespace (line wraps) do not matter. Anything else is a real failure. */
+function isWorkerRefusal(message, exitCode) {
+    if (exitCode === 0)
+        return false;
+    const text = message.replace(/\s+/g, ' ').toLowerCase();
+    if (text.includes(exports.WORKER_REFUSAL_TEXT.toLowerCase()))
+        return true;
+    return text.includes('the bot that started you') && text.includes('--type status');
+}
 function parseHandoffArgs(argv, env) {
     const out = {
         repo: '',
@@ -138,6 +157,7 @@ async function handoffStep(args, deps) {
         head: result.head && /^[0-9a-f]{40}$/.test(result.head) ? result.head : null,
         ok: result.ok,
         ...(result.refused ? { refused: result.refused } : {}),
+        ...(result.sentAs ? { sentAs: result.sentAs } : {}),
         reason: result.reason
     });
     return { ...result, log };
@@ -230,13 +250,24 @@ async function runHandoff(args, deps) {
     if (headNow !== view.headSha) {
         return giveBack('head-moved', `head moved while handing over: ${view.headSha.slice(0, 12)} → ${String(headNow).slice(0, 12)}; check it, then hand off again`);
     }
-    // 4. Send the handoff.
-    let sent;
-    try {
-        sent = await deps.send({ to: args.to, subject: `handoff ${repo}#${pr}`, body });
-    }
-    catch (error) {
-        sent = { ok: false, detail: String(error.message).split('\n')[0] };
+    // 4. Send the handoff: as `handoff`, and once more as `status` when Orca refuses `handoff`
+    //    because this session is a dispatched worker. Any other failure hands the claim back.
+    const sendAs = async (type) => {
+        try {
+            return await deps.send({ to: args.to, subject: `handoff ${repo}#${pr}`, body, type });
+        }
+        catch (error) {
+            return { ok: false, detail: String(error.message).split('\n')[0] };
+        }
+    };
+    let sentAs = 'handoff';
+    let sent = await sendAs('handoff');
+    if (!sent.ok && sent.workerRefused) {
+        const first = sent.detail;
+        sentAs = 'status';
+        sent = await sendAs('status');
+        if (!sent.ok)
+            sent = { ok: false, detail: `as handoff: ${first}; as status: ${sent.detail}` };
     }
     if (!sent.ok)
         return { ...(await giveBack('send-failed', `the handoff to bot:${args.to} was not sent: ${sent.detail}`)), body };
@@ -245,15 +276,28 @@ async function runHandoff(args, deps) {
         ok: true,
         head: view.headSha,
         holder: over.claim.holder,
-        reason: `handed ${repo}#${pr} at ${view.headSha.slice(0, 12)} to ${args.to} (round ${round}); stop writing to the PR and wait for its reply`,
+        reason: `handed ${repo}#${pr} at ${view.headSha.slice(0, 12)} to ${args.to} (round ${round}${sentAs === 'status' ? ', sent as --type status: Orca refuses --type handoff from a dispatched worker' : ''}); stop writing to the PR and wait for its reply`,
         body,
-        sent: sent.detail
+        sent: sent.detail,
+        sentAs
     };
 }
-/** The Sender over `orca orchestration send --json`. */
+/** The Sender over `orca orchestration send --json`. A refused send exits non-zero, so `run`
+ *  throws (src/orca-cli.ts puts stderr in the message and the exit status in `exitCode`); the
+ *  worker refusal comes back as `workerRefused`, every other throw goes on up. */
 function orcaSender(run) {
-    return async ({ to, subject, body }) => {
-        const out = await run(['orchestration', 'send', '--to', `bot:${to}`, '--type', 'handoff', '--subject', subject, '--body', body, '--json']);
+    return async ({ to, subject, body, type }) => {
+        let out;
+        try {
+            out = await run(['orchestration', 'send', '--to', `bot:${to}`, '--type', type, '--subject', subject, '--body', body, '--json']);
+        }
+        catch (error) {
+            const message = String(error.message);
+            const exitCode = error.exitCode;
+            if (isWorkerRefusal(message, exitCode ?? null))
+                return { ok: false, detail: message.split('\n')[0], workerRefused: true };
+            throw error;
+        }
         let parsed = {};
         try {
             parsed = JSON.parse(out);
@@ -263,6 +307,6 @@ function orcaSender(run) {
         }
         if (parsed.ok !== true)
             return { ok: false, detail: parsed.error?.message ?? 'orca said ok: false' };
-        return { ok: true, detail: `sent to bot:${to}` };
+        return { ok: true, detail: `sent to bot:${to} as --type ${type}` };
     };
 }

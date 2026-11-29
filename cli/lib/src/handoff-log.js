@@ -81,6 +81,7 @@ function validEntry(value) {
             (e.head === null || (typeof e.head === 'string' && SHA_RE.test(e.head))) &&
             typeof e.ok === 'boolean' &&
             (e.refused === undefined || typeof e.refused === 'string') &&
+            (e.sentAs === undefined || e.sentAs === 'handoff' || e.sentAs === 'status') &&
             typeof e.reason === 'string');
     }
     if (e.event === 'reply') {

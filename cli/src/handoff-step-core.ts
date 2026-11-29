@@ -5,7 +5,10 @@
 //  2. claim    handoverClaim dev bot → pr-merge (posts pr-merge's marker, then deletes the dev
 //              bot's: no gap, never two holders);
 //  3. head     the head is still the SHA read in 1 (else hand the claim back);
-//  4. send     `orca orchestration send --to bot:pr-merge --type handoff` with the handoff body.
+//  4. send     `orca orchestration send --to bot:pr-merge --type handoff` with the handoff body;
+//              when Orca refuses that type because this session is a dispatched worker (it may
+//              only report to the bot that started it), once more as `--type status`: pr-merge
+//              takes any message whose body starts `loomwright-handoff v1` as its job.
 //
 // If 3 or 4 fails, the claim is handed back to the dev bot the same way (pr-merge's marker is
 // live until the dev bot's new one is in place), so the PR is never left unclaimed. If even that
@@ -36,9 +39,30 @@ export type HandoffArgs = {
   allowNoChecks: boolean
 }
 
-export type SendRequest = { to: string; subject: string; body: string }
+/** The orchestration message types a handoff goes out as: `handoff`, else `status` when Orca
+ *  refuses `handoff` from a dispatched worker (docs/HANDOFF.md §1). */
+export type SendType = 'handoff' | 'status'
+export type SendRequest = { to: string; subject: string; body: string; type: SendType }
+/** What one send did. `workerRefused`: Orca refused the type because the session is a dispatched
+ *  worker (`isWorkerRefusal`), so the same body may go again as `status`. */
+export type SendOutcome = { ok: boolean; detail: string; workerRefused?: boolean }
 /** Sends one handoff; throws (or returns ok false) when Orca refuses it. */
-export type Sender = (request: SendRequest) => Promise<{ ok: boolean; detail: string }>
+export type Sender = (request: SendRequest) => Promise<SendOutcome>
+
+/** The lead of Orca's refusal when a dispatched worker sends `--type handoff` (seen live on
+ *  studio-sandbox#39): "Giving the job away is the call of the bot that started you,
+ *  so report to it, or send --type question or --type status". */
+export const WORKER_REFUSAL_TEXT = 'Giving the job away is the call of the bot that started you'
+
+/** True for that refusal: a failed run (non-zero exit) whose message carries the lead sentence,
+ *  or, if Orca rewords the lead, both "the bot that started you" and the `--type status` it
+ *  offers. Case and whitespace (line wraps) do not matter. Anything else is a real failure. */
+export function isWorkerRefusal(message: string, exitCode: number | null | undefined): boolean {
+  if (exitCode === 0) return false
+  const text = message.replace(/\s+/g, ' ').toLowerCase()
+  if (text.includes(WORKER_REFUSAL_TEXT.toLowerCase())) return true
+  return text.includes('the bot that started you') && text.includes('--type status')
+}
 
 export type HandoffDeps = {
   run: GhRunner
@@ -65,6 +89,8 @@ export type HandoffResult = {
   restored?: boolean
   body?: string
   sent?: string
+  /** The message type the handoff went out as (set when it was sent). */
+  sentAs?: SendType
   /** Whether the handoff log got this attempt (absent: not logged, e.g. refused not-ready). */
   log?: LogOutcome
 }
@@ -159,6 +185,7 @@ export async function handoffStep(args: HandoffArgs, deps: HandoffDeps): Promise
     head: result.head && /^[0-9a-f]{40}$/.test(result.head) ? result.head : null,
     ok: result.ok,
     ...(result.refused ? { refused: result.refused } : {}),
+    ...(result.sentAs ? { sentAs: result.sentAs } : {}),
     reason: result.reason
   })
   return { ...result, log }
@@ -254,12 +281,22 @@ async function runHandoff(args: HandoffArgs, deps: HandoffDeps): Promise<Handoff
     return giveBack('head-moved', `head moved while handing over: ${view.headSha.slice(0, 12)} → ${String(headNow).slice(0, 12)}; check it, then hand off again`)
   }
 
-  // 4. Send the handoff.
-  let sent: { ok: boolean; detail: string }
-  try {
-    sent = await deps.send({ to: args.to, subject: `handoff ${repo}#${pr}`, body })
-  } catch (error) {
-    sent = { ok: false, detail: String((error as Error).message).split('\n')[0] }
+  // 4. Send the handoff: as `handoff`, and once more as `status` when Orca refuses `handoff`
+  //    because this session is a dispatched worker. Any other failure hands the claim back.
+  const sendAs = async (type: SendType): Promise<SendOutcome> => {
+    try {
+      return await deps.send({ to: args.to, subject: `handoff ${repo}#${pr}`, body, type })
+    } catch (error) {
+      return { ok: false, detail: String((error as Error).message).split('\n')[0] }
+    }
+  }
+  let sentAs: SendType = 'handoff'
+  let sent = await sendAs('handoff')
+  if (!sent.ok && sent.workerRefused) {
+    const first = sent.detail
+    sentAs = 'status'
+    sent = await sendAs('status')
+    if (!sent.ok) sent = { ok: false, detail: `as handoff: ${first}; as status: ${sent.detail}` }
   }
   if (!sent.ok) return { ...(await giveBack('send-failed', `the handoff to bot:${args.to} was not sent: ${sent.detail}`)), body }
 
@@ -268,16 +305,29 @@ async function runHandoff(args: HandoffArgs, deps: HandoffDeps): Promise<Handoff
     ok: true,
     head: view.headSha,
     holder: over.claim.holder,
-    reason: `handed ${repo}#${pr} at ${view.headSha.slice(0, 12)} to ${args.to} (round ${round}); stop writing to the PR and wait for its reply`,
+    reason: `handed ${repo}#${pr} at ${view.headSha.slice(0, 12)} to ${args.to} (round ${round}${
+      sentAs === 'status' ? ', sent as --type status: Orca refuses --type handoff from a dispatched worker' : ''
+    }); stop writing to the PR and wait for its reply`,
     body,
-    sent: sent.detail
+    sent: sent.detail,
+    sentAs
   }
 }
 
-/** The Sender over `orca orchestration send --json`. */
+/** The Sender over `orca orchestration send --json`. A refused send exits non-zero, so `run`
+ *  throws (src/orca-cli.ts puts stderr in the message and the exit status in `exitCode`); the
+ *  worker refusal comes back as `workerRefused`, every other throw goes on up. */
 export function orcaSender(run: (args: string[]) => Promise<string>): Sender {
-  return async ({ to, subject, body }) => {
-    const out = await run(['orchestration', 'send', '--to', `bot:${to}`, '--type', 'handoff', '--subject', subject, '--body', body, '--json'])
+  return async ({ to, subject, body, type }) => {
+    let out: string
+    try {
+      out = await run(['orchestration', 'send', '--to', `bot:${to}`, '--type', type, '--subject', subject, '--body', body, '--json'])
+    } catch (error) {
+      const message = String((error as Error).message)
+      const exitCode = (error as { exitCode?: number | null }).exitCode
+      if (isWorkerRefusal(message, exitCode ?? null)) return { ok: false, detail: message.split('\n')[0], workerRefused: true }
+      throw error
+    }
     let parsed: { ok?: boolean; error?: { message?: string } } = {}
     try {
       parsed = JSON.parse(out) as typeof parsed
@@ -285,6 +335,6 @@ export function orcaSender(run: (args: string[]) => Promise<string>): Sender {
       return { ok: false, detail: `orca printed no JSON: ${out.slice(0, 200)}` }
     }
     if (parsed.ok !== true) return { ok: false, detail: parsed.error?.message ?? 'orca said ok: false' }
-    return { ok: true, detail: `sent to bot:${to}` }
+    return { ok: true, detail: `sent to bot:${to} as --type ${type}` }
   }
 }

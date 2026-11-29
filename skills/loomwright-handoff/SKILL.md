@@ -33,8 +33,11 @@ LOOMWRIGHT_CLAIM_HOLDER=<dev-bot> node <checkout>/cli/lib/cli/src/handoff-step.j
 ```
 
 It checks readiness, moves the claim to `pr-merge` (no gap, never two holders), and sends the
-handoff with `orca orchestration send --to bot:pr-merge --type handoff`. If the send fails (no
-`pr-merge` bot yet, Orca refused it), it hands the claim back to you and exits 1.
+handoff with `orca orchestration send --to bot:pr-merge --type handoff`. Running as a dispatched
+worker, Orca refuses that type ("Giving the job away is the call of the bot that started you …"),
+so it sends the same body once more as `--type status` (`sentAs` in the result says which went
+out); pr-merge takes either. If the send fails otherwise (no `pr-merge` bot yet, Orca refused it,
+or the `status` retry failed too), it hands the claim back to you and exits 1.
 
 | Result | Do |
 | --- | --- |

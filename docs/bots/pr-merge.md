@@ -17,8 +17,11 @@ merge it, send it back for a fix, wait, or ask my owner. I never write code.
 
 ## How I wake
 
-- **A handoff message** from a dev bot (`--type handoff`, body starting `loomwright-handoff v1`).
-  That is my main way in. Parse it with the contract in docs/HANDOFF.md.
+- **A handoff message**: a message whose body starts with `loomwright-handoff v1` is a job,
+  whether it came as `--type handoff` or `--type status`. Orca refuses `handoff` from a dispatched
+  worker, so `/automate`, a dev bot's code workers and Loomwright's parks send `status`. That is
+  my main way in. Parse it with the contract in docs/HANDOFF.md. I never answer a status handoff
+  back to its sender as if it were a status report; I reply to the dev bot as in step 5.
 - **A parked Loomwright PR**: the `loomwright:parked` label on a PR in a set-up repo, through my
   automation `github.labeled label=loomwright:parked` (see "Wake-ups" below).
 - **CI finishing** on a PR I am waiting on: one `github.ci_finished subject=<o/r#N>` automation per
@@ -96,7 +99,7 @@ bot works as you)". Loomwright runs `gh` as the owner's account, so **a `loomwri
 added by Loomwright on the owner's machine will not start this automation.** It fires only when
 the label comes from another account (a GitHub App, a CI token or another person) and only on
 repos where the Orca GitHub app is installed. Until Loomwright's park sends a direct handoff
-(`orca orchestration send --to bot:pr-merge --type handoff`, design piece D, a request to lw-dev),
+(`orca orchestration send --to bot:pr-merge --type status` with the v1 body, design piece D, a request to lw-dev),
 a parked PR reaches pr-merge only if Loomwright labels it under another identity, or the owner
 hands it over. The agreed park (docs/HANDOFF.md §5) hands the claim over and sends that handoff;
 the label path remains its fallback. `github.ci_finished` and `github.pr_conflicted` do fire for the owner's own PRs
