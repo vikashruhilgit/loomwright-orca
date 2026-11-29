@@ -3,7 +3,7 @@
 // take / renew / release / check operations over a small GitHub client interface. docs/CLAIM.md
 // is the contract other tools (Loomwright) implement; keep the two in step.
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.TRUSTED_ASSOCIATIONS = exports.CLAIM_KINDS = exports.MAX_LEASE_MINUTES = exports.PARKED_LABEL = exports.CLAIM_LABEL = void 0;
+exports.LEASE_UNTIL_RE = exports.TRUSTED_ASSOCIATIONS = exports.CLAIM_KINDS = exports.MAX_LEASE_MINUTES = exports.PARKED_LABEL = exports.CLAIM_LABEL = void 0;
 exports.isoSeconds = isoSeconds;
 exports.parseLeaseUntil = parseLeaseUntil;
 exports.isValidHolder = isValidHolder;
@@ -37,14 +37,16 @@ const MARKER_RE = /<!-- loomwright-claim v1 holder=(\S+) kind=(\S+) lease_until=
 function isoSeconds(ms) {
     return new Date(Math.floor(ms / 1000) * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
 }
-const LEASE_UNTIL_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
+/** Exported so the conformance test can pin it to the shared vectors' `accept_re`
+ *  (docs/claim-vectors/). */
+exports.LEASE_UNTIL_RE = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$/;
 /** A `lease_until` in epoch ms, or null unless it is exactly `YYYY-MM-DDTHH:MM:SSZ` naming a real
  *  UTC instant (docs/CLAIM.md). `Date.parse` is not used on its own because it also accepts a
  *  missing `Z` (read as LOCAL time), offsets, fractions and lowercase `z`, which would make this
  *  reader disagree with other implementations about whether a lease is live. The round trip
  *  through isoSeconds rejects impossible dates and times (2026-02-30, 24:00:00, :60). */
 function parseLeaseUntil(value) {
-    if (!LEASE_UNTIL_RE.test(value))
+    if (!exports.LEASE_UNTIL_RE.test(value))
         return null;
     const ms = Date.parse(value);
     if (!Number.isFinite(ms) || isoSeconds(ms) !== value)
