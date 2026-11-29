@@ -6,7 +6,9 @@ import {
   checkClaim,
   claimCommentBody,
   claimsFrom,
+  isLive,
   isoSeconds,
+  parseLeaseUntil,
   parseMarker,
   releaseClaim,
   renewClaim,
@@ -47,6 +49,51 @@ test('rejects malformed markers and bad fields', () => {
   assert.throws(() => serializeMarker({ holder: 'has space', kind: 'orca-bot', leaseUntil: '2026-11-28T12:30:00Z' }))
   assert.throws(() => serializeMarker({ holder: 'x', kind: 'nope' as never, leaseUntil: '2026-11-28T12:30:00Z' }))
   assert.equal(isoSeconds(Date.parse('2026-11-28T12:30:00.987Z')), '2026-11-28T12:30:00Z')
+})
+
+test('lease_until: only YYYY-MM-DDTHH:MM:SSZ naming a real UTC instant is accepted', () => {
+  const valid: Array<[string, number]> = [
+    ['2026-11-28T12:30:00Z', Date.UTC(2026, 10, 28, 12, 30, 0)],
+    ['2028-02-29T00:00:00Z', Date.UTC(2028, 1, 29)] // leap day
+  ]
+  for (const [value, ms] of valid) {
+    assert.equal(parseLeaseUntil(value), ms, value)
+    assert.equal(isoSeconds(ms), value, `serializes back to ${value}`)
+  }
+  const ignored = [
+    '2026-11-28T12:30:00', // no Z: Date.parse would read it as LOCAL time
+    '2026-11-28T12:30:00.000Z', // fractional seconds
+    '2026-11-28T12:30:00.5Z',
+    '2026-11-28T12:30:00+00:00', // offsets, even a zero one
+    '2026-11-28T12:30:00-05:00',
+    '2026-11-28T12:30:00+0530',
+    '2026-11-28T12:30:00z', // lowercase z
+    '2026-11-28', // date only
+    '2026-11-28T12:30Z', // no seconds
+    '2026-02-30T12:00:00Z', // impossible date
+    '2027-02-29T12:00:00Z', // not a leap year
+    '2026-11-28T24:00:00Z',
+    '2026-11-28T12:30:60Z',
+    ' 2026-11-28T12:30:00Z',
+    'Sat, 28 Nov 2026 12:30:00 GMT'
+  ]
+  const far = Date.UTC(2000, 0, 1)
+  for (const value of ignored) {
+    assert.equal(parseLeaseUntil(value), null, value)
+    // Ignored, exactly as docs/CLAIM.md says: the marker does not parse, and is never live.
+    assert.equal(parseMarker(`<!-- loomwright-claim v1 holder=a kind=orca-bot lease_until=${value} -->`), null, value)
+    assert.equal(isLive({ leaseUntil: value }, far), false, value)
+    assert.throws(() => serializeMarker({ holder: 'a', kind: 'orca-bot', leaseUntil: value }))
+  }
+})
+
+test('a comment whose lease_until is not strict does not hold the PR', async () => {
+  const { gh, options } = setup()
+  const future = isoSeconds(gh.clock.now + 30 * MIN)
+  gh.seed(REPO, 4, `<!-- loomwright-claim v1 holder=a kind=orca-bot lease_until=${future.slice(0, -1)} -->`)
+  gh.seed(REPO, 4, `<!-- loomwright-claim v1 holder=b kind=orca-bot lease_until=${future.replace('Z', '+00:00')} -->`)
+  assert.equal(claimsFrom(gh.comments(REPO, 4)).length, 0)
+  assert.equal((await checkClaim(options, REPO, 4)).status, 'free')
 })
 
 test('only owners, members and collaborators can claim', () => {

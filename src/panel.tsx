@@ -17,6 +17,7 @@ import {
   type PanelContext,
   type TableRow
 } from 'orca'
+import { parseLeaseUntil } from './claim'
 import type { ClaimContext, ClaimList } from './protocol'
 
 const context = atom<ClaimContext | null>(null)
@@ -129,7 +130,7 @@ export default function Panel() {
       pr: `#${row.pr}`,
       title: row.title,
       holder: `${row.holder}${row.mine ? ' (you)' : ''} · ${row.kind}`,
-      lease: row.live ? { type: 'relative', at: Date.parse(row.leaseUntil), format: 'short' } : 'expired'
+      lease: row.live ? { type: 'relative', at: parseLeaseUntil(row.leaseUntil) ?? 0, format: 'short' } : 'expired'
     }
   }))
   const pick = read(selected)[0]

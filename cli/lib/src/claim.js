@@ -5,6 +5,7 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.TRUSTED_ASSOCIATIONS = exports.CLAIM_KINDS = exports.MAX_LEASE_MINUTES = exports.PARKED_LABEL = exports.CLAIM_LABEL = void 0;
 exports.isoSeconds = isoSeconds;
+exports.parseLeaseUntil = parseLeaseUntil;
 exports.isValidHolder = isValidHolder;
 exports.isClaimKind = isClaimKind;
 exports.serializeMarker = serializeMarker;
@@ -31,9 +32,24 @@ exports.CLAIM_KINDS = ['orca-bot', 'loomwright'];
 exports.TRUSTED_ASSOCIATIONS = ['OWNER', 'MEMBER', 'COLLABORATOR'];
 const HOLDER_RE = /^[A-Za-z0-9._:@/+-]{1,100}$/;
 const MARKER_RE = /<!-- loomwright-claim v1 holder=(\S+) kind=(\S+) lease_until=(\S+) -->/;
-/** An ISO-8601 UTC timestamp at second precision, e.g. `2026-11-28T12:00:00Z`. */
+/** An ISO-8601 UTC timestamp at second precision, e.g. `2026-11-28T12:00:00Z`: the only form a
+ *  `lease_until` is written in. */
 function isoSeconds(ms) {
     return new Date(Math.floor(ms / 1000) * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z');
+}
+const LEASE_UNTIL_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/;
+/** A `lease_until` in epoch ms, or null unless it is exactly `YYYY-MM-DDTHH:MM:SSZ` naming a real
+ *  UTC instant (docs/CLAIM.md). `Date.parse` is not used on its own because it also accepts a
+ *  missing `Z` (read as LOCAL time), offsets, fractions and lowercase `z`, which would make this
+ *  reader disagree with other implementations about whether a lease is live. The round trip
+ *  through isoSeconds rejects impossible dates and times (2026-02-30, 24:00:00, :60). */
+function parseLeaseUntil(value) {
+    if (!LEASE_UNTIL_RE.test(value))
+        return null;
+    const ms = Date.parse(value);
+    if (!Number.isFinite(ms) || isoSeconds(ms) !== value)
+        return null;
+    return ms;
 }
 function isValidHolder(holder) {
     return HOLDER_RE.test(holder);
@@ -47,7 +63,7 @@ function serializeMarker(marker) {
         throw new Error(`invalid holder id: ${marker.holder}`);
     if (!isClaimKind(marker.kind))
         throw new Error(`invalid claim kind: ${marker.kind}`);
-    if (Number.isNaN(Date.parse(marker.leaseUntil))) {
+    if (parseLeaseUntil(marker.leaseUntil) === null) {
         throw new Error(`invalid lease_until: ${marker.leaseUntil}`);
     }
     return `<!-- loomwright-claim v1 holder=${marker.holder} kind=${marker.kind} lease_until=${marker.leaseUntil} -->`;
@@ -67,12 +83,14 @@ function parseMarker(body) {
     const [, holder, kind, leaseUntil] = match;
     if (!isValidHolder(holder) || !isClaimKind(kind))
         return null;
-    if (Number.isNaN(Date.parse(leaseUntil)))
+    if (parseLeaseUntil(leaseUntil) === null)
         return null;
     return { holder, kind, leaseUntil };
 }
+/** Live while now < lease_until; a lease_until not in the strict form is never live. */
 function isLive(marker, nowMs) {
-    return Date.parse(marker.leaseUntil) > nowMs;
+    const until = parseLeaseUntil(marker.leaseUntil);
+    return until !== null && until > nowMs;
 }
 /** Every counting marker on the PR, earliest-created first (comment id breaks a same-second tie). */
 function claimsFrom(comments) {
@@ -92,6 +110,9 @@ function claimsFrom(comments) {
     }
     return claims.sort(compareClaims);
 }
+// createdAt is GitHub's own timestamp, not a contract field: it only orders markers, and a strict
+// parse would turn a server-side format change (e.g. fractional seconds) into an unordered list.
+// Date.parse reads the API's `...Z` form as UTC, which is all the ordering needs.
 function compareClaims(a, b) {
     const byTime = Date.parse(a.createdAt) - Date.parse(b.createdAt);
     return byTime !== 0 ? byTime : a.commentId - b.commentId;

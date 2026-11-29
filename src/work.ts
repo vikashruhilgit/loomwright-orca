@@ -2,7 +2,7 @@
 // open PR with its claim, the parked label, and the handoff round / last reply from the handoff
 // log (src/handoff-log.ts), with the warnings that need someone. Pure, except `listOpenPulls`,
 // which is one REST read. docs/WORK.md.
-import { CLAIM_LABEL, isLive, PARKED_LABEL, winner, type Claim, type ClaimKind } from './claim'
+import { CLAIM_LABEL, isLive, PARKED_LABEL, parseLeaseUntil, winner, type Claim, type ClaimKind } from './claim'
 import type { GhRunner } from './gh'
 import { type DecisionLogEntry, handoffsOf, type LogEntry, latestByPr, type PrHandoffs } from './handoff-log'
 import { MAX_FIX_ROUNDS } from './merge'
@@ -123,8 +123,8 @@ export type ProjectInput = {
   now: number
 }
 
-function minutesBetween(untilIso: string, now: number): number {
-  const ms = Date.parse(untilIso) - now
+function minutesBetween(atMs: number, now: number): number {
+  const ms = atMs - now
   return ms >= 0 ? Math.ceil(ms / 60_000) : -Math.ceil(-ms / 60_000)
 }
 
@@ -136,7 +136,8 @@ export function claimView(claims: readonly Claim[], now: number): ClaimView | nu
     kind: held.kind,
     leaseUntil: held.leaseUntil,
     live: isLive(held, now),
-    minutesLeft: minutesBetween(held.leaseUntil, now),
+    // held came through parseMarker, so its lease_until is in the strict form.
+    minutesLeft: minutesBetween(parseLeaseUntil(held.leaseUntil) ?? now, now),
     markers: claims.length
   }
 }
@@ -226,7 +227,8 @@ export function sortWarnings(list: readonly WorkWarning[]): WorkWarning[] {
 export function handoffLine(h: PrHandoffs | null, now: number): string | null {
   if (!h) return null
   const parts: string[] = []
-  const since = (iso: string) => `${ago(minutesBetween(iso, now))} ago`
+  // Log and GitHub timestamps (toISOString, with milliseconds), not lease_until: plain Date.parse.
+  const since = (iso: string) => `${ago(minutesBetween(Date.parse(iso), now))} ago`
   if (h.lastSent) parts.push(`round ${h.lastSent.round} of ${LAST_ROUND} handed off ${since(h.lastSent.at)}`)
   else if (h.round !== null) parts.push(`round ${h.round} of ${LAST_ROUND} (no dev-bot handoff logged)`)
   if (h.handoff && !h.handoff.ok) parts.push(`last attempt refused (${h.handoff.refused ?? 'refused'}) ${since(h.handoff.at)}`)

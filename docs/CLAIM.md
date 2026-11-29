@@ -44,7 +44,7 @@ Exactly one line, anywhere in the comment body (this plugin writes it as the fir
 | `v1`          | Literal. Any other version is not a v1 marker and is ignored.                                  |
 | `holder`      | 1–100 chars of `A-Z a-z 0-9 . _ : @ / + -` (no spaces). Stable per holder, e.g. `orca-bot@my-mac`, `loomwright@ci-runner-3`. |
 | `kind`        | `orca-bot` or `loomwright`. Anything else: the marker is ignored.                              |
-| `lease_until` | ISO-8601 UTC, second precision, `Z` suffix, e.g. `2026-11-28T12:30:00Z`. Unparseable: ignored. |
+| `lease_until` | ISO-8601 UTC, second precision, `Z` suffix, e.g. `2026-11-28T12:30:00Z`: exactly `^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$` and a real calendar date and time (not `2026-02-30`, `24:00:00` or `:60`). Anything else, including fractions, offsets (even `+00:00`), a lowercase `z` or a missing `Z`, is ignored: the marker does not count and is never live. Write it only in this form. |
 
 Single spaces between fields, fields in this order. Regex (first match in the body wins):
 
