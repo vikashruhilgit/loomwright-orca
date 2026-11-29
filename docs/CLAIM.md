@@ -44,7 +44,7 @@ Exactly one line, anywhere in the comment body (this plugin writes it as the fir
 | `v1`          | Literal. Any other version is not a v1 marker and is ignored.                                  |
 | `holder`      | 1–100 chars of `A-Z a-z 0-9 . _ : @ / + -` (no spaces). Stable per holder, e.g. `orca-bot@my-mac`, `loomwright@ci-runner-3`. |
 | `kind`        | `orca-bot` or `loomwright`. Anything else: the marker is ignored.                              |
-| `lease_until` | ISO-8601 UTC, second precision, `Z` suffix, e.g. `2026-11-28T12:30:00Z`: exactly `^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$` and a real calendar date and time (not `2026-02-30`, `24:00:00` or `:60`). Anything else, including fractions, offsets (even `+00:00`), a lowercase `z` or a missing `Z`, is ignored: the marker does not count and is never live. Write it only in this form. |
+| `lease_until` | ISO-8601 UTC, second precision, `Z` suffix, e.g. `2026-11-28T12:30:00Z`: exactly `^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$` and a real calendar date and time (not `2026-02-30`, `24:00:00` or `:60`). Anything else, including fractions, offsets (even `+00:00`), a lowercase `z` or a missing `Z`, is ignored: the marker does not count and is never live. Write it only in this form. |
 
 Single spaces between fields, fields in this order. Regex (first match in the body wins):
 
@@ -181,6 +181,16 @@ reusing them for at most 15 s. It guards only repos whose owner is in `LOOMWRIGH
 without a GitHub call. Within that scope it **fails closed**: a PR write whose claims cannot be
 read is refused. A session names itself with `LOOMWRIGHT_CLAIM_HOLDER` in its environment, or the
 command declares it with the env prefix above.
+
+## Conformance
+
+[`docs/claim-vectors/lease-until-vectors.json`](claim-vectors/lease-until-vectors.json) is the v1
+conformance list for `lease_until`, shared with Loomwright (provenance in
+[`claim-vectors/README.md`](claim-vectors/README.md)). Any implementation of this contract must
+accept every `accept` vector, reject every `reject` vector, and use `accept_re` plus the round
+trip in `rule`; here `src/claim-vectors.test.ts` enforces it against `parseLeaseUntil`. A change to
+the list goes through both repos (loomwright-orca and Loomwright), keeping the two copies
+identical; a vector one side fails is a contract bug, not a local exception.
 
 ## Live test
 

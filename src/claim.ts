@@ -28,7 +28,9 @@ export function isoSeconds(ms: number): string {
   return new Date(Math.floor(ms / 1000) * 1000).toISOString().replace(/\.\d{3}Z$/, 'Z')
 }
 
-const LEASE_UNTIL_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/
+/** Exported so the conformance test can pin it to the shared vectors' `accept_re`
+ *  (docs/claim-vectors/). */
+export const LEASE_UNTIL_RE = /^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$/
 
 /** A `lease_until` in epoch ms, or null unless it is exactly `YYYY-MM-DDTHH:MM:SSZ` naming a real
  *  UTC instant (docs/CLAIM.md). `Date.parse` is not used on its own because it also accepts a
