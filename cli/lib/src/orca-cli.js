@@ -17,7 +17,10 @@ function orcaCli(configured) {
         (0, node_child_process_1.execFile)(bin, args, { timeout: 20_000, maxBuffer: 4 * 1024 * 1024 }, (error, stdout, stderr) => {
             if (error) {
                 const wrapped = new Error(`orca ${args.slice(0, 2).join(' ')} failed: ${String(stderr || error.message).trim()}`);
-                wrapped.enoent = error.code === 'ENOENT';
+                const code = error.code;
+                wrapped.enoent = code === 'ENOENT';
+                // execFile's `code` is the exit status when the process ran and failed.
+                wrapped.exitCode = typeof code === 'number' ? code : null;
                 reject(wrapped);
             }
             else

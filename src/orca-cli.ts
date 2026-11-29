@@ -19,8 +19,12 @@ export function orcaCli(configured?: string): OrcaCli {
         if (error) {
           const wrapped = new Error(`orca ${args.slice(0, 2).join(' ')} failed: ${String(stderr || error.message).trim()}`) as Error & {
             enoent?: boolean
+            exitCode?: number | null
           }
-          wrapped.enoent = (error as { code?: unknown }).code === 'ENOENT'
+          const code = (error as { code?: unknown }).code
+          wrapped.enoent = code === 'ENOENT'
+          // execFile's `code` is the exit status when the process ran and failed.
+          wrapped.exitCode = typeof code === 'number' ? code : null
           reject(wrapped)
         } else resolve(String(stdout))
       })

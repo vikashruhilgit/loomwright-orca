@@ -36,6 +36,9 @@ export type HandoffLogEntry = {
   /** True when the claim moved and the handoff was sent. */
   ok: boolean
   refused?: string
+  /** The orchestration type the handoff was sent as: `status` when Orca refused `handoff` from a
+   *  dispatched worker (docs/HANDOFF.md §1). Absent: not sent, or logged before this field. */
+  sentAs?: 'handoff' | 'status'
   reason: string
 }
 
@@ -147,6 +150,7 @@ function validEntry(value: unknown): value is LogEntry {
       (e.head === null || (typeof e.head === 'string' && SHA_RE.test(e.head))) &&
       typeof e.ok === 'boolean' &&
       (e.refused === undefined || typeof e.refused === 'string') &&
+      (e.sentAs === undefined || e.sentAs === 'handoff' || e.sentAs === 'status') &&
       typeof e.reason === 'string'
     )
   }

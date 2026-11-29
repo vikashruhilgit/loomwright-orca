@@ -8,7 +8,7 @@ import { claimCommentBody, claimsFrom, isoSeconds, parseMarker, winner, type Git
 import { fakeGitHub, type FakeGitHub } from '../../src/fake-github'
 import type { GhRunner } from '../../src/gh'
 import { parseHandoff } from '../../src/handoff'
-import { handoffStep, MAX_ROUND, notReady, orcaSender, parseHandoffArgs, type HandoffArgs, type SendRequest } from './handoff-step-core'
+import { handoffStep, isWorkerRefusal, MAX_ROUND, notReady, orcaSender, parseHandoffArgs, type HandoffArgs, type SendOutcome, type SendRequest } from './handoff-step-core'
 import { parsePrView } from '../../src/merge'
 import { formatLogEntry, parseLog, type LogEntry } from '../../src/handoff-log'
 import { fileLogWriter, storeLogFile } from './log-writer'
@@ -61,7 +61,7 @@ function watched(gh: FakeGitHub): GitHubClient & { holders: (string | null)[] } 
   }
 }
 
-function setup(over: { view?: Record<string, unknown>; headAfter?: string; send?: (r: SendRequest) => Promise<{ ok: boolean; detail: string }> } = {}) {
+function setup(over: { view?: Record<string, unknown>; headAfter?: string; send?: (r: SendRequest) => Promise<SendOutcome> } = {}) {
   const gh = fakeGitHub()
   const github = watched(gh)
   const sent: SendRequest[] = []
@@ -115,6 +115,8 @@ test('ready: hands the claim to pr-merge with no gap, then sends the handoff bod
   assert.equal(sent.length, 1)
   assert.equal(sent[0].to, 'pr-merge')
   assert.equal(sent[0].subject, `handoff ${REPO}#7`)
+  assert.equal(sent[0].type, 'handoff')
+  assert.equal(result.sentAs, 'handoff')
   assert.deepEqual(parseHandoff(sent[0].body), { repo: REPO, pr: 7, project: 'widgets', devBot: 'widgets-dev', head: SHA, round: 1 })
 })
 
@@ -237,10 +239,94 @@ test('orcaSender: the exact orca command, and its JSON answer', async () => {
     calls.push(a)
     return JSON.stringify({ ok: true, result: {} })
   })
-  assert.deepEqual(await ok({ to: 'pr-merge', subject: 's', body: 'b' }), { ok: true, detail: 'sent to bot:pr-merge' })
+  assert.deepEqual(await ok({ to: 'pr-merge', subject: 's', body: 'b', type: 'handoff' }), { ok: true, detail: 'sent to bot:pr-merge as --type handoff' })
   assert.deepEqual(calls[0], ['orchestration', 'send', '--to', 'bot:pr-merge', '--type', 'handoff', '--subject', 's', '--body', 'b', '--json'])
+  await ok({ to: 'pr-merge', subject: 's', body: 'b', type: 'status' })
+  assert.deepEqual(calls[1].slice(4, 6), ['--type', 'status'])
   const no = orcaSender(async () => JSON.stringify({ ok: false, error: { message: 'There is no bot named pr-merge' } }))
-  assert.deepEqual(await no({ to: 'pr-merge', subject: 's', body: 'b' }), { ok: false, detail: 'There is no bot named pr-merge' })
+  assert.deepEqual(await no({ to: 'pr-merge', subject: 's', body: 'b', type: 'handoff' }), { ok: false, detail: 'There is no bot named pr-merge' })
+})
+
+/** What src/orca-cli.ts throws when orca exits non-zero: stderr in the message, the exit status. */
+function orcaFailure(stderr: string, exitCode: number | null = 1): Error {
+  return Object.assign(new Error(`orca orchestration send failed: ${stderr}`), { exitCode })
+}
+const WORKER_STDERR =
+  'error: runtime_error: Giving the job away is the call of the bot that started you, so report to it, or send --type question or --type status.'
+
+test('isWorkerRefusal: the worker message on a failed exit, case and line wraps aside; nothing else', () => {
+  assert.equal(isWorkerRefusal(WORKER_STDERR, 1), true)
+  assert.equal(isWorkerRefusal(WORKER_STDERR.toUpperCase().replace(/ /g, '\n  '), 1), true)
+  // A reworded lead still counts when it names the starting bot and offers --type status.
+  assert.equal(isWorkerRefusal('Only the bot that started you may hand work on; send --type status instead', 1), true)
+  assert.equal(isWorkerRefusal(WORKER_STDERR, 0), false)
+  assert.equal(isWorkerRefusal('There is no bot named pr-merge on this computer', 1), false)
+  assert.equal(isWorkerRefusal('send --type question or --type status', 1), false)
+})
+
+test('orcaSender: the worker refusal comes back as workerRefused; any other failure throws', async () => {
+  const worker = orcaSender(async () => {
+    throw orcaFailure(WORKER_STDERR)
+  })
+  const refused = await worker({ to: 'pr-merge', subject: 's', body: 'b', type: 'handoff' })
+  assert.equal(refused.ok, false)
+  assert.equal(refused.workerRefused, true)
+  assert.match(refused.detail, /Giving the job away/)
+  const missing = orcaSender(async () => {
+    throw orcaFailure('error: runtime_error: There is no bot named pr-merge on this computer')
+  })
+  await assert.rejects(missing({ to: 'pr-merge', subject: 's', body: 'b', type: 'handoff' }), /There is no bot named pr-merge/)
+})
+
+test('worker refusal: sent once more as --type status, same body, and the log says so', async () => {
+  const entries: LogEntry[] = []
+  const log = (e: LogEntry) => {
+    entries.push(e)
+    return { written: true as const, file: '/store/handoff-log.jsonl' }
+  }
+  const { sent, deps, claim, args, markers } = setup({
+    send: async (r) => (r.type === 'handoff' ? { ok: false, detail: WORKER_STDERR, workerRefused: true } : { ok: true, detail: 'sent to bot:pr-merge as --type status' })
+  })
+  claim('widgets-dev')
+  const result = await handoffStep(args(), { ...deps, log })
+  assert.equal(result.ok, true)
+  assert.equal(result.sentAs, 'status')
+  assert.match(result.reason, /sent as --type status/)
+  assert.equal(result.holder, 'pr-merge')
+  assert.deepEqual(markers(), ['pr-merge'])
+  assert.deepEqual(sent.map((r) => r.type), ['handoff', 'status'])
+  assert.equal(sent[1].body, sent[0].body)
+  assert.ok(sent[1].body.startsWith('loomwright-handoff v1'))
+  assert.deepEqual(entries.map((e) => e.event === 'handoff' && [e.ok, e.sentAs]), [[true, 'status']])
+  const [read] = parseLog(`${formatLogEntry(entries[0])}\n`).entries
+  assert.equal(read.event === 'handoff' && read.sentAs, 'status')
+})
+
+test('any other send failure: no status retry, the claim comes back', async () => {
+  const { sent, deps, claim, args, markers } = setup({ send: async () => ({ ok: false, detail: 'There is no bot named pr-merge on this computer' }) })
+  claim('widgets-dev')
+  const result = await handoffStep(args(), deps)
+  assert.equal(result.refused, 'send-failed')
+  assert.equal(result.restored, true)
+  assert.equal(result.sentAs, undefined)
+  assert.deepEqual(sent.map((r) => r.type), ['handoff'])
+  assert.deepEqual(markers(), ['widgets-dev'])
+})
+
+test('worker refusal, then status refused too: the claim comes back, both failures named', async () => {
+  const { github, sent, deps, claim, args, markers } = setup({
+    send: async (r) => (r.type === 'handoff' ? { ok: false, detail: WORKER_STDERR, workerRefused: true } : { ok: false, detail: 'bot is paused' })
+  })
+  claim('widgets-dev')
+  const result = await handoffStep(args(), deps)
+  assert.equal(result.ok, false)
+  assert.equal(result.refused, 'send-failed')
+  assert.equal(result.restored, true)
+  assert.equal(result.holder, 'widgets-dev')
+  assert.match(result.reason, /as handoff: .*Giving the job away.*; as status: bot is paused/)
+  assert.deepEqual(sent.map((r) => r.type), ['handoff', 'status'])
+  assert.deepEqual(markers(), ['widgets-dev'])
+  assert.ok(github.holders.every((h) => h !== null), `a moment with no holder: ${JSON.stringify(github.holders)}`)
 })
 
 test('the handoff log gets every attempt past readiness: sent, and send-failed; not-ready is not logged', async () => {

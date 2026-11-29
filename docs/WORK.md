@@ -66,7 +66,9 @@ CLIs append one JSON line each time they act to
 beside `storage.json` (the folder `merge-step` reads, [PROJECTS.md](PROJECTS.md#where-it-is-on-disk)):
 
 - `handoff-step.js`: every attempt that got past the readiness check (a claim write may have
-  happened): `{"v":1,"at":…,"event":"handoff","repo","pr","round","devBot","to","head","ok","refused"?,"reason"}`.
+  happened): `{"v":1,"at":…,"event":"handoff","repo","pr","round","devBot","to","head","ok","refused"?,"sentAs"?,"reason"}`.
+  `sentAs` (`handoff` or `status`) is the type the handoff went out as, set when it was sent:
+  `status` when Orca refused `handoff` from a dispatched worker ([HANDOFF.md](HANDOFF.md) §1).
   A `not-ready` refusal writes nothing to GitHub and is not logged.
 - `reply-step.js`: every reply it parsed, after its GitHub check:
   `{"v":1,"at":…,"event":"reply","repo","pr","round","devBot","reply","detail","verified"}`.

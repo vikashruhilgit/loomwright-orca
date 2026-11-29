@@ -40,6 +40,15 @@ steps are spelled out so another tool (Loomwright, §5) can follow the same cont
      --subject "handoff o/r#N" --body-file <file with the body below>
    ```
 
+   **A handoff is a message to `bot:pr-merge` of type `handoff` or `status` whose body is the v1
+   body below.** The type does not decide it; the body's first line does. Why `status` too: Orca
+   refuses `--type handoff` from a dispatched worker (a session another bot started, which is how
+   `/automate` and a dev bot's code workers run). The refusal reads "Giving the job away is the call
+   of the bot that started you, so report to it, or send --type question or --type status". It was
+   found live on studio-sandbox#39 and agreed with lw-dev on 2026-11-29. So a worker sends the same
+   body as `--type status`. `handoff-step` tries `handoff` first and falls back by itself (below).
+   **Loomwright parks send `status`** (§5).
+
    ```
    loomwright-handoff v1
    repo: vikashruhilgit/studio-sandbox
@@ -80,10 +89,15 @@ LOOMWRIGHT_CLAIM_HOLDER=<dev-bot> node …/handoff-step.js --repo o/r --pr N --p
    hold it; `already handed over` when pr-merge does).
 3. **Re-read the head**: still the SHA judged ready, else hand back (`refused: head-moved`).
 4. **Send** `orca orchestration send --to bot:pr-merge --type handoff --subject "handoff o/r#N"
-   --body <body> --json`. Orca refuses a bot that does not exist ("There is no bot named
-   pr-merge on this computer …", exit 1); then, or on any other refusal, handoff-step **hands the
-   claim back** (`handoverClaim` pr-merge → dev bot, the same no-gap order) and exits 1 with
-   `refused: send-failed`, `restored: true`, `holder: <dev-bot>`.
+   --body <body> --json`. If Orca refuses it as a worker send (a non-zero exit whose message
+   carries "Giving the job away is the call of the bot that started you", or, if Orca rewords
+   that, both "the bot that started you" and `--type status`: `isWorkerRefusal`), it sends **the
+   same body once more with `--type status`**. The result's `sentAs` (and the handoff log line's)
+   says which type went out. Orca refuses a bot that does not exist ("There is no bot named
+   pr-merge on this computer …", exit 1). On that, on any other refusal, or when the `status`
+   retry fails too, handoff-step **hands the claim back** (`handoverClaim` pr-merge → dev bot, the
+   same no-gap order) and exits 1 with `refused: send-failed`, `restored: true`, `holder:
+   <dev-bot>`. After a retry, the reason names both failures.
 
 At every instant one of the two holds the PR. If handing back fails too, pr-merge's marker stays
 live until its 60-minute lease ends (`restored: false`, tell the owner): never unclaimed. A crash
@@ -118,7 +132,10 @@ take is refused while the dev bot holds the PR, and releasing first opens a gap.
 
 ## 2. What pr-merge does
 
-On a handoff message (and on a parked Loomwright PR, below):
+On a handoff message, meaning any message whose body starts with `loomwright-handoff v1`, of type
+`handoff` or `status` (§1), and on a parked Loomwright PR (below). A `status` handoff is a job like
+any other. pr-merge never answers it back to the sender as if it were a status report; it replies
+to `replyRecipient`, as in every case:
 
 1. `parseHandoff` the body. Malformed: reply `waiting-owner malformed handoff: …` to the sender.
    Who it answers from here on is `replyRecipient(handoff.devBot, settings.devBot)` (merge-step
@@ -241,8 +258,9 @@ instead of merging (agreed with lw-dev, 2026-11-28; the Loomwright side is desig
 
 1. **`handover --to pr-merge`** (its claim to pr-merge, the same no-gap order as §1);
 2. **add `loomwright:parked`**;
-3. **send the handoff** to `bot:pr-merge`, `dev-bot:` the project's dev bot if Loomwright knows it,
-   else `dev-bot: none`, plus `holder:` and `reason:` lines.
+3. **send the handoff** to `bot:pr-merge` as **`--type status`** (Loomwright's drain runs as a
+   dispatched worker, so Orca refuses `--type handoff` from it, §1), with `dev-bot:` the project's
+   dev bot if Loomwright knows it, else `dev-bot: none`, plus `holder:` and `reason:` lines.
 
 **Fallback**, when the handover or the send cannot be done (no pr-merge bot, Orca not reachable):
 release its claim, then add `loomwright:parked` (release first, so a reader that sees the label
