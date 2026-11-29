@@ -4,6 +4,7 @@ import { assert, test } from 'orca/testing'
 import { claimCommentBody, isoSeconds, parseMarker } from '../../src/claim'
 import { fakeGitHub } from '../../src/fake-github'
 import type { GhRunner } from '../../src/gh'
+import { formatLogEntry, parseLog, type DecisionLogEntry, type LogEntry } from '../../src/handoff-log'
 import { mergeStep, parseArgs, type MergeStepArgs } from './merge-step-core'
 
 const REPO = 'acme/widgets'
@@ -232,4 +233,69 @@ test('the release after a merge leaves other holders alone (the marker check rea
   claim('pr-merge')
   await mergeStep(args({ apply: true }), deps)
   assert.equal(gh.comments(REPO, 7).filter((c) => parseMarker(c.body)).length, 0)
+})
+
+function logged() {
+  const entries: DecisionLogEntry[] = []
+  const log = (e: LogEntry) => {
+    entries.push(e as DecisionLogEntry)
+    return { written: true as const, file: '/store/handoff-log.jsonl' }
+  }
+  return { entries, log }
+}
+
+test('the handoff log gets each decision made with --apply: merged, and not merged with the refusal', async () => {
+  const { entries, log } = logged()
+  const ok = setup()
+  ok.claim('pr-merge')
+  const merged = await mergeStep(ok.args({ apply: true, fixRounds: 1 }), { ...ok.deps, log })
+  assert.deepEqual(merged.log, { written: true, file: '/store/handoff-log.jsonl' })
+  assert.deepEqual(entries[0], {
+    v: 1, at: '2026-11-28T12:00:00.000Z', event: 'decision', repo: REPO, pr: 7, head: SHA, decision: 'merge',
+    reason: merged.decision.reason, round: 2, holder: 'pr-merge', applied: true, mergeSha: MERGED
+  })
+  assert.equal(parseLog(`${formatLogEntry(entries[0])}\n`).entries.length, 1)
+
+  const fix = setup({ view: { mergeable: 'CONFLICTING', mergeStateStatus: 'DIRTY' } })
+  fix.claim('pr-merge')
+  await mergeStep(fix.args({ apply: true }), { ...fix.deps, log })
+  assert.deepEqual([entries[1].decision, entries[1].applied, entries[1].refused, entries[1].mergeSha], ['fix', false, 'not-merge', null])
+
+  // --apply by someone who does not hold the claim is still logged (with its refusal); no holder too.
+  const other = setup({ holder: 'widgets-dev' })
+  other.claim('pr-merge')
+  await mergeStep(other.args({ apply: true }), { ...other.deps, log })
+  assert.deepEqual([entries[2].holder, entries[2].refused], ['widgets-dev', 'not-merger'])
+  const nobody = setup({ holder: null })
+  await mergeStep(nobody.args({ apply: true }), { ...nobody.deps, log })
+  assert.deepEqual([entries[3].holder, entries[3].refused], [null, 'no-holder'])
+  // An unset-up project: no PR read, so no head.
+  const unset = setup({ project: null })
+  await mergeStep(unset.args({ apply: true }), { ...unset.deps, log })
+  assert.deepEqual([entries[4].decision, entries[4].head], ['ask-owner', null])
+  assert.equal(parseLog(entries.map((e) => formatLogEntry(e)).join('\n')).entries.length, 5)
+})
+
+test('without --apply only the live claim holder is logged; a read-only evaluation by anyone else is not', async () => {
+  const { entries, log } = logged()
+  const held = setup({ view: { statusCheckRollup: [{ __typename: 'CheckRun', name: 'ci', status: 'IN_PROGRESS', conclusion: '' }] } })
+  held.claim('pr-merge')
+  const waiting = await mergeStep(held.args(), { ...held.deps, log })
+  assert.equal(waiting.decision.decision, 'wait')
+  assert.equal(waiting.log?.written, true)
+  assert.deepEqual([entries[0].decision, entries[0].holder, entries[0].applied, entries[0].refused], ['wait', 'pr-merge', false, undefined])
+
+  const notHolder = setup({ holder: 'widgets-dev' })
+  notHolder.claim('pr-merge')
+  const r1 = await mergeStep(notHolder.args(), { ...notHolder.deps, log })
+  assert.match(r1.log?.written === false ? r1.log.note : '', /read-only evaluation by widgets-dev, who does not hold the claim/)
+  const free = setup()
+  const r2 = await mergeStep(free.args(), { ...free.deps, log })
+  assert.equal(r2.log?.written, false)
+  const anon = setup({ holder: null })
+  const r3 = await mergeStep(anon.args(), { ...anon.deps, log })
+  assert.match(r3.log?.written === false ? r3.log.note : '', /no --apply, no holder/)
+  assert.equal(entries.length, 1)
+  // No writer: no log field at all (the decision output is unchanged).
+  assert.equal((await mergeStep(free.args(), free.deps)).log, undefined)
 })

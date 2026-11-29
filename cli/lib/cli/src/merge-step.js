@@ -10,11 +10,16 @@ Object.defineProperty(exports, "__esModule", { value: true });
 // folder, docs/PROJECTS.md). `orca plugin dev request` reaches development plugins only, and
 // installed plugins have no CLI request path, so the store file is the one source that works for
 // both. `--store <file>` reads another file instead: for tests; the output names the source.
+//
+// A run with --apply, or by the PR's live claim holder, appends its decision to the handoff log
+// beside the store file (cli/src/log-writer.ts; beside the --store file when one is given), which
+// the Work panel reads. A read-only evaluation by anyone else logs nothing.
 const node_fs_1 = require("node:fs");
 const node_os_1 = require("node:os");
 const gh_1 = require("../../src/gh");
 const settings_guard_1 = require("../../src/settings-guard");
 const merge_step_core_1 = require("./merge-step-core");
+const log_writer_1 = require("./log-writer");
 function storeFile() {
     const dataDir = (0, settings_guard_1.pluginsDataDir)((0, node_os_1.platform)(), (0, node_os_1.homedir)(), process.env.APPDATA);
     let entries = [];
@@ -53,7 +58,8 @@ async function main() {
             run,
             github: (0, gh_1.ghClient)(run),
             readStore: () => (args.store ? readStore(args.store, true) : readStore(storeFile(), false)),
-            now: () => Date.now()
+            now: () => Date.now(),
+            log: (0, log_writer_1.fileLogWriter)((0, log_writer_1.storeLogFile)(args.store))
         });
         process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
         if (result.applied && !result.applied.merged && result.applied.refused !== 'not-merge')

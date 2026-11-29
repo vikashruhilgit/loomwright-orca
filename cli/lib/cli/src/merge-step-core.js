@@ -2,9 +2,12 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.parseArgs = parseArgs;
 exports.mergeStep = mergeStep;
+exports.decisionEntry = decisionEntry;
 // What `node cli/lib/cli/src/merge-step.js` does, with GitHub and the store passed in so tests can
 // fake them. Reads one PR and the project's settings, decides with src/merge.ts, and with
-// `apply` merges, only as the claim holder and only the head SHA it evaluated. docs/HANDOFF.md.
+// `apply` merges, only as the claim holder and only the head SHA it evaluated. Each evaluation run
+// with `apply`, or by the PR's live claim holder, is appended to the handoff log (docs/WORK.md);
+// a read-only evaluation by anyone else is not. docs/HANDOFF.md.
 const policy_1 = require("../../src/policy");
 const claim_1 = require("../../src/claim");
 const merge_1 = require("../../src/merge");
@@ -56,6 +59,50 @@ async function readPr(deps, repo, pr) {
     return (0, merge_1.parsePrView)(view, (0, merge_1.unresolvedFrom)(threads));
 }
 async function mergeStep(args, deps) {
+    const result = await evaluate(args, deps);
+    if (!deps.log)
+        return result;
+    const why = await logWorthy(args, deps);
+    if (why !== true)
+        return { ...result, log: { written: false, file: null, note: why } };
+    return { ...result, log: deps.log(decisionEntry(args, result, deps.now())) };
+}
+/** True when this run goes into the log: with --apply, or as the PR's live claim holder (one
+ *  claim read, only when a holder is named). Otherwise why not. */
+async function logWorthy(args, deps) {
+    if (args.apply)
+        return true;
+    if (!args.holder)
+        return 'not logged: a read-only evaluation (no --apply, no holder)';
+    try {
+        const claim = await (0, claim_1.checkClaim)({ github: deps.github, now: deps.now }, args.repo, args.pr);
+        if (claim.status === 'held' && claim.claim.holder === args.holder)
+            return true;
+        return `not logged: a read-only evaluation by ${args.holder}, who does not hold the claim`;
+    }
+    catch (error) {
+        return `not logged: the claim could not be read (${String(error.message).split('\n')[0].slice(0, 200)})`;
+    }
+}
+function decisionEntry(args, result, now) {
+    const applied = result.applied;
+    return {
+        v: 1,
+        at: new Date(now).toISOString(),
+        event: 'decision',
+        repo: args.repo,
+        pr: args.pr,
+        head: result.headSha && /^[0-9a-f]{40}$/.test(result.headSha) ? result.headSha : null,
+        decision: result.decision.decision,
+        reason: result.decision.reason,
+        round: args.fixRounds + 1,
+        holder: args.holder,
+        applied: applied?.merged === true,
+        ...(applied && !applied.merged ? { refused: applied.refused } : {}),
+        mergeSha: applied?.merged && applied.mergeSha && /^[0-9a-f]{40}$/.test(applied.mergeSha) ? applied.mergeSha : null
+    };
+}
+async function evaluate(args, deps) {
     const { repo, pr } = args;
     const store = deps.readStore();
     const settled = 'json' in store ? (0, merge_1.projectFromStore)(store.json, repo) : { ok: false, reason: `plugin store unreadable: ${store.error}` };

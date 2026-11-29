@@ -13,8 +13,8 @@ and what it answers. The pieces:
   it matches the sources with `cli/build.sh --check`):
 
 ```sh
-node <checkout>/cli/lib/cli/src/claim-step.js <check|take|renew|release|handover|unpark> --repo o/r --pr N [--to <holder>] [--lease-minutes M]
-node <checkout>/cli/lib/cli/src/merge-step.js --repo o/r --pr N [--expect-sha <sha>] [--fix-rounds N] [--apply]
+node <checkout>/cli/lib/cli/src/claim-step.js <check|take|renew|release|handover|unpark> --repo o/r --pr N [--to <holder>] [--lease-minutes M] [--store <file>]
+node <checkout>/cli/lib/cli/src/merge-step.js --repo o/r --pr N [--expect-sha <sha>] [--fix-rounds N] [--apply] [--store <file>]
 node <checkout>/cli/lib/cli/src/handoff-step.js --repo o/r --pr N --project P --dev-bot BOT [--round R]
 node <checkout>/cli/lib/cli/src/reply-step.js --body-file <file|-> --repo o/r --pr N --dev-bot BOT [--round R] [--item N] [--worktree SEL] [--checkout PATH]
 ```
@@ -210,6 +210,11 @@ PR is approved (rows 12, 14). The owner's own `ask` holds even when approved.
 
 Then it reads the merge commit back and releases the claim. Exit codes: 0 with a decision (or a
 merge), 1 when `--apply` was refused, 2 on bad arguments or a failed GitHub read.
+
+Every run with `--apply`, and every run by the PR's live claim holder, appends its decision to the
+handoff log (`event: decision`, [WORK.md](WORK.md#the-handoff-log)); a read-only run by anyone
+else does not. `claim-step take` that removed `loomwright:parked`, and `unpark`, append a
+`parked-pickup` line, so a Loomwright park shows in the Work panel once pr-merge picks it up.
 
 **The claim guard** reads `node …merge-step.js … --apply` as a write to that PR (`src/guard.ts`),
 because its `gh pr merge` runs inside node, out of the guard's sight. So on a claimed PR, only a

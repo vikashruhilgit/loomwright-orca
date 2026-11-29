@@ -1,7 +1,8 @@
 // The Work view from fixtures: bots, claims, the parked label, rounds and replies, and each warning.
 import { assert, test } from 'orca/testing'
 import { claimsFrom, type Claim } from './claim'
-import { BOTS, COMMENTS, LOG, NOW, PULLS, REPO } from './fixtures/work'
+import type { LogEntry } from './handoff-log'
+import { BOTS, COMMENTS, decisionEntry, LOG, NOW, PR_MERGE_LOG, PULLS, REPO } from './fixtures/work'
 import { buildProjectWork, claimCandidates, handoffLine, LAST_ROUND, parsePulls, sortWarnings, type ProjectInput } from './work'
 
 const pulls = parsePulls(JSON.stringify(PULLS))
@@ -98,4 +99,33 @@ test('a merged reply at the last round is not a warning; a GitHub error is kept 
   assert.equal(err.warnings.some((x) => x.kind === 'parked-unheld'), false)
   const down = buildProjectWork(input({ pulls: { error: 'GitHub could not be read: HTTP 401' } }))
   assert.deepEqual([down.prs.length, down.error], [0, 'GitHub could not be read: HTTP 401'])
+})
+
+test("pr-merge's decisions and Loomwright parks: the last decision, the pickup, and the round from the decision when no handoff", () => {
+  const w = buildProjectWork(input({ log: [...LOG, ...PR_MERGE_LOG] }))
+  const by = new Map(w.prs.map((p) => [p.pr, p]))
+  assert.equal(
+    handoffLine(by.get(44)!.handoffs, NOW),
+    'round 1 of 3 (no dev-bot handoff logged) · parked PR picked up by pr-merge (take) 20m ago · last decision pr-merge: wait: required check ci is pending 15m ago'
+  )
+  assert.equal(
+    handoffLine(by.get(42)!.handoffs, NOW),
+    'round 2 of 3 handed off 12m ago · last decision pr-merge: fix: required check failed: ci (failure) 5m ago · last reply fix-needed: required check failed: ci (failure) 45m ago'
+  )
+  // Merge decisions: applied (with the merge SHA), refused, and evaluated but not applied yet.
+  const merged = handoffLine(buildProjectWork(input({ log: [decisionEntry(44, 'merge', 'green', 1, 2, true)] })).prs.find((p) => p.pr === 44)!.handoffs, NOW)
+  assert.equal(merged, 'round 1 of 3 (no dev-bot handoff logged) · last decision pr-merge: merged ddddddd 2m ago')
+  const refused = { ...decisionEntry(44, 'merge', 'green', 1, 2), refused: 'stale-sha' } as LogEntry
+  assert.match(handoffLine(buildProjectWork(input({ log: [refused] })).prs.find((p) => p.pr === 44)!.handoffs, NOW)!, /merge, not applied \(stale-sha\)/)
+  const { refused: _r, ...evaluated } = decisionEntry(44, 'merge', 'green', 1, 2) as Extract<LogEntry, { event: 'decision' }>
+  assert.match(handoffLine(buildProjectWork(input({ log: [evaluated] })).prs.find((p) => p.pr === 44)!.handoffs, NOW)!, /merge, not applied yet/)
+  // A PR known only to merge-step's lines gets its comments read (claimCandidates' log rule).
+  assert.deepEqual(claimCandidates(pulls, (n) => [...PR_MERGE_LOG, decisionEntry(46, 'wait', 'w', 1, 1)].some((e) => e.pr === n)), [45, 44, 43, 42, 41, 46])
+})
+
+test('round at max from a decision with no handoff warns, unless that decision merged', () => {
+  const atMax = buildProjectWork(input({ log: [decisionEntry(44, 'ask-owner', '2 fix rounds already sent', 3, 2)] }))
+  assert.ok(atMax.warnings.some((x) => x.kind === 'round-max' && x.pr === 44))
+  const done = buildProjectWork(input({ log: [decisionEntry(44, 'merge', 'green', 3, 2, true)] }))
+  assert.equal(done.warnings.some((x) => x.kind === 'round-max' && x.pr === 44), false)
 })

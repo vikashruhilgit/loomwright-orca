@@ -88,8 +88,9 @@ export type GitHubClient = {
   updateComment(repo: string, commentId: number, body: string): Promise<void>
   deleteComment(repo: string, commentId: number): Promise<void>
   addLabel(repo: string, pr: number, label: string): Promise<void>
-  /** Resolves when the label is gone, including when it was never there. */
-  removeLabel(repo: string, pr: number, label: string): Promise<void>
+  /** Resolves when the label is gone, including when it was never there: true when this call
+   *  removed it, false when it was not on the PR. */
+  removeLabel(repo: string, pr: number, label: string): Promise<boolean>
 }
 
 /** A marker comment that counts: parsed, and written by someone with write access. */

@@ -1,20 +1,20 @@
 // The Work panel over a stand-in worker answering with the fixture view (src/fixtures/work.ts).
 import { assert, mockHost, mount, test } from 'orca/testing'
 import { claimsFrom, type Claim } from './claim'
-import { BOTS, COMMENTS, LOG, NOW, PULLS, REPO } from './fixtures/work'
+import { BOTS, COMMENTS, LOG, NOW, PR_MERGE_LOG, PULLS, REPO } from './fixtures/work'
 import { buildProjectWork, claimCandidates, parsePulls, sortWarnings } from './work'
 import * as panel from './work-panel'
 import type { WorkStatus } from './work-protocol'
 
-function status(bots = BOTS): WorkStatus {
+function status(bots = BOTS, log = LOG): WorkStatus {
   const pulls = parsePulls(JSON.stringify(PULLS))
   const claims = new Map<number, Claim[] | { error: string }>()
   for (const pr of claimCandidates(pulls, () => false)) claims.set(pr, claimsFrom(COMMENTS[pr] ?? []))
-  const w = buildProjectWork({ repo: REPO, devBot: 'widgets-dev', bots, pulls, claims, log: LOG, now: NOW })
+  const w = buildProjectWork({ repo: REPO, devBot: 'widgets-dev', bots, pulls, claims, log, now: NOW })
   return {
     projects: [w],
     warnings: sortWarnings(w.warnings),
-    log: { file: '/data/local.loomwright-orca/handoff-log.jsonl', entries: LOG.length, skipped: 0, missing: false },
+    log: { file: '/data/local.loomwright-orca/handoff-log.jsonl', entries: log.length, skipped: 0, missing: false },
     refreshedAt: NOW,
     refreshSeconds: 60
   }
@@ -99,4 +99,14 @@ test('nothing set up, no log yet, an unreadable bot list, and a worker error', a
   })
   assert.ok(broken.find({ type: 'Callout', text: /Could not read who is working what: .*gh timed out/ }))
   await broken.unmount()
+})
+
+test("pr-merge's decision and a Loomwright parked pickup render on their PR rows", async () => {
+  const view = await mount(panel, { host: mockHost({ requests: { 'work.status': status(BOTS, [...LOG, ...PR_MERGE_LOG]) } }) })
+  assert.ok(view.find({ text: 'round 1 of 3 (no dev-bot handoff logged) · parked PR picked up by pr-merge (take) 20m ago · last decision pr-merge: wait: required check ci is pending 15m ago' }))
+  assert.ok(view.find({ text: /^round 2 of 3 handed off 12m ago · last decision pr-merge: fix: required check failed: ci \(failure\) 5m ago · last reply fix-needed/ }))
+  assert.equal(view.find({ text: /round 2 of 3.*waiting for pr-merge/ }), null)
+  assert.ok(view.find({ text: /Handoff log: 12 entries/ }))
+  assert.deepEqual(view.errors, [])
+  await view.unmount()
 })

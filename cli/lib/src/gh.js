@@ -122,12 +122,14 @@ function ghClient(run) {
                     'DELETE',
                     `repos/${checkRepo(repo)}/issues/${pr}/labels/${encodeURIComponent(label)}`
                 ]);
+                return true;
             }
             catch (error) {
                 // 404: the label was not on the PR (or does not exist). Gone either way.
                 if (!/HTTP 404|Label does not exist|Not Found/i.test(String(error.message))) {
                     throw error;
                 }
+                return false;
             }
         }
     };

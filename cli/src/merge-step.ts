@@ -8,11 +8,16 @@
 // folder, docs/PROJECTS.md). `orca plugin dev request` reaches development plugins only, and
 // installed plugins have no CLI request path, so the store file is the one source that works for
 // both. `--store <file>` reads another file instead: for tests; the output names the source.
+//
+// A run with --apply, or by the PR's live claim holder, appends its decision to the handoff log
+// beside the store file (cli/src/log-writer.ts; beside the --store file when one is given), which
+// the Work panel reads. A read-only evaluation by anyone else logs nothing.
 import { readFileSync, readdirSync, existsSync } from 'node:fs'
 import { homedir, platform, tmpdir } from 'node:os'
 import { ghClient, ghRunner, type GhRunner } from '../../src/gh'
 import { pluginsDataDir, settingsStoreDir } from '../../src/settings-guard'
 import { mergeStep, parseArgs, type StoreRead } from './merge-step-core'
+import { fileLogWriter, storeLogFile } from './log-writer'
 
 declare const process: {
   argv: string[]
@@ -59,7 +64,8 @@ async function main(): Promise<void> {
       run,
       github: ghClient(run),
       readStore: () => (args.store ? readStore(args.store, true) : readStore(storeFile(), false)),
-      now: () => Date.now()
+      now: () => Date.now(),
+      log: fileLogWriter(storeLogFile(args.store))
     })
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
     if (result.applied && !result.applied.merged && result.applied.refused !== 'not-merge') process.exitCode = 1

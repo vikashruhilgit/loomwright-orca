@@ -14,7 +14,7 @@ function parseClaimArgs(argv, env) {
     const [op, ...rest] = argv;
     if (!exports.CLAIM_OPS.includes(op))
         throw new Error(`first argument must be one of ${exports.CLAIM_OPS.join(', ')}`);
-    const out = { op: op, repo: '', pr: 0, holder: null, to: null, leaseMinutes: exports.DEFAULT_LEASE_MINUTES };
+    const out = { op: op, repo: '', pr: 0, holder: null, to: null, leaseMinutes: exports.DEFAULT_LEASE_MINUTES, store: null };
     for (let i = 0; i < rest.length; i += 1) {
         const arg = rest[i];
         const [flag, inline] = arg.includes('=') ? [arg.slice(0, arg.indexOf('=')), arg.slice(arg.indexOf('=') + 1)] : [arg, null];
@@ -36,6 +36,8 @@ function parseClaimArgs(argv, env) {
             out.to = value();
         else if (flag === '--lease-minutes')
             out.leaseMinutes = Number(value());
+        else if (flag === '--store')
+            out.store = value();
         else
             throw new Error(`unknown argument ${arg}`);
     }
@@ -57,6 +59,7 @@ function parseClaimArgs(argv, env) {
 }
 async function claimStep(args, options) {
     const { repo, pr } = args;
+    const pickup = (via) => options.log ? { log: options.log({ v: 1, at: new Date(options.now()).toISOString(), event: 'parked-pickup', repo, pr, holder, via }) } : {};
     const leaseMs = args.leaseMinutes * 60_000;
     const holder = args.holder ?? '';
     switch (args.op) {
@@ -70,15 +73,17 @@ async function claimStep(args, options) {
                 return { ...result };
             // Whoever takes a parked PR ends the park (docs/CLAIM.md): pr-merge picking it up, or
             // Loomwright taking it back.
+            // `wasParked`: the label was on the PR and this take removed it; only then is it a pickup.
             let unparked = false;
+            let wasParked = false;
             try {
-                await options.github.removeLabel(repo, pr, claim_1.PARKED_LABEL);
+                wasParked = await options.github.removeLabel(repo, pr, claim_1.PARKED_LABEL);
                 unparked = true;
             }
             catch {
                 unparked = false;
             }
-            return { ...result, unparked };
+            return { ...result, unparked, wasParked, ...(wasParked ? pickup('take') : {}) };
         }
         case 'renew':
             return { ...(await (0, claim_1.renewClaim)(options, { repo, pr, holder, leaseMs })) };
@@ -94,7 +99,7 @@ async function claimStep(args, options) {
             if (claim.claim.holder !== holder)
                 return { ok: false, reason: 'held', heldBy: claim.claim };
             await options.github.removeLabel(repo, pr, claim_1.PARKED_LABEL);
-            return { ok: true, unparked: true, claim: claim.claim };
+            return { ok: true, unparked: true, claim: claim.claim, ...pickup('unpark') };
         }
         case 'handover':
             return { ...(await (0, claim_1.handoverClaim)(options, { repo, pr, from: holder, to: args.to, toKind: 'orca-bot', leaseMs })) };
