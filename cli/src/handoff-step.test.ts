@@ -1,6 +1,8 @@
 // handoff-step against a fake gh, the in-memory GitHub and a fake Orca send: readiness refusals,
 // the claim moving to pr-merge with no gap, the claim coming back when the send fails, and the
 // round counting.
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { assert, test } from 'orca/testing'
 import { claimCommentBody, claimsFrom, isoSeconds, parseMarker, winner, type GitHubClient } from '../../src/claim'
 import { fakeGitHub, type FakeGitHub } from '../../src/fake-github'
@@ -9,7 +11,7 @@ import { parseHandoff } from '../../src/handoff'
 import { handoffStep, MAX_ROUND, notReady, orcaSender, parseHandoffArgs, type HandoffArgs, type SendRequest } from './handoff-step-core'
 import { parsePrView } from '../../src/merge'
 import { formatLogEntry, parseLog, type LogEntry } from '../../src/handoff-log'
-import { fileLogWriter } from './log-writer'
+import { fileLogWriter, storeLogFile } from './log-writer'
 
 const REPO = 'acme/widgets'
 const SHA = 'a'.repeat(40)
@@ -281,4 +283,19 @@ test('fileLogWriter: appends one line; no store folder or a failed write is repo
     throw new Error('EACCES: permission denied')
   })(entry)
   assert.deepEqual(broken.written === false && broken.note, 'handoff log not written: EACCES: permission denied')
+})
+
+test('storeLogFile: a --store override puts the log beside that file, only when it exists', () => {
+  const dir = mkdtempSync(`${tmpdir()}/lwo-store-`)
+  try {
+    writeFileSync(`${dir}/storage.json`, '{}')
+    assert.equal(storeLogFile(`${dir}/storage.json`), `${dir}/handoff-log.jsonl`)
+    assert.equal(storeLogFile(`${dir}/missing.json`), null)
+    const entry: LogEntry = { v: 1, at: '2026-11-28T12:00:00.000Z', event: 'parked-pickup', repo: REPO, pr: 7, holder: 'pr-merge', via: 'unpark' }
+    assert.equal(fileLogWriter(storeLogFile(`${dir}/storage.json`))(entry).written, true)
+    assert.equal(fileLogWriter(storeLogFile(`${dir}/storage.json`))(entry).written, true)
+    assert.deepEqual(parseLog(readFileSync(`${dir}/handoff-log.jsonl`, 'utf8')).entries, [entry, entry])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })

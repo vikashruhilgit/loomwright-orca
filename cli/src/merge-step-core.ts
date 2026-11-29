@@ -1,11 +1,15 @@
 // What `node cli/lib/cli/src/merge-step.js` does, with GitHub and the store passed in so tests can
 // fake them. Reads one PR and the project's settings, decides with src/merge.ts, and with
-// `apply` merges, only as the claim holder and only the head SHA it evaluated. docs/HANDOFF.md.
+// `apply` merges, only as the claim holder and only the head SHA it evaluated. Each evaluation run
+// with `apply`, or by the PR's live claim holder, is appended to the handoff log (docs/WORK.md);
+// a read-only evaluation by anyone else is not. docs/HANDOFF.md.
 import { allowedMergers, mayMerge, policyOf, PR_MERGE_HOLDER } from '../../src/policy'
 import { checkClaim, releaseClaim, type GitHubClient } from '../../src/claim'
 import type { GhRunner } from '../../src/gh'
 import { decideMerge, parsePrView, projectFromStore, PR_VIEW_FIELDS, THREADS_QUERY, unresolvedFrom, type Decision } from '../../src/merge'
 import type { ProjectSettings } from '../../src/project'
+import type { DecisionLogEntry } from '../../src/handoff-log'
+import type { LogOutcome, LogWriter } from './log-writer'
 
 export type MergeStepArgs = {
   repo: string
@@ -27,6 +31,8 @@ export type MergeStepDeps = {
   github: GitHubClient
   readStore: () => StoreRead
   now: () => number
+  /** The handoff log (cli/src/log-writer.ts); absent: nothing is logged. */
+  log?: LogWriter
 }
 
 export type Applied =
@@ -41,6 +47,8 @@ export type MergeStepResult = {
   headSha: string | null
   decision: Decision
   applied?: Applied
+  /** Whether the decision went into the handoff log. */
+  log?: LogOutcome
 }
 
 export function parseArgs(argv: readonly string[], env: Record<string, string | undefined>): MergeStepArgs & { store: string | null } {
@@ -81,6 +89,47 @@ async function readPr(deps: MergeStepDeps, repo: string, pr: number) {
 }
 
 export async function mergeStep(args: MergeStepArgs, deps: MergeStepDeps): Promise<MergeStepResult> {
+  const result = await evaluate(args, deps)
+  if (!deps.log) return result
+  const why = await logWorthy(args, deps)
+  if (why !== true) return { ...result, log: { written: false, file: null, note: why } }
+  return { ...result, log: deps.log(decisionEntry(args, result, deps.now())) }
+}
+
+/** True when this run goes into the log: with --apply, or as the PR's live claim holder (one
+ *  claim read, only when a holder is named). Otherwise why not. */
+async function logWorthy(args: MergeStepArgs, deps: MergeStepDeps): Promise<true | string> {
+  if (args.apply) return true
+  if (!args.holder) return 'not logged: a read-only evaluation (no --apply, no holder)'
+  try {
+    const claim = await checkClaim({ github: deps.github, now: deps.now }, args.repo, args.pr)
+    if (claim.status === 'held' && claim.claim.holder === args.holder) return true
+    return `not logged: a read-only evaluation by ${args.holder}, who does not hold the claim`
+  } catch (error) {
+    return `not logged: the claim could not be read (${String((error as Error).message).split('\n')[0].slice(0, 200)})`
+  }
+}
+
+export function decisionEntry(args: MergeStepArgs, result: MergeStepResult, now: number): DecisionLogEntry {
+  const applied = result.applied
+  return {
+    v: 1,
+    at: new Date(now).toISOString(),
+    event: 'decision',
+    repo: args.repo,
+    pr: args.pr,
+    head: result.headSha && /^[0-9a-f]{40}$/.test(result.headSha) ? result.headSha : null,
+    decision: result.decision.decision,
+    reason: result.decision.reason,
+    round: args.fixRounds + 1,
+    holder: args.holder,
+    applied: applied?.merged === true,
+    ...(applied && !applied.merged ? { refused: applied.refused } : {}),
+    mergeSha: applied?.merged && applied.mergeSha && /^[0-9a-f]{40}$/.test(applied.mergeSha) ? applied.mergeSha : null
+  }
+}
+
+async function evaluate(args: MergeStepArgs, deps: MergeStepDeps): Promise<MergeStepResult> {
   const { repo, pr } = args
   const store = deps.readStore()
   const settled = 'json' in store ? projectFromStore(store.json, repo) : { ok: false as const, reason: `plugin store unreadable: ${store.error}` }

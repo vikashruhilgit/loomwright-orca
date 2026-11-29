@@ -4,7 +4,7 @@
 // which is one REST read. docs/WORK.md.
 import { CLAIM_LABEL, isLive, PARKED_LABEL, winner, type Claim, type ClaimKind } from './claim'
 import type { GhRunner } from './gh'
-import { handoffsOf, type LogEntry, latestByPr, type PrHandoffs } from './handoff-log'
+import { type DecisionLogEntry, handoffsOf, type LogEntry, latestByPr, type PrHandoffs } from './handoff-log'
 import { MAX_FIX_ROUNDS } from './merge'
 import { botsServing, PR_MERGE_BOT, type BotRow } from './project'
 
@@ -199,8 +199,9 @@ export function warningsOf(repo: string, prs: readonly PrWork[], prMergeExists: 
     if (p.parked && !live && p.claimRead !== 'error') {
       out.push({ kind: 'parked-unheld', repo, pr: p.pr, text: `#${p.pr} is loomwright:parked and nobody holds it: pr-merge has not picked it up` })
     }
-    const round = Math.max(p.handoffs?.lastSent?.round ?? 0, p.handoffs?.reply?.round ?? 0)
-    if (round >= LAST_ROUND && !(p.handoffs?.reply?.reply === 'merged')) {
+    const round = Math.max(p.handoffs?.round ?? 0, p.handoffs?.reply?.round ?? 0)
+    const merged = p.handoffs?.reply?.reply === 'merged' || p.handoffs?.decision?.applied === true
+    if (round >= LAST_ROUND && !merged) {
       out.push({ kind: 'round-max', repo, pr: p.pr, text: `#${p.pr} is at round ${round} of ${LAST_ROUND}: no more fix rounds, the owner decides` })
     }
     if (p.claim && !live && (p.claimedLabel || p.claim.markers > 0)) {
@@ -227,11 +228,24 @@ export function handoffLine(h: PrHandoffs | null, now: number): string | null {
   const parts: string[] = []
   const since = (iso: string) => `${ago(minutesBetween(iso, now))} ago`
   if (h.lastSent) parts.push(`round ${h.lastSent.round} of ${LAST_ROUND} handed off ${since(h.lastSent.at)}`)
+  else if (h.round !== null) parts.push(`round ${h.round} of ${LAST_ROUND} (no dev-bot handoff logged)`)
   if (h.handoff && !h.handoff.ok) parts.push(`last attempt refused (${h.handoff.refused ?? 'refused'}) ${since(h.handoff.at)}`)
+  if (h.parkedPickup) parts.push(`parked PR picked up by ${h.parkedPickup.holder} (${h.parkedPickup.via}) ${since(h.parkedPickup.at)}`)
+  if (h.decision) parts.push(`${decisionText(h.decision)} ${since(h.decision.at)}`)
   if (h.reply) {
     const what = h.reply.reply === 'merged' ? `merged ${h.reply.detail.slice(0, 7)}` : `${h.reply.reply}: ${h.reply.detail}`
     parts.push(`last reply ${what}${h.reply.verified ? '' : ' (GitHub disagreed)'} ${since(h.reply.at)}`)
   }
   if (h.awaitingReply) parts.push('waiting for pr-merge')
   return parts.join(' · ') || null
+}
+
+/** merge-step's last decision: who, what, and for a merge whether it was applied. */
+export function decisionText(d: DecisionLogEntry): string {
+  const who = d.holder ?? 'merge-step'
+  if (d.decision === 'merge') {
+    if (d.applied) return `last decision ${who}: merged${d.mergeSha ? ` ${d.mergeSha.slice(0, 7)}` : ''}`
+    return `last decision ${who}: merge${d.refused ? `, not applied (${d.refused})` : ', not applied yet'}`
+  }
+  return `last decision ${who}: ${d.decision}: ${d.reason}`
 }

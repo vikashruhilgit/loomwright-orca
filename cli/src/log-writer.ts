@@ -1,6 +1,6 @@
 // Appends one entry to the handoff log (src/handoff-log.ts) in the plugin's store folder: the
-// folder that holds storage.json (the same one merge-step reads, docs/PROJECTS.md). Only
-// handoff-step.js and reply-step.js call it. The folder is Orca's; when it does not exist (the
+// folder that holds storage.json (the same one merge-step reads, docs/PROJECTS.md). Only the bot
+// CLIs call it: handoff-step.js, reply-step.js, merge-step.js and claim-step.js. The folder is Orca's; when it does not exist (the
 // plugin never stored anything on this machine) nothing is written and the result says so,
 // rather than creating a folder Orca would not read.
 import { appendFileSync, existsSync, readdirSync } from 'node:fs'
@@ -13,8 +13,15 @@ declare const process: { env: Record<string, string | undefined> }
 export type LogOutcome = { written: true; file: string } | { written: false; file: string | null; note: string }
 export type LogWriter = (entry: LogEntry) => LogOutcome
 
-/** The log file in this machine's store folder, or null when that folder does not exist. */
-export function storeLogFile(): string | null {
+/** The log file in this machine's store folder, or null when that folder does not exist.
+ *  `storeOverride` (merge-step's and claim-step's `--store <storage.json>`, for tests) puts it
+ *  beside that file instead, and only when that file exists. */
+export function storeLogFile(storeOverride?: string | null): string | null {
+  if (storeOverride) {
+    if (!existsSync(storeOverride)) return null
+    const cut = storeOverride.replace(/\\/g, '/').lastIndexOf('/')
+    return `${cut < 0 ? '.' : storeOverride.slice(0, cut)}/${HANDOFF_LOG_FILE}`
+  }
   const dataDir = pluginsDataDir(platform(), homedir(), process.env.APPDATA)
   let entries: string[] = []
   try {

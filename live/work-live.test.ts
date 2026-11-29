@@ -3,7 +3,10 @@
 // Skipped unless LOOMWRIGHT_LIVE_WORK=1; the repo is pinned to the sandbox. It writes nothing: no
 // project is saved (the sandbox's dev bot is passed in as if set up), no claim is touched.
 //
-//   LOOMWRIGHT_LIVE_WORK=1 [LOOMWRIGHT_LIVE_DEV_BOT=<holder>] orca plugin test .
+//   LOOMWRIGHT_LIVE_WORK=1 [LOOMWRIGHT_LIVE_DEV_BOT=<holder>] [LOOMWRIGHT_LIVE_STORE=<storage.json>] orca plugin test .
+//
+// LOOMWRIGHT_LIVE_STORE reads the handoff log beside that file instead of this machine's store
+// (the log merge-step / claim-step write with `--store` it), so a live check can use a temp store.
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { homedir, platform } from 'node:os'
 import { assert, mockHost, mount, test } from 'orca/testing'
@@ -31,7 +34,8 @@ test(`live Work view of ${REPO} (read-only)`, async () => {
   const pulls = await listOpenPulls(run, REPO)
   const dataDir = pluginsDataDir(platform(), homedir(), process.env.APPDATA)
   const dir = settingsStoreDir(dataDir, existsSync(dataDir) ? readdirSync(dataDir) : [], (d) => existsSync(`${d}/storage.json`))
-  const file = `${dir}/${HANDOFF_LOG_FILE}`
+  const override = process.env.LOOMWRIGHT_LIVE_STORE
+  const file = override ? `${override.slice(0, override.lastIndexOf('/'))}/${HANDOFF_LOG_FILE}` : `${dir}/${HANDOFF_LOG_FILE}`
   const text = existsSync(file) ? readFileSync(file, 'utf8') : null
   const log = parseLog(text ?? '')
   const logged = new Set(log.entries.filter((e) => e.repo.toLowerCase() === REPO).map((e) => e.pr))

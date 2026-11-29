@@ -2,7 +2,7 @@
 
 The **Work** panel shows, for each project set up in the **Projects** panel ([PROJECTS.md](PROJECTS.md)),
 who is on it right now. It is read-only: it never takes, releases or hands over a claim, and the
-only file anything here writes is the handoff log below, written by the dev bot's CLIs.
+only file anything here writes is the handoff log below, written by the bot CLIs.
 
 ## What it shows
 
@@ -28,7 +28,13 @@ Then one card per project:
 - **Each open PR** (newest first, at most 30): link and title, *draft*; the claim as
   `holder (kind) · 12m left` or `· expired 5m ago`, or *unclaimed*; *handed to pr-merge* when
   pr-merge is the live holder; *loomwright:parked*; and from the handoff log
-  `round 2 of 3 handed off 12m ago · last reply fix-needed: … 45m ago · waiting for pr-merge`.
+  `round 2 of 3 handed off 12m ago · last decision pr-merge: fix: … 5m ago · last reply fix-needed: … 45m ago`,
+  or for a Loomwright park with no dev-bot handoff
+  `round 1 of 3 (no dev-bot handoff logged) · parked PR picked up by pr-merge (take) 20m ago · last decision pr-merge: wait: … 15m ago`.
+  The round is the last successful handoff's, else the last decision's. *waiting for pr-merge*
+  shows while a sent handoff has nothing after it that answers it: a reply, or a decision that
+  settles pr-merge's part (`fix`, `ask-owner`, `stop`, or a merge it applied; `wait` and a merge
+  not applied yet keep it with pr-merge).
   PRs with neither label and no log entry fold away under *other open PRs, no claim label*.
 
 ## Where the data comes from
@@ -50,8 +56,8 @@ the label is how tools find claims ([CLAIM.md](CLAIM.md#where-a-claim-lives)).
 Orca keeps the handoff and pr-merge's replies as orchestration messages, and
 `orca orchestration inbox` can list them, but they cannot be tied back to a PR reliably:
 pr-merge's replies are `merged <sha>` / `fix-needed <reason>` / `waiting-owner <why>` with no
-repo or PR in them, and the round is only in the handoff's body. GitHub has neither. So the dev
-bot's two CLIs append one JSON line each time they run to
+repo or PR in them, and the round is only in the handoff's body. GitHub has neither. So the bot
+CLIs append one JSON line each time they act to
 
 ```
 <Orca user data>/plugins-data/[local.]loomwright-orca/handoff-log.jsonl
@@ -64,16 +70,33 @@ beside `storage.json` (the folder `merge-step` reads, [PROJECTS.md](PROJECTS.md#
   A `not-ready` refusal writes nothing to GitHub and is not logged.
 - `reply-step.js`: every reply it parsed, after its GitHub check:
   `{"v":1,"at":…,"event":"reply","repo","pr","round","devBot","reply","detail","verified"}`.
+- `merge-step.js`: every decision it evaluated **with `--apply`, or as the PR's live claim holder**
+  (`LOOMWRIGHT_CLAIM_HOLDER` / `--holder`, checked with one claim read):
+  `{"v":1,"at":…,"event":"decision","repo","pr","head","decision","reason","round","holder","applied","refused"?,"mergeSha"}`.
+  `decision` is `merge|ask-owner|fix|wait|stop`; `round` is `--fix-rounds` + 1; `applied` is true
+  when `--apply` merged; `refused` is `applied.refused` when `--apply` did not merge (`not-merge`,
+  `no-holder`, `not-merger`, `not-holder`, `stale-sha`, `merge-failed`); `mergeSha` the merge
+  commit read back. `head` is null when the repo is not set up (the PR was not read). A read-only
+  evaluation by anyone else (no `--apply`, not the holder) writes nothing; its output's `log` says
+  why.
+- `claim-step.js`: a `take` that removed `loomwright:parked` (the label was on the PR: GitHub's
+  label DELETE answered, not 404), and every successful `unpark`, so Loomwright parks show:
+  `{"v":1,"at":…,"event":"parked-pickup","repo","pr","holder","via":"take"|"unpark"}`. A take on an
+  unparked PR, a renewal, a refused take or unpark, check, release and handover write nothing.
 
-Each CLI's JSON output has `log: {written, file | note}`. When the store folder does not exist (the
+Each CLI's JSON output has `log: {written, file | note}` when it logged or decided not to
+(merge-step), absent otherwise. `merge-step --store <file>` and `claim-step --store <file>` (tests)
+write the log beside that file instead, and only when that file exists; the live check below uses
+it with a temp store. When the store folder does not exist (the
 plugin never stored anything on this machine) nothing is written: the CLI does not create a folder
 Orca would not read. Text fields are flattened to one line and cut at 300 characters.
 
-**Who may write it.** Agents append only by running the two CLIs. The settings guard
+**Who may write it.** Agents append only by running the CLIs. The settings guard
 ([PROJECTS.md](PROJECTS.md#the-guard)) refuses any agent tool call that writes into the store folder,
 and that covers this file: `echo … >> …/handoff-log.jsonl`, `sed -i`, Write / Edit on it are
 refused (tested in `src/handoff-log.test.ts`); reading it is allowed. The CLIs' own command lines
-do not name the folder, so the guard lets them run. Nothing rewrites or deletes a line.
+do not name the folder, so the guard lets them run; a `--store` that points into the real store
+folder names it, and is refused like any other write there. Nothing rewrites or deletes a line.
 
 Limits, stated plainly:
 
@@ -81,10 +104,16 @@ Limits, stated plainly:
   GitHub agreed), and the panel marks a reply GitHub disagreed with. A bot could run reply-step
   with a made-up body; the line would say so only through `verified`. The guard is an accident
   guard, not a sandbox (the same limit as the settings guard).
-- Only the dev bot's side is logged. pr-merge's own decisions are not, and when pr-merge answers
-  the owner instead of a dev bot (no dev bot known), no reply line is written.
-- A handoff done by hand (Loomwright's park, §5, or a bare `orca orchestration send`) is not in the
-  log: the panel then shows the claim (*handed to pr-merge*) and the label, without a round.
+- pr-merge's decisions are logged only as merge-step runs them. Its replies themselves are not:
+  when pr-merge answers the owner instead of a dev bot (no dev bot known), there is no reply line,
+  only its decision line. A decision pr-merge reaches without running merge-step (a malformed
+  handoff, the dev bot still holding the claim, §2 step 1-2) is not logged.
+- A handoff done by hand (Loomwright's park, §5, or a bare `orca orchestration send`) has no
+  handoff line. A Loomwright park appears once pr-merge picks it up through `claim-step take` or
+  `unpark` (a `parked-pickup` line) and evaluates it (a `decision` line, which gives the round);
+  before that the panel shows the claim (*handed to pr-merge*) and the label, without a round.
+- The round in a decision line is what pr-merge passed as `--fix-rounds` (+1); a pr-merge that
+  leaves the flag out logs round 1.
 - The reader reads the last 512 KB (about 1500 entries); the file is never trimmed.
 
 ## Refresh
@@ -102,7 +131,11 @@ every 60 s, and on **Refresh**. The worker answers repeat requests from a 30 s c
 the exact format `src/claim.ts` writes, a log with three rounds), `src/work.test.ts` (the view and
 every warning), `src/handoff-log.test.ts` (the format, the reader, the guard), `src/work-worker.test.ts`
 (what is read and what is not, the cache, no storage writes), `src/work-panel.test.tsx`, and the
-log lines in `cli/src/handoff-step.test.ts` and `cli/src/reply-step.test.ts`.
+log lines in `cli/src/handoff-step.test.ts` (and the `--store` log location), `cli/src/reply-step.test.ts`,
+`cli/src/merge-step.test.ts` (logged with `--apply` or as the holder, every refusal, not logged
+otherwise) and `cli/src/claim-step.test.ts` (parked pickups by take and unpark, nothing else). The
+fixture `PR_MERGE_LOG` (a Loomwright park picked up and evaluated, a decision after a handoff)
+drives the row text in `src/work.test.ts` and `src/work-panel.test.tsx`.
 
 ## Verified live
 
@@ -126,3 +159,18 @@ test dev bot `lwo-test-dev` (a holder id only; no bot created, no project saved)
   the bot list and the log (3 entries); no project is set up on this machine, so no card. Unloaded
   after. `orca plugin shot` was not taken: the live-panel shot opens the panel in the owner's
   sidebar, and `--scenario` refuses while Orca's window is on screen.
+
+2026-11-29, decision and parked-pickup lines, `vikashruhilgit/studio-sandbox` PR #38 (throwaway,
+closed and its branch deleted after), with a temp store only (`--store`, a scratch `storage.json`
+with the sandbox set up, rule `ask`; the real store and settings were not touched):
+
+- `loomwright:parked` added; `claim-step take` as `pr-merge` with `--store`: `wasParked: true`,
+  label removed, a `parked-pickup` line (`via: take`) in the temp log.
+- `merge-step --holder lwo-test-other` (not the holder): `not logged: a read-only evaluation by
+  lwo-test-other, who does not hold the claim`. `merge-step` as `pr-merge` (the holder): `ask-owner`
+  (*merge rule is ask*), a `decision` line with the real head, round 1, `applied: false`. Nothing merged.
+- `LOOMWRIGHT_LIVE_WORK=1 LOOMWRIGHT_LIVE_STORE=<temp storage.json> orca plugin test .`: the row
+  `pr-merge (orca-bot) · 30m left` and `round 1 of 3 (no dev-bot handoff logged) · parked PR picked
+  up by pr-merge (take) 1m ago · last decision pr-merge: ask-owner: merge rule is ask: the owner
+  approves every merge 1m ago`; *Handoff log: 2 entries* (the temp file).
+- Claim released, PR closed, branch deleted, temp store removed.

@@ -82,7 +82,7 @@ export function fakeGitHub(start = Date.parse('2026-11-28T12:00:00Z')): FakeGitH
     },
     async removeLabel(repo, pr, label) {
       fake.calls.push(`label- ${repo}#${pr}`)
-      labelStore.get(key(repo, pr))?.delete(label)
+      return labelStore.get(key(repo, pr))?.delete(label) ?? false
     }
   }
   return fake

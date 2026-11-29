@@ -102,3 +102,29 @@ export const LOG: LogEntry[] = [
 ]
 
 export const LOG_TEXT = `${LOG.map((e) => JSON.stringify(e)).join('\n')}\n`
+
+/** pr-merge's side and a Loomwright park: #44 (no dev-bot handoff) picked up by pr-merge with a
+ *  take, then evaluated (wait); #42 evaluated after its round-2 handoff (fix). Shaped exactly as
+ *  claim-step.js and merge-step.js write them. */
+export const DECISION_SHA = 'd'.repeat(40)
+const decision = (pr: number, kind: 'merge' | 'ask-owner' | 'fix' | 'wait' | 'stop', reason: string, round: number, minutesAgo: number, applied = false): LogEntry => ({
+  v: 1,
+  at: at(minutesAgo),
+  event: 'decision',
+  repo: REPO,
+  pr,
+  head: SHA,
+  decision: kind,
+  reason,
+  round,
+  holder: 'pr-merge',
+  applied,
+  ...(kind === 'merge' && applied ? {} : { refused: 'not-merge' as const }),
+  mergeSha: applied ? DECISION_SHA : null
+})
+export const PR_MERGE_LOG: LogEntry[] = [
+  { v: 1, at: at(20), event: 'parked-pickup', repo: REPO, pr: 44, holder: 'pr-merge', via: 'take' },
+  decision(44, 'wait', 'required check ci is pending', 1, 15),
+  decision(42, 'fix', 'required check failed: ci (failure)', 2, 5)
+]
+export const decisionEntry = decision

@@ -13,17 +13,27 @@ import {
   takeClaim,
   type ClaimOptions
 } from '../../src/claim'
+import type { LogOutcome, LogWriter } from './log-writer'
 
 export const CLAIM_OPS = ['check', 'take', 'renew', 'release', 'handover', 'unpark'] as const
 export type ClaimOp = (typeof CLAIM_OPS)[number]
-export type ClaimArgs = { op: ClaimOp; repo: string; pr: number; holder: string | null; to: string | null; leaseMinutes: number }
+export type ClaimArgs = {
+  op: ClaimOp
+  repo: string
+  pr: number
+  holder: string | null
+  to: string | null
+  leaseMinutes: number
+  /** `--store <storage.json>`: the handoff log goes beside this file instead (tests). */
+  store: string | null
+}
 
 export const DEFAULT_LEASE_MINUTES = 30
 
 export function parseClaimArgs(argv: readonly string[], env: Record<string, string | undefined>): ClaimArgs {
   const [op, ...rest] = argv
   if (!(CLAIM_OPS as readonly string[]).includes(op)) throw new Error(`first argument must be one of ${CLAIM_OPS.join(', ')}`)
-  const out: ClaimArgs = { op: op as ClaimOp, repo: '', pr: 0, holder: null, to: null, leaseMinutes: DEFAULT_LEASE_MINUTES }
+  const out: ClaimArgs = { op: op as ClaimOp, repo: '', pr: 0, holder: null, to: null, leaseMinutes: DEFAULT_LEASE_MINUTES, store: null }
   for (let i = 0; i < rest.length; i += 1) {
     const arg = rest[i]
     const [flag, inline] = arg.includes('=') ? [arg.slice(0, arg.indexOf('=')), arg.slice(arg.indexOf('=') + 1)] : [arg, null]
@@ -38,6 +48,7 @@ export function parseClaimArgs(argv: readonly string[], env: Record<string, stri
     else if (flag === '--holder') out.holder = value()
     else if (flag === '--to') out.to = value()
     else if (flag === '--lease-minutes') out.leaseMinutes = Number(value())
+    else if (flag === '--store') out.store = value()
     else throw new Error(`unknown argument ${arg}`)
   }
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(out.repo)) throw new Error('--repo owner/name is required')
@@ -53,8 +64,13 @@ export function parseClaimArgs(argv: readonly string[], env: Record<string, stri
   return out
 }
 
-export async function claimStep(args: ClaimArgs, options: ClaimOptions): Promise<{ ok: boolean; [key: string]: unknown }> {
+export async function claimStep(
+  args: ClaimArgs,
+  options: ClaimOptions & { log?: LogWriter }
+): Promise<{ ok: boolean; [key: string]: unknown }> {
   const { repo, pr } = args
+  const pickup = (via: 'take' | 'unpark'): { log?: LogOutcome } =>
+    options.log ? { log: options.log({ v: 1, at: new Date(options.now()).toISOString(), event: 'parked-pickup', repo, pr, holder, via }) } : {}
   const leaseMs = args.leaseMinutes * 60_000
   const holder = args.holder ?? ''
   switch (args.op) {
@@ -67,14 +83,16 @@ export async function claimStep(args: ClaimArgs, options: ClaimOptions): Promise
       if (!result.ok) return { ...result }
       // Whoever takes a parked PR ends the park (docs/CLAIM.md): pr-merge picking it up, or
       // Loomwright taking it back.
+      // `wasParked`: the label was on the PR and this take removed it; only then is it a pickup.
       let unparked = false
+      let wasParked = false
       try {
-        await options.github.removeLabel(repo, pr, PARKED_LABEL)
+        wasParked = await options.github.removeLabel(repo, pr, PARKED_LABEL)
         unparked = true
       } catch {
         unparked = false
       }
-      return { ...result, unparked }
+      return { ...result, unparked, wasParked, ...(wasParked ? pickup('take') : {}) }
     }
     case 'renew':
       return { ...(await renewClaim(options, { repo, pr, holder, leaseMs })) }
@@ -88,7 +106,7 @@ export async function claimStep(args: ClaimArgs, options: ClaimOptions): Promise
       if (claim.status !== 'held') return { ok: false, reason: 'not-held' }
       if (claim.claim.holder !== holder) return { ok: false, reason: 'held', heldBy: claim.claim }
       await options.github.removeLabel(repo, pr, PARKED_LABEL)
-      return { ok: true, unparked: true, claim: claim.claim }
+      return { ok: true, unparked: true, claim: claim.claim, ...pickup('unpark') }
     }
     case 'handover':
       return { ...(await handoverClaim(options, { repo, pr, from: holder, to: args.to!, toKind: 'orca-bot', leaseMs })) }
