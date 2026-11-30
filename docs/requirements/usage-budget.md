@@ -759,8 +759,15 @@ missing (read-only check).
 
 ## Open questions
 
-None open after D1-D12. Two verification steps remain and are written as ACs, not questions:
-D1's below-threshold reading (S2) and S13's key-over-login check.
+None open after D1-D12. One verification step remains, written as an AC: S13's key-over-login check.
+
+**D1, verified 2026-11-30 17:11Z** (after the weekly reset at 17:00Z): the probe's
+`rate_limit_event` still reports the window below the 75% warning threshold, as
+`unifiedWindows.seven_day.utilization: 0` with `status: "allowed"` and the new `resetsAt`
+(1796662800, Mon 07 Dec 17:00Z); the top-level `utilization` is absent then, so the parser reads the
+`unifiedWindows` form. Kept as `src/fixtures/budget/probe-live-2026-11-30-after-reset.jsonl`; the
+no-window error and fail-open stay for an event without the window. Above the threshold (16:37Z,
+weekly 83%) both forms were present (`probe-live-2026-11-30-above.jsonl`).
 
 ## Touches (expected, for the build)
 

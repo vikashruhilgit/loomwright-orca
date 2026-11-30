@@ -43,7 +43,7 @@ pauses new unattended agent work at the cap, and the `budget` CLI planners ask b
 | `src/work.ts`, `src/work-worker.ts`, `src/work-panel.tsx` | "Work": per set-up project, the dev bot and pr-merge, each open PR's claim (holder, kind, lease left, handed to pr-merge, parked) and its handoff round / last reply, warnings first. Read-only. [docs/WORK.md](docs/WORK.md). |
 | `src/handoff-log.ts` | The append-only handoff log the bot CLIs write to the plugin's store (`handoff-step` and `reply-step`; `merge-step` decisions made with `--apply` or as the claim holder; `claim-step` parked pickups), and its reader. Pure. |
 | `src/budget.ts`, `src/budget-history.ts` | The daily usage budget: the one decision (cache + settings + clock → allow / pause / warn / allow-stale), budget days at the weekly reset's time, flat and adaptive caps, the suggested credit cap, settings bounds and mirror; the usage history, attribution and estimates. Pure. [docs/BUDGET.md](docs/BUDGET.md). |
-| `src/budget-probe.ts`, `src/budget-worker.ts`, `src/budget-protocol.ts` | The budget's probe (stream-json → reading, baseline rules; pure), the worker's probe timer, locked atomic cache writes, the settings mirror and `budget.status`. [docs/BUDGET.md](docs/BUDGET.md#the-probe). |
+| `src/budget-probe.ts`, `src/budget-worker.ts`, `src/budget-protocol.ts` | The budget's probe (stream-json → reading, baseline rules; pure), the worker's probe timer, locked atomic cache writes, the settings mirror and `budget.status`, `budget.import {accept}`. [docs/BUDGET.md](docs/BUDGET.md#the-probe). |
 | `src/merge.ts` | The merge decision table for the `pr-merge` bot: PR state + project settings → merge / ask-owner / fix / wait / stop. Pure. |
 | `src/handoff.ts` | The dev bot → `pr-merge` handoff body and the replies (`merged`, `fix-needed`, `waiting-owner`). Pure. |
 | `cli/` | `merge-step.js` (decide, and `--apply` to merge as the claim holder), `claim-step.js` (take / renew / release / handover / unpark for bots), `handoff-step.js` (the dev bot hands a ready PR to pr-merge) and `reply-step.js` (pr-merge's reply → the close-out steps), compiled to `cli/lib/`. [docs/HANDOFF.md](docs/HANDOFF.md). `budget.js` (fit / estimate / status / record / plan): [docs/BUDGET.md](docs/BUDGET.md). |
@@ -62,6 +62,35 @@ Settings: `holderId` (default `orca-bot@<hostname>`), `leaseMinutes` (30), `refr
 `budgetEnabled`, `budgetDailyPercent`, `budgetWeeklyFloorPercent`, `budgetTimezone`,
 `budgetProbeMinutes`, `budgetStaleMinutes`, `budgetCreditDailyUsd`, `budgetBotCreditDailyUsd`
 ([docs/BUDGET.md](docs/BUDGET.md#settings)).
+
+## Removing the temporary usage-budget scripts
+
+The shipped budget replaces `~/.local/share/usage-budget/`. The plugin never deletes that folder
+or edits the automations that use it; the owner (or Tony) does, from a plain terminal:
+
+1. Wait until the plugin's own probe has a fresh reading and the Work panel's budget strip has
+   shown for a full budget day (`budget status` exits 0 or 10, not 20).
+2. Remove `--precheck …/usage-ok.sh` from each automation that has it, and disable, then delete, the
+   temporary probe automations. The Work panel lists them with the exact command ("Temporary scripts
+   still in use"), matched by name: Orca's automation list does not return prechecks, so check each
+   with `orca automations show <id>` first. On this Mac on 2026-11-30 (`orca automations list --json`):
+   - `Hourly sweep: answer bots' questions`: precheck `bash ~/.local/share/usage-budget/usage-ok.sh`
+     → `orca automations edit <id> --precheck ""`;
+   - `Usage budget watchdog (15%/day)`: runs `usage-probe.sh` in its precheck → `orca automations
+     edit <id> --disabled`, a day later `orca automations remove <id>`;
+   - `Usage budget resume (22:35 IST, after budget-day start)` and `Check usage probe after weekly
+     reset`: the temporary version's helpers → disable, then remove;
+   - `sys-keeper-watch` is named in D8 but its precheck is `~/.config/sys-keeper/check.sh`, not the
+     temporary scripts: leave it. PR #1060's automation was not in the list.
+3. Remove any `UserPromptSubmit` entry that calls the temporary scripts from `~/.claude/settings.json`
+   (none on this Mac on 2026-11-30: its only prompt hook is Orca's own).
+4. Delete `~/.local/share/usage-budget/` (or `touch ~/.local/share/usage-budget/DISABLED` first and
+   wait a day). Until then both probes may run, and the panel warns "temporary usage-budget probe
+   still scheduled (double probe cost)".
+
+Nothing in the plugin deletes that folder or edits those automations.
+
+Details: [docs/BUDGET.md](docs/BUDGET.md#migration-from-the-temporary-scripts-s8).
 
 ## Develop
 

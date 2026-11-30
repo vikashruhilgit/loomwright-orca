@@ -127,3 +127,12 @@ test('S2 / Validation 3: the real probe output (2026-11-30 16:37Z, weekly 83%, a
   const outcome = parseProbeOutput(fixture('probe-live-2026-11-30-above.jsonl'))
   assert.deepEqual(outcome, { ok: true, utilization: 0.83, resetsAt: RESET, costUsd: 0.006754150000000001 })
 })
+
+test('D1 (verified 2026-11-30 17:11Z, after the weekly reset): seven_day is reported below the 75% threshold, as utilization 0 in unifiedWindows', () => {
+  const outcome = parseProbeOutput(fixture('probe-live-2026-11-30-after-reset.jsonl'))
+  assert.deepEqual(outcome, { ok: true, utilization: 0, resetsAt: Date.parse('2026-12-07T17:00:00Z'), costUsd: 0.00668775 })
+  // The week rolled: the probe re-baselines to 0 and the decision reads today as 0.
+  const before = nextState(null, ok(0.83), at('2026-11-30T16:38:00Z'), TZ)
+  const after = nextState(before, outcome, at('2026-11-30T17:11:00Z'), TZ)
+  assert.deepEqual([after.utilization, after.dayStart?.utilization, after.dayStart?.why], [0, 0, 'weekly reset passed'])
+})

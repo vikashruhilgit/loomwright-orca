@@ -5,6 +5,7 @@ import { BOTS, COMMENTS, LOG, NOW, PR_MERGE_LOG, PULLS, REPO } from './fixtures/
 import { buildProjectWork, claimCandidates, parsePulls, sortWarnings } from './work'
 import * as panel from './work-panel'
 import type { WorkStatus } from './work-protocol'
+import { budgetCache, budgetStatus } from './fixtures/budget-status'
 
 function status(bots = BOTS, log = LOG): WorkStatus {
   const pulls = parsePulls(JSON.stringify(PULLS))
@@ -24,6 +25,7 @@ test('warnings first, then the project: bots, each PR with its claim, badges, ro
   let forced = 0
   const h = mockHost({
     requests: {
+      'budget.status': () => budgetStatus(budgetCache(0.8, 0.768)),
       'work.status': (input) => {
         if (input?.force) forced++
         return status()

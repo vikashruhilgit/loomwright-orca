@@ -6,6 +6,11 @@ only file anything here writes is the handoff log below, written by the bot CLIs
 
 ## What it shows
 
+At the top, the daily usage budget's strip: today's share of the weekly limit, both caps and which
+enforces, the week, the budget day, reading age, the probe's cost, the suggested credit cap, and
+the budget's warnings (paused, stale) first, then its setup notes and today's queued plan lines.
+[BUDGET.md](BUDGET.md#the-work-panel).
+
 Warnings first, across all projects, most urgent first:
 
 1. **handed off, no pr-merge bot**: pr-merge holds the PR's claim (or the handoff log has a sent
