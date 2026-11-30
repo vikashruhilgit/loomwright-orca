@@ -19,6 +19,10 @@ Per-project merge settings (merge rule, method, checks, dev bot) are set up in t
 panel and kept in the plugin's own storage, which agents may read but not change:
 [docs/PROJECTS.md](docs/PROJECTS.md).
 
+Planned, not built yet: a daily usage budget (a share of the weekly subscription limit per day, and
+an optional credit cap) that pauses new agent work at the cap:
+[docs/requirements/usage-budget.md](docs/requirements/usage-budget.md).
+
 | File | What it does |
 | --- | --- |
 | `src/claim.ts` | Marker parse/serialize, lease expiry, take / renew / release / check, race resolution. No Orca or Node imports. |
