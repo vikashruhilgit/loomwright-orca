@@ -252,6 +252,11 @@ test('compiled hook: the installed store beats a stale local. one; the env overr
     assert.equal(both.decision, 'deny')
     assert.match(both.reason, /each hold storage\.json .*Not guessing/)
     assert.equal(t.run(bashTool('ls /')).decision, 'allow') // anything that is not a PR write still runs
+
+    // No store at all: nothing is set up here, so no project policy applies and nothing is refused.
+    rmSync(`${other}/storage.json`)
+    rmSync(`${t.store}/storage.json`)
+    assert.equal(t.run(merge, dev).decision, 'allow')
   } finally {
     t.done()
   }

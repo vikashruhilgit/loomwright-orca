@@ -117,8 +117,9 @@ protected file is refused as that file.
 the live store with `src/store-path.ts`: `LOOMWRIGHT_GUARD_STORE` first (explicit beats
 discovered; agents are refused setting or unsetting it, so it stays an owner and test tool), then
 the installed plugin's folder from `<Orca data>/plugins/plugins.lock.json`, then the single
-`[<source>.]loomwright-orca` folder holding `storage.json`, else it fails. On failure (ambiguous,
-or no store) a PR write is refused with the resolver's message and everything else runs; the
+`[<source>.]loomwright-orca` folder holding `storage.json`, else it fails. When it is ambiguous a PR
+write is refused with the resolver's message and everything else runs; with no store at all no
+project policy applies (nothing is set up); the
 settings-file protection above does not depend on the resolution. The order, the evidence for the
 installed folder name and the limits are in [PROJECTS.md](PROJECTS.md#which-folder).
 

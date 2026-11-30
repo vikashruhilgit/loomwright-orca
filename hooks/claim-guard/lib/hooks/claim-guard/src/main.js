@@ -86,9 +86,11 @@ function realDeps(env) {
     const store = fileCache(env.LOOMWRIGHT_CLAIM_CACHE_DIR || `${(0, node_os_1.tmpdir)()}/loomwright-claim-guard`);
     const holder = (env.LOOMWRIGHT_CLAIM_HOLDER ?? '').trim();
     const home = (0, node_os_1.homedir)();
-    // The store (src/store-path.ts). Unresolvable: a PR write needs project policy, so projects()
-    // throws and main() refuses that write with the resolver's message; anything else runs, and the
-    // settings guard still protects every [<source>.]loomwright-orca folder by pattern.
+    // The store (src/store-path.ts). None at all: nothing is set up on this machine, so no project
+    // policy applies. Ambiguous: a PR write needs project policy and which policy is live is
+    // unknown, so projects() throws and main() refuses that write with the resolver's message;
+    // anything else runs. Either way the settings guard still protects every
+    // [<source>.]loomwright-orca folder by pattern.
     const pluginStore = (0, store_path_1.resolveStoreOnDisk)(env, home);
     const storeDir = pluginStore.ok ? pluginStore.dir : null;
     let userSettings = '';
@@ -102,9 +104,11 @@ function realDeps(env) {
     const guardDirs = [...new Set([...(own ? [own] : []), ...(0, settings_guard_1.installedGuardDirs)(userSettings)])];
     return {
         projects: () => {
-            if (!pluginStore.ok)
-                throw new Error(`Loomwright store: ${pluginStore.message}`);
-            return (0, policy_1.policiesFromStore)(readJson(pluginStore.file));
+            if (pluginStore.ok)
+                return (0, policy_1.policiesFromStore)(readJson(pluginStore.file));
+            if (pluginStore.how === 'none')
+                return [];
+            throw new Error(`Loomwright store: ${pluginStore.message}`);
         },
         approvals: storeDir ? (0, approvals_fs_1.fsApprovalStore)((0, approvals_fs_1.approvalsDir)(storeDir)) : null,
         paths: (0, settings_guard_1.guardPaths)({ platform: (0, node_os_1.platform)(), home, appData: env.APPDATA, guardDirs, storeDir }),

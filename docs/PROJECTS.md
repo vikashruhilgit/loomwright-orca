@@ -62,8 +62,9 @@ reply-step) and the claim-guard hook all resolve the store with one function,
 4. **Otherwise it fails, never guesses:** two installs, two candidate folders with no install, or an
    unreadable lock file is ambiguous; no candidate at all is "no store". merge-step reports
    `plugin store unreadable: <why>`; the handoff log is not written and the CLI's `log.note` says
-   why; the hook refuses a PR write (it needs project policy) with the message and lets everything
-   else run; the Projects panel shows the message; the Work panel shows it as the log's error.
+   why; the hook refuses a PR write when the store is ambiguous (it needs project policy) with the
+   message and lets everything else run, and with no store at all applies no project policy
+   (nothing is set up), as before; the Projects panel shows the message; the Work panel shows it as the log's error.
 
 | Install recorded | `local.` store | Env | Result |
 | --- | --- | --- | --- |

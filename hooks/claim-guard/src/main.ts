@@ -90,9 +90,11 @@ function realDeps(env: Record<string, string | undefined>): HookDeps {
   const store = fileCache(env.LOOMWRIGHT_CLAIM_CACHE_DIR || `${tmpdir()}/loomwright-claim-guard`)
   const holder = (env.LOOMWRIGHT_CLAIM_HOLDER ?? '').trim()
   const home = homedir()
-  // The store (src/store-path.ts). Unresolvable: a PR write needs project policy, so projects()
-  // throws and main() refuses that write with the resolver's message; anything else runs, and the
-  // settings guard still protects every [<source>.]loomwright-orca folder by pattern.
+  // The store (src/store-path.ts). None at all: nothing is set up on this machine, so no project
+  // policy applies. Ambiguous: a PR write needs project policy and which policy is live is
+  // unknown, so projects() throws and main() refuses that write with the resolver's message;
+  // anything else runs. Either way the settings guard still protects every
+  // [<source>.]loomwright-orca folder by pattern.
   const pluginStore = resolveStoreOnDisk(env, home)
   const storeDir = pluginStore.ok ? pluginStore.dir : null
   let userSettings = ''
@@ -105,8 +107,9 @@ function realDeps(env: Record<string, string | undefined>): HookDeps {
   const guardDirs = [...new Set([...(own ? [own] : []), ...installedGuardDirs(userSettings)])]
   return {
     projects: () => {
-      if (!pluginStore.ok) throw new Error(`Loomwright store: ${pluginStore.message}`)
-      return policiesFromStore(readJson(pluginStore.file))
+      if (pluginStore.ok) return policiesFromStore(readJson(pluginStore.file))
+      if (pluginStore.how === 'none') return []
+      throw new Error(`Loomwright store: ${pluginStore.message}`)
     },
     approvals: storeDir ? fsApprovalStore(approvalsDir(storeDir)) : null,
     paths: guardPaths({ platform: platform(), home, appData: env.APPDATA, guardDirs, storeDir }),
