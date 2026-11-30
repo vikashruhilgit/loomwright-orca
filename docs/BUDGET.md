@@ -13,12 +13,12 @@ What is built so far:
 | --- | --- |
 | The decision (`src/budget.ts`), history and estimates (`src/budget-history.ts`), the `budget` CLI, the settings | built (this doc) |
 | Budget days at the weekly reset's time (D10), flat and adaptive caps (D11), the suggested credit cap (D12) | built (this doc) |
-| The probe on the plugin worker's timer, the cache, the settings mirror, fail-open warnings | next PR |
+| The probe on the plugin worker's timer, the cache, the settings mirror, `budget.status`, fail-open warnings | built (this doc) |
 | Enforcement (Claude Code `UserPromptSubmit` / `PreToolUse`, Orca `agent.launch.before` / `agent.prompt.before`) | later PR |
 | The Work panel strip, start-what-fits plan lines in the panel, migration from `~/.local/share/usage-budget` | later PR |
 
-Until the probe ships, nothing writes `usage-budget.json`, so every answer below is `unknown` /
-`allow-stale` (fail open).
+Nothing enforces yet: the decision is computed and shown (`budget status`, `budget.status`), and
+planners can ask `budget fit`, but no hook refuses anything until enforcement ships.
 
 ## Terms
 
@@ -75,11 +75,55 @@ reset time, local midnight, computed by bisection on the local date (DST-proof, 
 where DST skips 00:00). An unknown zone falls back to the Mac's with a warning; the decision never
 runs with an invalid zone.
 
+## The probe
+
+The plugin worker reads the weekly utilization on its own timer (D7), every `budgetProbeMinutes`
+(default 15), and once at start when the cache has no reading younger than that. The probe never
+runs from a hook, a prompt, a request or the CLI; a test checks no other module calls it.
+
+- **The call:** `claude -p 'Reply with the single word: ok' --model haiku --output-format
+  stream-json --verbose --max-turns 1 --no-session-persistence`, 90 s timeout, from the temp
+  folder, `claude` found on PATH then `~/.local/bin`, `~/.claude/local`, `/opt/homebrew/bin`,
+  `/usr/local/bin`. It runs **attended**: `LOOMWRIGHT_UNATTENDED` is removed from its environment
+  and `LOOMWRIGHT_BUDGET=off` is set, so the budget can never pause its own probe.
+- **The reading:** the last `rate_limit_event`'s `seven_day` window, from
+  `rate_limit_info.unifiedWindows.seven_day` or a `rate_limit_info` with `rateLimitType:
+  "seven_day"` (the real event carries both). `resetsAt` comes as epoch seconds. The result line's
+  `total_cost_usd` adds to `probeCost` (per local date, with a count), about $0.007 a probe, so
+  ~96 × $0.007 ≈ $0.67 notional a day at 15 min.
+- **No window (D1):** an event without `seven_day` utilization sets
+  `error: "no seven_day utilization (below warning threshold?)"`. The last reading is kept and,
+  once stale, every gate fails open with that warning.
+- **Baseline rules:** (1) no previous baseline: the current `u`; (2) a probe after the previous
+  `resetsAt`: 0, a new week; (3) a new budget day (the baseline was taken before today's budget day
+  began, D10): the current `u`; with no `resetsAt`, a new local date instead, and a changed zone
+  keeps the baseline until midnight in the new zone; (4) `u` below the baseline (an early reset): 0.
+- **Failures:** a call that fails, times out or has no window keeps the last good reading, sets
+  `ok: false` and `error`, and does not move `lastGoodAt`, so repeated failures turn stale and
+  fail open. The timer keeps running.
+- **Writes:** `usage-budget.json` is read and rewritten under `<store>/usage-budget.lock`
+  (created exclusively; a lock older than two timeouts is taken over), and written atomically
+  (a temp file in the same folder, then rename). Two workers on one store (an installed and a
+  dev load) cannot interleave: the second skips its probe.
+- **Readings:** the last 48 h of good readings stay in the cache (`readings`) for attribution.
+
+`budget.status` (a worker request, read-only) answers the decision for `kind: 'status'` from the
+cache and Orca's **live** settings (a changed cap applies at once, no probe needed), with
+`probedAt`, `error`, `probeCost`, the worker's last probe attempt, a store error when the store is
+ambiguous or absent, and the warnings (fail-open first, then settings clamps and a mirror that
+could not be written). It never probes.
+
+**Verified live (2026-11-30 16:37Z):** one probe with the call above returned
+`seven_day` utilization 0.83, `resetsAt` 1796058000 (17:00Z), cost $0.0068; the event (ids
+removed) is `src/fixtures/budget/probe-live-2026-11-30-above.jsonl`. D1 (is the window reported
+below 75%?) is checked after that reset and recorded in the requirement.
+
 ## Settings
 
 Global plugin settings (Orca → Settings → Plugins → Loomwright). The worker mirrors the effective
-values into `<plugin store>/usage-budget-settings.json` for the hook and the CLI, which cannot
-call Orca's settings API; a missing or unreadable mirror means the defaults, with a warning.
+values into `<plugin store>/usage-budget-settings.json` on start and on every settings change, for
+the hook and the CLI, which cannot call Orca's settings API; a missing or unreadable mirror means
+the defaults, with a warning. The mirror is written atomically and re-validated when read.
 
 | Key | Type | Default | Bounds | Meaning |
 | --- | --- | --- | --- | --- |

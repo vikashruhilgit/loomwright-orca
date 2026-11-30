@@ -4,7 +4,7 @@ declare module 'node:child_process' {
   export function execFile(
     file: string,
     args: readonly string[],
-    options: { cwd?: string; timeout?: number; maxBuffer?: number },
+    options: { cwd?: string; timeout?: number; maxBuffer?: number; env?: Record<string, string | undefined> },
     callback: (error: (Error & { code?: unknown }) | null, stdout: string, stderr: string) => void
   ): unknown
 }
@@ -25,4 +25,11 @@ declare module 'node:fs' {
   export function unlinkSync(path: string): void
   export function mkdirSync(path: string, options?: { recursive?: boolean; mode?: number }): unknown
   export function realpathSync(path: string): string
+}
+// The budget worker (src/budget-worker.ts): atomic cache writes and its probe lock.
+declare module 'node:fs' {
+  export function writeFileSync(path: string, data: string, options?: { mode?: number; flag?: string }): void
+}
+declare module 'node:os' {
+  export function tmpdir(): string
 }

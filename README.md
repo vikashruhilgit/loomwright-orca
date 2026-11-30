@@ -43,6 +43,7 @@ pauses new unattended agent work at the cap, and the `budget` CLI planners ask b
 | `src/work.ts`, `src/work-worker.ts`, `src/work-panel.tsx` | "Work": per set-up project, the dev bot and pr-merge, each open PR's claim (holder, kind, lease left, handed to pr-merge, parked) and its handoff round / last reply, warnings first. Read-only. [docs/WORK.md](docs/WORK.md). |
 | `src/handoff-log.ts` | The append-only handoff log the bot CLIs write to the plugin's store (`handoff-step` and `reply-step`; `merge-step` decisions made with `--apply` or as the claim holder; `claim-step` parked pickups), and its reader. Pure. |
 | `src/budget.ts`, `src/budget-history.ts` | The daily usage budget: the one decision (cache + settings + clock → allow / pause / warn / allow-stale), budget days at the weekly reset's time, flat and adaptive caps, the suggested credit cap, settings bounds and mirror; the usage history, attribution and estimates. Pure. [docs/BUDGET.md](docs/BUDGET.md). |
+| `src/budget-probe.ts`, `src/budget-worker.ts`, `src/budget-protocol.ts` | The budget's probe (stream-json → reading, baseline rules; pure), the worker's probe timer, locked atomic cache writes, the settings mirror and `budget.status`. [docs/BUDGET.md](docs/BUDGET.md#the-probe). |
 | `src/merge.ts` | The merge decision table for the `pr-merge` bot: PR state + project settings → merge / ask-owner / fix / wait / stop. Pure. |
 | `src/handoff.ts` | The dev bot → `pr-merge` handoff body and the replies (`merged`, `fix-needed`, `waiting-owner`). Pure. |
 | `cli/` | `merge-step.js` (decide, and `--apply` to merge as the claim holder), `claim-step.js` (take / renew / release / handover / unpark for bots), `handoff-step.js` (the dev bot hands a ready PR to pr-merge) and `reply-step.js` (pr-merge's reply → the close-out steps), compiled to `cli/lib/`. [docs/HANDOFF.md](docs/HANDOFF.md). `budget.js` (fit / estimate / status / record / plan): [docs/BUDGET.md](docs/BUDGET.md). |
@@ -53,7 +54,8 @@ Requests (also callable as `orca plugin dev request . <name> --data '<json>'`):
 `claim.take {repo, pr, holder?, kind?, leaseMinutes?}`, `claim.renew {repo, pr, holder?, leaseMinutes?}`,
 `claim.release {repo, pr, holder?}`, `claim.check {repo, pr}`, `claim.list {repo?}`, `claim.context`,
 `project.list`, `project.get {repo}`, `project.probe {repo, baseBranch?}`, `project.save {repo, baseBranch, mergeRule, …}`,
-`project.remove {repo}`, `project.approvePush {repo, branch?, minutes?}`, `project.bots`, `runs.status {force?}`, `work.status {force?}`.
+`project.remove {repo}`, `project.approvePush {repo, branch?, minutes?}`, `project.bots`, `runs.status {force?}`, `work.status {force?}`,
+`budget.status`.
 
 Settings: `holderId` (default `orca-bot@<hostname>`), `leaseMinutes` (30), `refreshSeconds` (60),
 `ghPath` (gh on PATH, then Homebrew's), `statusRefreshSeconds` (60, at least 30); the budget's

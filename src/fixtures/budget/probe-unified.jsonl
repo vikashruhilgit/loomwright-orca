@@ -1,0 +1,4 @@
+{"type":"system","subtype":"init","model":"claude-haiku-4-5","session_id":"00000000-0000-0000-0000-000000000001"}
+{"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","unifiedWindows":{"five_hour":{"utilization":0.12,"resetsAt":1796040000},"seven_day":{"utilization":0.81,"resetsAt":1796058000}},"overageStatus":"rejected"}}
+{"type":"assistant","message":{"id":"msg_x","model":"claude-haiku-4-5","content":[{"type":"text","text":"ok"}],"usage":{"input_tokens":9,"output_tokens":4}}}
+{"type":"result","subtype":"success","is_error":false,"total_cost_usd":0.00712,"num_turns":1}

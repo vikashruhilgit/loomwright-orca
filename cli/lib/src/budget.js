@@ -260,7 +260,12 @@ function parseBudgetState(text) {
                 readings.push({ at, u: value });
         }
     }
+    const pc = r.probeCost;
+    const probeCost = pc && typeof pc === 'object' && str(pc.date) && num(pc.usd) !== null && num(pc.probes) !== null
+        ? { date: String(pc.date), usd: num(pc.usd), probes: num(pc.probes) }
+        : undefined;
     return {
+        ...(probeCost ? { probeCost } : {}),
         v: 1,
         probedAt: str(r.probedAt),
         ok: r.ok === true,
