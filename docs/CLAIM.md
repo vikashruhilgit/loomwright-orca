@@ -100,6 +100,10 @@ never two holders: post `to`'s marker (`from`'s, older, still wins), re-read (`f
 hold it and `to`'s marker must be the next live one, else delete it and refuse `lost-race`),
 delete `from`'s markers, re-read (`to` now holds it). Not the holder → refuse (`not-held` /
 `held`). Used for the dev bot → `pr-merge` handoff and back ([HANDOFF.md](HANDOFF.md)).
+In `claim-step.js`, a handover **to `pr-merge`** first asks whether pr-merge accepts PR handoffs
+(the owner's switch, [HANDOFF.md](HANDOFF.md#receiver-readiness)); when it does not, it refuses
+`not-accepting` before any GitHub call (exit 11; exit 20 when that cannot be read), and the caller
+keeps its claim. Handovers to anyone else are not checked.
 
 **release(holder)** — delete every marker comment of yours. If no other live marker remains,
 remove the label (a 404 means it was already gone).

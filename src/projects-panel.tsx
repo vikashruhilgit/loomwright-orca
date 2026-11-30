@@ -28,7 +28,8 @@ import {
 } from 'orca'
 import { allowedMergers } from './policy'
 import { nextStepGuide, type AskVia, type MergeMethod, type MergeRule, type NextStep, type RepoProbe } from './project'
-import type { BotList, ProjectList } from './protocol'
+import type { BotList, ProjectList, ReceiverList } from './protocol'
+import { CHECKED_RECEIVERS, RECEIVERS_LABEL } from './receivers'
 
 type Tone = 'success' | 'warning' | 'danger' | 'neutral'
 
@@ -57,6 +58,10 @@ const mergersInput = atom('')
 const askBeforePush = atom(false)
 const approveBranch = atom('')
 const saved = atom<{ notes: string[]; next: NextStep[]; repo: string } | null>(null)
+// Handoff receivers (src/receivers.ts).
+const receivers = atom<ReceiverList | null>(null)
+const receiverInput = atom('')
+const receiverError = atom<string | null>(null)
 
 const TYPED = '__typed__'
 const NONE = '__none__'
@@ -206,9 +211,30 @@ async function approvePush(repo: string): Promise<void> {
   }
 }
 
+async function refreshReceivers(): Promise<void> {
+  try {
+    set(receivers, await plugin.request('receivers.list', undefined, { timeoutMs: 30_000 }))
+    set(receiverError, null)
+  } catch (error) {
+    set(receiverError, `Could not read the receivers: ${errorText(error)}`)
+  }
+}
+
+async function switchReceiver(bot: string, accepting: boolean): Promise<void> {
+  try {
+    set(receivers, await plugin.request('receivers.set', { bot, accepting }, { timeoutMs: 30_000 }))
+    set(receiverError, null)
+    if (accepting) set(receiverInput, '')
+  } catch (error) {
+    set(receiverError, `Could not switch ${bot} ${accepting ? 'on' : 'off'}: ${errorText(error)}`)
+  }
+}
+
 export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(plugin.on('project.changed', () => void refresh()))
+  ctx.subscriptions.push(plugin.on('receivers.changed', () => void refreshReceivers()))
   void refresh()
+  void refreshReceivers()
   void refreshBots()
   void plugin
     .request('claim.context')
@@ -350,6 +376,49 @@ function SetUpForm() {
   )
 }
 
+/** The owner's switch for each handoff receiver. pr-merge is always shown, off by default; other
+ *  bot names are added by name. */
+function ReceiversCard() {
+  const list = read(receivers)
+  const error = read(receiverError)
+  const on = list?.receivers ?? []
+  const names = [...new Set([...CHECKED_RECEIVERS, ...on.map((r) => r.bot)])]
+  return (
+    <Card
+      title={RECEIVERS_LABEL}
+      description="A dev bot or Loomwright hands a finished PR's claim only to a bot switched on here. While a bot is off, every handover to it is refused and the sender keeps the claim. Switch pr-merge on once its owner has lifted its gate."
+    >
+      <Stack gap="sm">
+        {names.map((bot) => {
+          const entry = on.find((r) => r.bot === bot)
+          return (
+            <Stack key={bot} gap="xs">
+              <Switch label={`${bot} accepts PR handoffs`} checked={!!entry} disabled={!list} onChange={(v) => void switchReceiver(bot, v)} />
+              <Text size="sm" muted>
+                {entry ? `On since ${entry.since}` : 'Off: handovers to it are refused'}
+              </Text>
+            </Stack>
+          )
+        })}
+        <Row gap="sm" align="end">
+          <Input label="Another bot that accepts PR handoffs" placeholder="bot name" value={read(receiverInput)} onChange={(v) => set(receiverInput, v)} />
+          <Button onPress={() => void switchReceiver(read(receiverInput).trim(), true)} disabled={!read(receiverInput).trim()}>
+            Switch on
+          </Button>
+        </Row>
+        {error ? <Callout tone="danger">{error}</Callout> : null}
+        {list?.mirrorError ? (
+          <Callout tone="warning">{`The bots cannot see this list (${list.mirrorError}), so every handover is refused.`}</Callout>
+        ) : null}
+        {list?.problems.length ? <Callout tone="warning">{list.problems.join('; ')}</Callout> : null}
+        <Text muted size="xs">
+          {`The bots read it from ${list?.mirror ?? 'handoff-receivers.json in the plugin store'}. Agents are refused writes there.`}
+        </Text>
+      </Stack>
+    </Card>
+  )
+}
+
 function NextCard() {
   const done = read(saved)
   if (!done) return null
@@ -458,6 +527,8 @@ export default function Panel() {
           </Text>
         )}
       </Stack>
+      <Separator />
+      <ReceiversCard />
       <Separator />
       <SetUpForm />
       {note ? <Callout tone={note.tone}>{note.text}</Callout> : null}

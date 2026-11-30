@@ -88,6 +88,7 @@ import { nodeBudgetDeps } from '../cli/src/budget-fs'
 import { listOpenPulls } from './work'
 import { hostChildEnv, loginName } from './child-env'
 import { registerWork, type WorkDeps } from './work-worker'
+import { registerReceivers, type ReceiversDeps } from './receivers-worker'
 
 /** What the worker reaches outside Orca; tests pass a fake. */
 export type Backend = {
@@ -119,6 +120,8 @@ export type WorkerDeps = {
   /** The daily usage budget: probe timer, settings mirror, `budget.status` (src/budget-worker.ts);
    *  absent: not registered. */
   budget?: BudgetDeps
+  /** The handoff receivers list and its mirror (src/receivers-worker.ts); absent: not registered. */
+  receivers?: ReceiversDeps
   /** What the settings guard protects (src/settings-guard.ts); absent: the patterns only. */
   guardPaths?: () => GuardPaths
   /** Push approvals (src/policy.ts): where they are consumed, and how the panel's button writes
@@ -740,6 +743,7 @@ export function activateWith(orca: OrcaWorkerApi, deps: WorkerDeps): () => void 
 
   if (deps.runs) registerRuns(orca, deps.runs)
   if (deps.work) registerWork(orca, deps.work)
+  if (deps.receivers) registerReceivers(orca, deps.receivers)
 
   // --- Start -----------------------------------------------------------------------------------
 
@@ -880,6 +884,16 @@ export default function activate(orca: OrcaWorkerApi): void {
     work: realWorkDeps(),
     // Never the real store under `orca plugin check` (src/budget-worker.ts isPluginHarness).
     budget: isPluginHarness(process.env) ? harnessBudgetDeps() : realBudgetDeps(),
+    receivers: {
+      // Never the real store under `orca plugin check`: the mirror is then not written.
+      storeDir: isPluginHarness(process.env)
+        ? () => {
+            throw new Error('orca plugin check: the worker runs on a mock host, so no store is written')
+          }
+        : realStoreDir,
+      writeAtomic: (path, text) => nodeBudgetFs().writeAtomic(path, text),
+      now: () => Date.now()
+    },
     storeDir: realStoreDir,
     guardPaths: realGuardPaths,
     approvals: {

@@ -15,6 +15,13 @@ const PROTECTION = {
 
 export default defineCheck({
   'no project set up': {},
+  // The owner switched pr-merge on (docs/HANDOFF.md "Receiver readiness"). Under check the worker
+  // writes no mirror, so the panel also warns that the bots cannot see the list.
+  'pr-merge accepts PR handoffs': {
+    storage: {
+      'handoff:acceptingReceivers': { receivers: [{ bot: 'pr-merge', since: '2026-12-01T10:00:00.000Z' }] }
+    }
+  },
   'one project set up': {
     storage: {
       'project:vikashruhilgit/loomwright': {

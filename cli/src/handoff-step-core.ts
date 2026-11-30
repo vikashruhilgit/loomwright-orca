@@ -2,6 +2,8 @@
 // can fake them: the dev bot's side of the handoff (docs/HANDOFF.md §1). In order:
 //
 //  1. ready?   the PR is open, not a draft, has no conflict, and every check it reports passed;
+//     receiver? the merge bot accepts PR handoffs (src/receivers.ts; unknown counts as no). If not,
+//              refused `not-accepting` before any claim write: the dev bot keeps the claim;
 //  2. claim    handoverClaim dev bot → pr-merge (posts pr-merge's marker, then deletes the dev
 //              bot's: no gap, never two holders);
 //  3. head     the head is still the SHA read in 1 (else hand the claim back);
@@ -18,6 +20,7 @@ import type { GhRunner } from '../../src/gh'
 import { formatHandoff, NO_DEV_BOT, type Handoff } from '../../src/handoff'
 import { MAX_FIX_ROUNDS, parsePrView, PR_VIEW_FIELDS, type PrState } from '../../src/merge'
 import { PR_MERGE_BOT } from '../../src/project'
+import { receiverStatus, type MirrorRead, type ReceiverStatus } from '../../src/receivers'
 import type { LogOutcome, LogWriter } from './log-writer'
 
 /** The highest round a dev bot hands off: pr-merge sends at most MAX_FIX_ROUNDS fixes back, so
@@ -71,9 +74,12 @@ export type HandoffDeps = {
   now: () => number
   /** Appends the outcome to the handoff log the Work panel reads (cli/src/log-writer.ts). */
   log?: LogWriter
+  /** Reads the handoff receivers mirror (cli/src/receiver-read.ts). Absent: every handoff is
+   *  refused `not-accepting` (fail closed). */
+  receivers?: () => MirrorRead
 }
 
-export type Refusal = 'not-ready' | 'claim' | 'head-moved' | 'send-failed'
+export type Refusal = 'not-ready' | 'not-accepting' | 'claim' | 'head-moved' | 'send-failed'
 
 export type HandoffResult = {
   ok: boolean
@@ -93,6 +99,8 @@ export type HandoffResult = {
   sentAs?: SendType
   /** Whether the handoff log got this attempt (absent: not logged, e.g. refused not-ready). */
   log?: LogOutcome
+  /** The receiver check's answer, when it refused the handoff. */
+  receiver?: ReceiverStatus
 }
 
 export function parseHandoffArgs(argv: readonly string[], env: Record<string, string | undefined>): HandoffArgs {
@@ -212,6 +220,22 @@ async function runHandoff(args: HandoffArgs, deps: HandoffDeps): Promise<Handoff
   const view = parsePrView(JSON.parse(await deps.run(['pr', 'view', String(pr), '-R', repo, '--json', PR_VIEW_FIELDS])) as unknown, 0)
   const why = notReady(view, args.allowNoChecks)
   if (why) return { ...base, ok: false, head: view.headSha, holder: await holderNow(deps, repo, pr), refused: 'not-ready', reason: why }
+
+  // 1b. The receiver must be accepting handoffs, asked before any claim write: a claim handed to
+  //     a merge bot that is not taking work sits there with nobody acting on it (loomwright#1065).
+  //     Unknown (no mirror) counts as not accepting. Like a failed send, the dev bot keeps the claim.
+  const answer = receiverStatus(args.to, deps.receivers ? deps.receivers() : { text: null, why: 'no receivers reader' })
+  if (answer.exit !== 0) {
+    return {
+      ...base,
+      ok: false,
+      head: view.headSha,
+      holder: await holderNow(deps, repo, pr),
+      refused: 'not-accepting',
+      receiver: answer.status,
+      reason: `${answer.status.reason}. Nothing was handed over: ${args.devBot} keeps the claim; tell the owner the PR is ready and waiting for ${args.to}`
+    }
+  }
 
   // The body is built before any write, so a bad field can never strand a handed-over claim.
   const handoff: Handoff = { repo, pr, project: args.project, devBot: args.devBot, head: view.headSha, round }

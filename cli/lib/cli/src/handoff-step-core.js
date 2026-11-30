@@ -10,6 +10,8 @@ exports.orcaSender = orcaSender;
 // can fake them: the dev bot's side of the handoff (docs/HANDOFF.md §1). In order:
 //
 //  1. ready?   the PR is open, not a draft, has no conflict, and every check it reports passed;
+//     receiver? the merge bot accepts PR handoffs (src/receivers.ts; unknown counts as no). If not,
+//              refused `not-accepting` before any claim write: the dev bot keeps the claim;
 //  2. claim    handoverClaim dev bot → pr-merge (posts pr-merge's marker, then deletes the dev
 //              bot's: no gap, never two holders);
 //  3. head     the head is still the SHA read in 1 (else hand the claim back);
@@ -25,6 +27,7 @@ const claim_1 = require("../../src/claim");
 const handoff_1 = require("../../src/handoff");
 const merge_1 = require("../../src/merge");
 const project_1 = require("../../src/project");
+const receivers_1 = require("../../src/receivers");
 /** The highest round a dev bot hands off: pr-merge sends at most MAX_FIX_ROUNDS fixes back, so
  *  round MAX_FIX_ROUNDS + 1 is the last handoff; after that the owner decides. */
 exports.MAX_ROUND = merge_1.MAX_FIX_ROUNDS + 1;
@@ -182,6 +185,21 @@ async function runHandoff(args, deps) {
     const why = notReady(view, args.allowNoChecks);
     if (why)
         return { ...base, ok: false, head: view.headSha, holder: await holderNow(deps, repo, pr), refused: 'not-ready', reason: why };
+    // 1b. The receiver must be accepting handoffs, asked before any claim write: a claim handed to
+    //     a merge bot that is not taking work sits there with nobody acting on it (loomwright#1065).
+    //     Unknown (no mirror) counts as not accepting. Like a failed send, the dev bot keeps the claim.
+    const answer = (0, receivers_1.receiverStatus)(args.to, deps.receivers ? deps.receivers() : { text: null, why: 'no receivers reader' });
+    if (answer.exit !== 0) {
+        return {
+            ...base,
+            ok: false,
+            head: view.headSha,
+            holder: await holderNow(deps, repo, pr),
+            refused: 'not-accepting',
+            receiver: answer.status,
+            reason: `${answer.status.reason}. Nothing was handed over: ${args.devBot} keeps the claim; tell the owner the PR is ready and waiting for ${args.to}`
+        };
+    }
     // The body is built before any write, so a bad field can never strand a handed-over claim.
     const handoff = { repo, pr, project: args.project, devBot: args.devBot, head: view.headSha, round };
     const body = (0, handoff_1.formatHandoff)(handoff);

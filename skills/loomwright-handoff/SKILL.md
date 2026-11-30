@@ -37,13 +37,16 @@ handoff with `orca orchestration send --to bot:pr-merge --type handoff`. Running
 worker, Orca refuses that type ("Giving the job away is the call of the bot that started you …"),
 so it sends the same body once more as `--type status` (`sentAs` in the result says which went
 out); pr-merge takes either. If the send fails otherwise (no `pr-merge` bot yet, Orca refused it,
-or the `status` retry failed too), it hands the claim back to you and exits 1.
+or the `status` retry failed too), it hands the claim back to you and exits 1. Before any of that,
+it asks whether `pr-merge` accepts PR handoffs (the owner's switch in the Projects panel); when it
+does not, nothing is handed over and you keep the claim.
 
 | Result | Do |
 | --- | --- |
 | `"ok": true` | Stop writing to the PR. Comment on your item: `handed to pr-merge at <head>`. Wait for its reply. |
 | `refused: not-ready` | Fix what `reason` says (checks still running: wait for them), then run it again. |
 | `refused: claim` | `reason` says who holds it. `not-held`: take the claim (step 1) and retry. Someone else: tell the owner. |
+| `refused: not-accepting` | pr-merge is not taking handoffs yet (the owner has not switched it on, or the switch cannot be read). Nothing moved: the claim is still yours. Tell the owner on your item that the PR is ready and waiting for pr-merge, quoting `reason`; hand off again once they say it is on. Do not merge it yourself. |
 | `refused: send-failed` | The claim is yours again (`holder`). Tell the owner on your item, quoting `reason`. Do not merge it yourself. |
 | `refused: head-moved` | The claim is yours again. Look at what landed on the branch, then hand off again. |
 | `restored: false` | The claim could not come back: tell the owner, quoting `reason`. |
