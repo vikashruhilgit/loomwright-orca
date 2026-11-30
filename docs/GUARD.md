@@ -260,6 +260,8 @@ through `pr-merge` (rule 1), and nothing pushes to its `main` (rule 2a). Also no
 
 For one tool call (hook and worker alike):
 
+0. the daily usage budget: an unattended session's command that starts new work, over the cap
+   ([BUDGET.md](BUDGET.md#enforcement); fails open, needs no GitHub call);
 1. settings files (any tool);
 2. project policy: merge (rule 1), base branch (rule 2a), from the store, with no GitHub call;
 3. claims (rule 2b, [CLAIM.md](CLAIM.md)). The hook reads them from GitHub and fails closed;
@@ -286,6 +288,11 @@ The first refusal wins, and its reason says which rule refused and what to do in
 - **Infrastructure fails open** (from [the hook README](../hooks/claim-guard/README.md)): if node or
   the checkout is gone, Claude Code runs the command. The Orca worker's hooks fail open when the
   worker is down.
+- **Fail closed vs fail open, side by side.** A PR write whose claims cannot be read is refused
+  (rule 2b fails **closed**: a wrong write to someone's PR is hard to undo). The daily usage
+  budget ([BUDGET.md](BUDGET.md)) fails **open** on purpose: with no fresh reading (no cache, an
+  unreadable one, a broken probe, Orca closed) every budget gate allows and warns, so a broken probe
+  never stops all work, and never hides that the cap is off.
 - **Not covered:** `gh repo sync`, MCP tools that write to GitHub, `~/.claude.json`, and pushes or
   merges from other tools than Bash and terminal text.
 - **GitHub lag:** after a claim is released, GitHub's comment list served the deleted marker for

@@ -12,5 +12,5 @@
     "newLine": "lf",
     "skipLibCheck": true
   },
-  "files": ["src/main.ts", "src/settings-cli.ts", "../../src/node-shim.d.ts", "src/node-shim.d.ts"]
+  "files": ["src/main.ts", "src/settings-cli.ts", "src/budget-prompt.ts", "../../src/node-shim.d.ts", "src/node-shim.d.ts"]
 }

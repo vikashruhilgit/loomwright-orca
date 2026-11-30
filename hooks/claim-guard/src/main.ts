@@ -11,6 +11,9 @@
 //   LOOMWRIGHT_CLAIM_GH             path to gh (default: gh on PATH, then Homebrew's)
 //   LOOMWRIGHT_GUARD_STORE          the plugin store file to read project policies from (owner and
 //                                   tests; default: src/store-path.ts's resolution)
+//   LOOMWRIGHT_UNATTENDED, LOOMWRIGHT_RUN_ID, LOOMWRIGHT_BUDGET
+//                                   the daily usage budget: an unattended session's command that
+//                                   starts new work is refused over the cap (docs/BUDGET.md)
 import { appendFileSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir, platform, tmpdir } from 'node:os'
 import { approvalsDir, fsApprovalStore } from '../../../src/approvals-fs'
@@ -20,6 +23,8 @@ import { findWrites } from '../../../src/guard'
 import { policiesFromStore } from '../../../src/policy'
 import { guardPaths, installedGuardDirs } from '../../../src/settings-guard'
 import { resolveStoreOnDisk } from '../../../src/store-path'
+import { toolGate } from '../../../src/budget-gate'
+import { readBudget } from './budget-io'
 import { cached, denyOutput, evaluate, parseOwners, type CacheStore, type HookDeps, type HookPayload } from './core'
 
 declare const process: {
@@ -154,13 +159,30 @@ function realDeps(env: Record<string, string | undefined>): HookDeps {
 
 async function main(): Promise<void> {
   const env = process.env
-  if ((env.LOOMWRIGHT_CLAIM_GUARD ?? '').toLowerCase() === 'off') return
   let payload: HookPayload
   try {
     payload = JSON.parse(readFileSync(0, 'utf8')) as HookPayload
   } catch {
     return // Not a PreToolUse payload this hook understands: nothing to guard.
   }
+  // The daily usage budget first: an unattended session starting new work over the cap. Pure text
+  // unless the command starts work; then two file reads (the cache, the settings mirror). Any
+  // error lets the call through (the budget fails open).
+  const command = (payload.tool_input as { command?: unknown } | undefined)?.command
+  if (payload.tool_name === 'Bash' && typeof command === 'string') {
+    let budget: { deny: string } | null = null
+    try {
+      budget = toolGate({ env, command, read: () => readBudget(env, homedir()) })
+    } catch {
+      budget = null
+    }
+    if (budget) {
+      process.stdout.write(`${denyOutput(budget.deny)}\n`)
+      return
+    }
+  }
+  // The claim guard's own switch (the budget has LOOMWRIGHT_BUDGET).
+  if ((env.LOOMWRIGHT_CLAIM_GUARD ?? '').toLowerCase() === 'off') return
   let result: Awaited<ReturnType<typeof evaluate>>
   try {
     result = await evaluate(payload, realDeps(env))
