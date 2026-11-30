@@ -3,7 +3,7 @@
 import { readFileSync } from 'node:fs'
 import { assert, test } from 'orca/testing'
 import { decide, DEFAULT_BUDGET_SETTINGS, type BudgetState } from './budget'
-import { NO_WINDOW_ERROR, nextState, parseProbeOutput, READINGS_KEEP_MS, type ProbeOutcome } from './budget-probe'
+import { AUTH_HINT, NO_WINDOW_ERROR, nextState, parseProbeOutput, READINGS_KEEP_MS, type ProbeOutcome } from './budget-probe'
 
 declare const process: { cwd(): string }
 
@@ -135,4 +135,30 @@ test('D1 (verified 2026-11-30 17:11Z, after the weekly reset): seven_day is repo
   const before = nextState(null, ok(0.83), at('2026-11-30T16:38:00Z'), TZ)
   const after = nextState(before, outcome, at('2026-11-30T17:11:00Z'), TZ)
   assert.deepEqual([after.utilization, after.dayStart?.utilization, after.dayStart?.why], [0, 0, 'weekly reset passed'])
+})
+
+test('D1 (verified 2026-11-30 17:2xZ, after the weekly reset): the top-level rate_limit_info has no utilization, unifiedWindows.seven_day does (0.01)', () => {
+  const text = fixture('probe-live-2026-11-30-post-reset-unified-only.jsonl')
+  const event = JSON.parse(text.split('\n')[0]) as { rate_limit_info: Record<string, unknown> }
+  assert.equal(event.rate_limit_info.rateLimitType, 'seven_day')
+  assert.equal('utilization' in event.rate_limit_info, false)
+  assert.deepEqual(parseProbeOutput(text), { ok: true, utilization: 0.01, resetsAt: Date.parse('2026-12-07T17:00:00Z'), costUsd: 0.006251970000000001 })
+})
+
+test('D1: either shape alone gives the reading; a unified seven_day without utilization falls back to the top-level one', () => {
+  const line = (info: Record<string, unknown>) => `${JSON.stringify({ type: 'rate_limit_event', rate_limit_info: info })}\n`
+  const reset = 1796662800
+  assert.equal((parseProbeOutput(line({ rateLimitType: 'seven_day', utilization: 0.4, resetsAt: reset, unifiedWindows: { seven_day: { resetsAt: reset } } })) as { utilization: number }).utilization, 0.4)
+  assert.equal((parseProbeOutput(line({ rateLimitType: 'five_hour', utilization: 0.9, unifiedWindows: { seven_day: { utilization: 0.2, resetsAt: reset } } })) as { utilization: number }).utilization, 0.2)
+  assert.deepEqual(parseProbeOutput(line({ rateLimitType: 'five_hour', utilization: 0.9 })), { ok: false, error: NO_WINDOW_ERROR, costUsd: null })
+})
+
+test('S2: a stream with no rate_limit_event reports its error result, a missing login as an auth error with a hint', () => {
+  const outcome = parseProbeOutput(fixture('probe-live-2026-11-30-not-logged-in.jsonl'))
+  assert.deepEqual(outcome, { ok: false, error: `auth error: Not logged in · Please run /login (${AUTH_HINT})`, costUsd: 0 })
+  assert.deepEqual(parseProbeOutput('{"type":"result","is_error":true,"subtype":"error_during_execution","result":"overloaded"}'), {
+    ok: false,
+    error: 'result error_during_execution (error): overloaded',
+    costUsd: null
+  })
 })

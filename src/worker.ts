@@ -86,6 +86,7 @@ import { harnessBudgetDeps, isPluginHarness, nodeBudgetFs, PROBE_ARGS, probeFail
 import { runBudget } from '../cli/src/budget-core'
 import { nodeBudgetDeps } from '../cli/src/budget-fs'
 import { listOpenPulls } from './work'
+import { hostChildEnv, loginName } from './child-env'
 import { registerWork, type WorkDeps } from './work-worker'
 
 /** What the worker reaches outside Orca; tests pass a fake. */
@@ -858,7 +859,7 @@ function realBudgetDeps(): BudgetDeps {
     },
     runProbe: () =>
       new Promise((resolve, reject) => {
-        const child = execFile(claude(), PROBE_ARGS, { cwd: tmpdir(), timeout: PROBE_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024, env: probeEnv(process.env, pathDirs) }, (error, stdout, stderr) => {
+        const child = execFile(claude(), PROBE_ARGS, { cwd: tmpdir(), timeout: PROBE_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024, env: probeEnv(process.env, pathDirs, loginName()) }, (error, stdout, stderr) => {
           // Exit status aside, the stream may still carry the rate_limit_event: parse what came.
           if (error && !stdout.includes('rate_limit_event')) reject(new Error(probeFailureText(error, stdout, stderr)))
           else resolve(stdout)
@@ -875,7 +876,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     now: () => Date.now(),
     hostname: () => hostname().replace(/\.local$/, ''),
     timers: true,
-    runs: realRunsDeps({ execFile, readdir: readdirSync, exists: existsSync, home: homedir(), repoOfPath: (path) => repoOfPath(path, gitRunner()) }),
+    runs: realRunsDeps({ execFile, env: hostChildEnv, readdir: readdirSync, exists: existsSync, home: homedir(), repoOfPath: (path) => repoOfPath(path, gitRunner()) }),
     work: realWorkDeps(),
     // Never the real store under `orca plugin check` (src/budget-worker.ts isPluginHarness).
     budget: isPluginHarness(process.env) ? harnessBudgetDeps() : realBudgetDeps(),

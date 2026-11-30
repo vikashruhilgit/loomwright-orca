@@ -48,13 +48,44 @@ export function parseProbeOutput(text: string): ProbeOutcome {
     if (raw.type !== 'rate_limit_event' || !raw.rate_limit_info || typeof raw.rate_limit_info !== 'object') continue
     sawEvent = true
     const info = raw.rate_limit_info
+    // After the weekly reset the top-level `rate_limit_info` (rateLimitType "seven_day") carries
+    // no `utilization`, only `unifiedWindows.seven_day` does (verified 2026-11-30 17:11Z and 17:2xZ:
+    // utilization 0, then 0.01). Take the first of the two that has a number.
     const windows = info.unifiedWindows as Record<string, Record<string, unknown>> | undefined
-    const window = windows && typeof windows === 'object' && windows.seven_day ? windows.seven_day : info.rateLimitType === 'seven_day' ? info : null
-    const u = window ? finite(window.utilization) : null
-    if (window && u !== null) found = { utilization: u, resetsAt: resetMs(window.resetsAt) }
+    const unified = windows && typeof windows === 'object' && windows.seven_day && typeof windows.seven_day === 'object' ? windows.seven_day : null
+    const topLevel = info.rateLimitType === 'seven_day' ? info : null
+    const window = [unified, topLevel].find((w) => w && finite(w.utilization) !== null) ?? null
+    if (window) found = { utilization: finite(window.utilization) as number, resetsAt: resetMs(window.resetsAt) ?? resetMs(unified?.resetsAt) ?? resetMs(info.resetsAt) }
   }
   if (found) return { ok: true, ...found, costUsd }
-  return { ok: false, error: sawEvent ? NO_WINDOW_ERROR : `${NO_WINDOW_ERROR}: no rate_limit_event in the probe output`, costUsd }
+  if (sawEvent) return { ok: false, error: NO_WINDOW_ERROR, costUsd }
+  // No event at all: the call's own error result (e.g. "Not logged in") says why, when there is one.
+  return { ok: false, error: probeResultError(text) ?? `${NO_WINDOW_ERROR}: no rate_limit_event in the probe output`, costUsd }
+}
+
+/** What to do when Claude Code reports no login. In Orca's plugin host the cause was a missing
+ *  $USER (Claude Code reads its macOS Keychain login under it; src/child-env.ts now sets it). */
+export const AUTH_HINT = 'hint: Claude Code reads its login from the macOS Keychain under $USER; if `claude -p ok` in a terminal also says this, run `claude` and /login'
+
+/** The stream's error `result` line (`is_error: true`), classified: "auth error: …" with a hint
+ *  for a missing login, else "result <subtype> (error): …". Null when the stream has no error
+ *  result. Reads the stream whatever the exit status was. */
+export function probeResultError(text: string): string | null {
+  for (const line of text.split('\n').reverse()) {
+    if (!line.trim()) continue
+    let raw: { type?: unknown; result?: unknown; subtype?: unknown; is_error?: unknown }
+    try {
+      raw = JSON.parse(line)
+    } catch {
+      continue
+    }
+    if (raw.type !== 'result') continue
+    if (raw.is_error !== true) return null
+    const message = String(raw.result ?? '').trim().slice(0, 200)
+    if (/not logged in|please run \/login|invalid api key|oauth token (has )?expired/i.test(message)) return `auth error: ${message} (${AUTH_HINT})`
+    return `result ${String(raw.subtype ?? '')} (error): ${message}`
+  }
+  return null
 }
 
 export type ProbeCost = NonNullable<BudgetState['probeCost']>

@@ -155,7 +155,9 @@ export function registerRuns(orca: OrcaWorkerApi, deps: RunsDeps): void {
 
 /** The real deps: `/bin/bash` (or bash on PATH), Loomwright under the home directory. */
 export function realRunsDeps(io: {
-  execFile: (file: string, args: readonly string[], options: { cwd?: string; timeout?: number; maxBuffer?: number }, cb: (error: (Error & { code?: unknown }) | null, stdout: string, stderr: string) => void) => unknown
+  execFile: (file: string, args: readonly string[], options: { cwd?: string; timeout?: number; maxBuffer?: number; env?: Record<string, string | undefined> }, cb: (error: (Error & { code?: unknown }) | null, stdout: string, stderr: string) => void) => unknown
+  /** The child env (src/child-env.ts hostChildEnv); omitted: inherit the host's. */
+  env?: () => Record<string, string | undefined>
   readdir: (dir: string) => string[]
   exists: (path: string) => boolean
   home: string
@@ -165,7 +167,7 @@ export function realRunsDeps(io: {
   return {
     runScript: (script, args, cwd) =>
       new Promise((resolve, reject) => {
-        io.execFile(bash, [script, ...args], { cwd, timeout: 25_000, maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
+        io.execFile(bash, [script, ...args], { cwd, timeout: 25_000, maxBuffer: 16 * 1024 * 1024, env: io.env?.() }, (error, stdout, stderr) => {
           if (error) reject(new Error(`${script.split('/').pop()} ${args[0] ?? ''} failed: ${String(stderr || error.message).trim()}`))
           else resolve(String(stdout))
         })

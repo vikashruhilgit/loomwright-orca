@@ -32,4 +32,6 @@ declare module 'node:fs' {
 }
 declare module 'node:os' {
   export function tmpdir(): string
+  // src/child-env.ts: USER for the CLIs the plugin host starts.
+  export function userInfo(): { username: string }
 }

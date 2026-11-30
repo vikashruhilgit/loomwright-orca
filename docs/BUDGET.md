@@ -85,10 +85,17 @@ runs from a hook, a prompt, a request or the CLI; a test checks no other module 
   stream-json --verbose --max-turns 1 --no-session-persistence`, 90 s timeout, from the temp
   folder, `claude` found on PATH then `~/.local/bin`, `~/.claude/local`, `/opt/homebrew/bin`,
   `/usr/local/bin`. It runs **attended**: `LOOMWRIGHT_UNATTENDED` is removed from its environment
-  and `LOOMWRIGHT_BUDGET=off` is set, so the budget can never pause its own probe.
+  and `LOOMWRIGHT_BUDGET=off` is set, so the budget can never pause its own probe. Like every CLI
+  the plugin host starts (`gh`, `git`, `orca`, Loomwright's scripts; `src/child-env.ts`), it gets
+  `USER` and `LOGNAME` set to the login name when missing, and not the host's own
+  `ELECTRON_RUN_AS_NODE` / `NODE_CHANNEL_*`. Orca's plugin host has no `USER`, and Claude Code
+  reads its macOS Keychain login under it: without it the call exits 1 with the result
+  "Not logged in · Please run /login" (verified 2026-11-30; `LOGNAME` alone does not help).
 - **The reading:** the last `rate_limit_event`'s `seven_day` window, from
   `rate_limit_info.unifiedWindows.seven_day` or a `rate_limit_info` with `rateLimitType:
-  "seven_day"` (the real event carries both). `resetsAt` comes as epoch seconds. The result line's
+  "seven_day"`, whichever has a `utilization` (the unified one first). After the weekly reset only
+  `unifiedWindows.seven_day` carries it; the top-level `rate_limit_info` has none
+  (`probe-live-2026-11-30-post-reset-unified-only.jsonl`, 0.01). `resetsAt` comes as epoch seconds. The result line's
   `total_cost_usd` adds to `probeCost` (per local date, with a count), about $0.007 a probe, so
   ~96 × $0.007 ≈ $0.67 notional a day at 15 min.
 - **No window (D1):** an event without `seven_day` utilization sets
@@ -119,10 +126,12 @@ removed) is `src/fixtures/budget/probe-live-2026-11-30-above.jsonl`. **D1:** aft
 (17:11Z) the window was still reported, below the 75% threshold, as
 `unifiedWindows.seven_day.utilization: 0` (`probe-live-2026-11-30-after-reset.jsonl`).
 
-A failed call is logged with its exit code or signal and the stream's `result` line (or the last
-stderr / stdout line), and the probe's stdin is closed (an open stdin makes `claude -p` wait for it).
-On 2026-11-30 the installed plugin's probes in Orca failed with only "Command failed: <command>"; the
-cause was not visible from outside Orca and is what this detail is for.
+A failed call is logged with its exit code or signal and the stream's error `result` line, read
+whatever the exit status (or the last stderr / stdout line), and the probe's stdin is closed (an
+open stdin makes `claude -p` wait for it). A missing login ("Not logged in", "Invalid API key", an
+expired OAuth token) is reported as `auth error: … (hint: …)`. On 2026-11-30 the installed plugin's
+probes in Orca failed with only "Command failed: <command>"; the cause was the missing `USER` above
+(`probe-live-2026-11-30-not-logged-in.jsonl`).
 
 ## Enforcement
 

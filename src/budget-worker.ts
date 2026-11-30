@@ -26,7 +26,8 @@ import {
   type BudgetSettings,
   type BudgetState
 } from './budget'
-import { nextState, parseProbeOutput, type ProbeOutcome } from './budget-probe'
+import { nextState, parseProbeOutput, probeResultError, type ProbeOutcome } from './budget-probe'
+import { childEnv } from './child-env'
 import type { BudgetStatus } from './budget-protocol'
 import { budgetOff, pauseText, terminalPromptIsNewWork, toolGate, unattendedKind, type UnattendedKind } from './budget-gate'
 import { BUDGET_HISTORY_FILE, budgetDay } from './budget'
@@ -149,34 +150,26 @@ export function nodeBudgetFs(): BudgetFs {
   }
 }
 
-/** The probe's environment: attended (no LOOMWRIGHT_UNATTENDED) and exempt from the budget's own
- *  gate (LOOMWRIGHT_BUDGET=off), with the usual places `claude` lives on PATH. */
-export function probeEnv(env: Record<string, string | undefined>, pathDirs: readonly string[]): Record<string, string | undefined> {
-  const out: Record<string, string | undefined> = { ...env, PATH: pathDirs.join(':'), LOOMWRIGHT_BUDGET: 'off' }
+/** The probe's environment: the plugin host's child env (USER and LOGNAME set when missing, so
+ *  Claude Code can read its Keychain login; the host's IPC variables dropped; src/child-env.ts),
+ *  attended (no LOOMWRIGHT_UNATTENDED) and exempt from the budget's own gate
+ *  (LOOMWRIGHT_BUDGET=off), with the usual places `claude` lives on PATH. */
+export function probeEnv(env: Record<string, string | undefined>, pathDirs: readonly string[], username: string | null): Record<string, string | undefined> {
+  const out: Record<string, string | undefined> = { ...childEnv(env, username), PATH: pathDirs.join(':'), LOOMWRIGHT_BUDGET: 'off' }
   delete out.LOOMWRIGHT_UNATTENDED
   return out
 }
 
-/** Why a probe call failed, with what it printed: the exit code or signal, then the stream's
- *  `result` line (Claude Code reports errors such as a missing login there), else the last stderr
- *  or stdout line. "Command failed: <the command>" alone said nothing (2026-11-30). */
+/** Why a probe call failed, with what it printed: the exit code or signal, then the stream's error
+ *  `result` line, read whatever the exit status (Claude Code reports a missing login there, which
+ *  is classified as an auth error with a hint; budget-probe.ts probeResultError), else the last
+ *  stderr or stdout line. "Command failed: <the command>" alone said nothing (2026-11-30). */
 export function probeFailureText(error: Error & { code?: unknown; signal?: unknown; killed?: unknown }, stdout: string, stderr: string): string {
   const how = error.killed || error.signal ? `killed (${String(error.signal ?? 'timeout')})` : `exit ${String(error.code ?? '?')}`
-  let detail = ''
-  for (const line of stdout.split('\n').reverse()) {
-    try {
-      const raw = JSON.parse(line) as { type?: unknown; result?: unknown; subtype?: unknown; is_error?: unknown }
-      if (raw.type === 'result') {
-        detail = `result ${String(raw.subtype ?? '')}${raw.is_error ? ' (error)' : ''}: ${String(raw.result ?? '').slice(0, 200)}`
-        break
-      }
-    } catch {
-      // Not JSON: keep looking.
-    }
-  }
+  const detail = probeResultError(stdout)
   const lastLine = (text: string) => text.trim().split('\n').filter(Boolean).pop()?.slice(0, 200) ?? ''
   const stderrLine = lastLine(stderr.replace(/^Warning: no stdin data received.*$/m, ''))
-  return [`claude ${how}`, detail || null, stderrLine ? `stderr: ${stderrLine}` : null, !detail && !stderrLine && stdout.trim() ? `stdout: ${lastLine(stdout)}` : null]
+  return [`claude ${how}`, detail, stderrLine ? `stderr: ${stderrLine}` : null, !detail && !stderrLine && stdout.trim() ? `stdout: ${lastLine(stdout)}` : null]
     .filter(Boolean)
     .join('; ')
 }
