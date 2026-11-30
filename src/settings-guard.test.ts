@@ -405,3 +405,30 @@ test('update.sh: only an installed checkout\'s copy counts', () => {
   // A worktree's own update.sh is not a guard file, so the settings guard has nothing to say.
   assert.equal(bash('bash hooks/claim-guard/update.sh /tmp/clone', '/w/worktree'), null)
 })
+
+// The daily usage budget's store files (docs/BUDGET.md; requirement S5, S9): the cache, the
+// settings mirror and the history are written only by the plugin worker and the `budget` CLI.
+test('budget: agents are refused writes to usage-budget.json, usage-budget-settings.json and usage-history.jsonl', () => {
+  for (const file of ['usage-budget.json', 'usage-budget-settings.json', 'usage-history.jsonl']) {
+    const at = `${MAC}/${file}`
+    assert.ok(settingsWriteDenial('Write', { file_path: at, content: '{}' }, ctx()), `Write ${file}`)
+    assert.ok(settingsWriteDenial('Edit', { file_path: at, old_string: 'a', new_string: 'b' }, ctx()), `Edit ${file}`)
+    assert.ok(bash(`echo '{}' > "${at}"`), `> ${file}`)
+    assert.ok(bash(`printf x >> "${at}"`), `>> ${file}`)
+    assert.ok(bash(`cp /tmp/x "${at}"`), `cp ${file}`)
+    assert.ok(bash(`rm "${at}"`), `rm ${file}`)
+    // Reading them stays allowed: the hook and planners read the cache.
+    assert.equal(bash(`cat "${at}"`), null, `cat ${file}`)
+    assert.equal(settingsWriteDenial('Read', { file_path: at }, ctx()), null, `Read ${file}`)
+  }
+})
+
+test('budget: the CLI runs: its command line does not name the store folder, so record / plan / fit are not refused', () => {
+  for (const command of [
+    `node ${CHECKOUT}/cli/lib/cli/src/budget.js record --kind automate-item --repo o/r --run r1 --session abc --files 7 --phases 3 --ok true`,
+    `node ${CHECKOUT}/cli/lib/cli/src/budget.js plan --run r1 --queued i3 i4 --reason "budget: daily"`,
+    `node ${CHECKOUT}/cli/lib/cli/src/budget.js fit --estimate auto --kind automate-item --size M --count 5`
+  ]) {
+    assert.equal(bash(command), null, command)
+  }
+})
