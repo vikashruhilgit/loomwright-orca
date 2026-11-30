@@ -3,7 +3,10 @@
 import { readFileSync } from 'node:fs'
 import { assert, test } from 'orca/testing'
 import {
+  budgetDay,
   budgetSettingsFrom,
+  creditSuggestion,
+  DAY_MS,
   decide,
   DEFAULT_BUDGET_SETTINGS,
   effectiveTimezone,
@@ -21,7 +24,10 @@ declare const process: { cwd(): string }
 
 const TZ = 'Asia/Kolkata'
 const NOW = Date.parse('2026-11-30T16:30:00Z') // 22:00 IST, Monday
-const RESETS = '2026-12-07T17:00:00Z'
+// The week resets Sunday 22:30 IST: budget days run 22:30 → 22:30 IST (17:00Z), and NOW is in the
+// first of the week's seven, which ends at 17:00Z (D10).
+const RESETS = '2026-12-06T17:00:00Z'
+const DAY_END = Date.parse('2026-11-30T17:00:00Z')
 const MIDNIGHT_IST = Date.parse('2026-11-30T18:30:00Z')
 const SETTINGS: BudgetSettings = { ...DEFAULT_BUDGET_SETTINGS, timezone: TZ }
 
@@ -54,12 +60,12 @@ test('S1: u 0.90 over a 0.76 baseline (today 14%) is under a 15% cap: allow', ()
   assert.equal(d.warning, null)
 })
 
-test('S1: u 0.91 over 0.76 pauses unattended new work, binding daily, until 00:00 in the configured zone', () => {
+test('S1 / D10: u 0.91 over 0.76 pauses unattended new work, binding daily, until the next budget day (the reset\'s time of day)', () => {
   const d = unattended(state(0.91, 0.76))
   assert.equal(d.verdict, 'pause')
   assert.equal(d.binding, 'daily')
-  assert.equal(d.resumeAt, MIDNIGHT_IST)
-  assert.equal(d.reason, 'daily budget reached: today 15% of weekly used, cap 15% (weekly 91%); new unattended work resumes 00:00 Asia/Kolkata')
+  assert.equal(d.resumeAt, DAY_END)
+  assert.equal(d.reason, 'daily budget reached: today 15% of weekly used, cap 15% (weekly 91%); new unattended work resumes 22:30 Asia/Kolkata')
 })
 
 test('S1: the reason carries one decimal of today, as the panel and agents see it', () => {
@@ -124,7 +130,7 @@ test('S1: with a credit cap set and spend at the cap, unattended new work pauses
   const d = unattended(credited, { ...SETTINGS, creditDailyUsd: 5 })
   assert.equal(d.verdict, 'pause')
   assert.equal(d.binding, 'credit')
-  assert.equal(d.resumeAt, MIDNIGHT_IST)
+  assert.equal(d.resumeAt, MIDNIGHT_IST) // credit is billed by calendar day
   assert.deepEqual(d.credit, { spentUsd: 5.01, capUsd: 5, source: 'admin-api' })
   const noKey = unattended(state(0.8, 0.79, { credit: null }), { ...SETTINGS, creditDailyUsd: 5 })
   assert.equal(noKey.credit, null)
@@ -159,7 +165,7 @@ test('S1: a weekly floor of 100% is off', () => {
   assert.equal(d.verdict, 'allow')
 })
 
-test('S3: a reading whose day baseline is from before local midnight counts as a new day (today 0), the floor still applies', () => {
+test('S3 / D10: a reading whose baseline is from before today\'s budget day began counts as a new day (today 0), the floor still applies', () => {
   const yesterday = state(0.9, 0.7, { dayStart: { date: '2026-11-29', timezone: TZ, utilization: 0.7, at: '2026-11-28T18:30:00Z', why: 'new local day' } })
   const d = unattended(yesterday)
   assert.equal(d.verdict, 'allow')
@@ -169,7 +175,7 @@ test('S3: a reading whose day baseline is from before local midnight counts as a
 })
 
 test('S2: a reading from before the week reset counts as a new week', () => {
-  const d = decide({ now: Date.parse('2026-12-07T17:05:00Z'), state: state(0.99, 0.6, { lastGoodAt: '2026-12-07T16:55:00Z' }), settings: SETTINGS, kind: 'new-work', attended: false })
+  const d = decide({ now: Date.parse('2026-12-06T17:05:00Z'), state: state(0.99, 0.6, { lastGoodAt: '2026-12-06T16:55:00Z' }), settings: SETTINGS, kind: 'new-work', attended: false })
   assert.equal(d.verdict, 'allow')
   assert.equal(d.weekly, 0)
 })
@@ -231,7 +237,9 @@ test('S5: settings out of bounds are clamped and reported; empty settings are th
     budgetProbeMinutes: 20,
     budgetStaleMinutes: 15,
     budgetCreditDailyUsd: -3,
-    budgetBotCreditDailyUsd: 'x'
+    budgetBotCreditDailyUsd: 'x',
+    budgetCapMode: 'greedy',
+    budgetCreditMonthlyLimitUsd: -1
   })
   assert.equal(settings.dailyPercent, 100)
   assert.equal(settings.weeklyFloorPercent, 50)
@@ -239,7 +247,9 @@ test('S5: settings out of bounds are clamped and reported; empty settings are th
   assert.equal(settings.creditDailyUsd, 0)
   assert.equal(settings.botCreditDailyUsd, 0)
   assert.equal(settings.timezone, 'Nowhere/Land') // kept, falls back at decision time
-  assert.equal(problems.length, 6)
+  assert.equal(settings.capMode, 'flat')
+  assert.equal(settings.creditMonthlyLimitUsd, 0)
+  assert.equal(problems.length, 8)
   assert.ok(problems.some((p) => /budgetTimezone "Nowhere\/Land"/.test(p)))
 })
 
@@ -250,13 +260,15 @@ test('S5: settings keys match orca-plugin.json, with the stated defaults and bou
   const byKey = new Map(manifest.contributes.settings.map((s) => [s.key, s]))
   const expect: [string, string, unknown, number?, number?][] = [
     ['budgetEnabled', 'boolean', true],
+    ['budgetCapMode', 'string', 'flat'],
     ['budgetDailyPercent', 'integer', 15, 1, 100],
     ['budgetWeeklyFloorPercent', 'integer', 95, 50, 100],
     ['budgetTimezone', 'string', ''],
     ['budgetProbeMinutes', 'integer', 15, 5, 60],
     ['budgetStaleMinutes', 'integer', 30, 10, 1440],
     ['budgetCreditDailyUsd', 'number', 0, 0],
-    ['budgetBotCreditDailyUsd', 'number', 0, 0]
+    ['budgetBotCreditDailyUsd', 'number', 0, 0],
+    ['budgetCreditMonthlyLimitUsd', 'number', 0, 0]
   ]
   for (const [key, type, def, min, max] of expect) {
     const s = byKey.get(key)
@@ -268,6 +280,10 @@ test('S5: settings keys match orca-plugin.json, with the stated defaults and bou
   }
   const defaults = budgetSettingsFrom(Object.fromEntries(expect.map(([k, , d]) => [k, d]))).settings
   assert.deepEqual(defaults, DEFAULT_BUDGET_SETTINGS)
+  assert.deepEqual((byKey.get('budgetCapMode') as unknown as { enum: string[] }).enum, ['flat', 'adaptive'])
+  // Every budget setting in the manifest is read by budgetSettingsFrom, and the other way round.
+  const budgetKeys = manifest.contributes.settings.map((s) => s.key).filter((k) => k.startsWith('budget')).sort()
+  assert.deepEqual(budgetKeys, expect.map(([k]) => k).sort())
 })
 
 test('S5: the settings mirror round-trips; a missing or broken mirror gives the defaults with a warning', () => {
@@ -297,4 +313,98 @@ test('pct prints one decimal and drops .0', () => {
   assert.equal(pct(0.15), '15%')
   assert.equal(pct(0.152), '15.2%')
   assert.equal(pct(0.032), '3.2%')
+})
+
+// --- Budget days (D10) and the adaptive cap (D11) -----------------------------------------------
+
+test('D10: the week is seven 24 h budget days counted back from resetsAt; each starts at the reset\'s time of day', () => {
+  const reset = Date.parse(RESETS)
+  const first = budgetDay(NOW, reset, TZ)
+  assert.deepEqual(first, { start: reset - 7 * DAY_MS, end: reset - 6 * DAY_MS, daysLeft: 7, basis: 'reset' })
+  assert.equal(first.end, DAY_END)
+  // Exactly on a boundary: that instant starts the next day.
+  assert.deepEqual(budgetDay(DAY_END, reset, TZ), { start: DAY_END, end: DAY_END + DAY_MS, daysLeft: 6, basis: 'reset' })
+  // The last day ends exactly at the reset.
+  const last = budgetDay(reset - 60_000, reset, TZ)
+  assert.equal(last.daysLeft, 1)
+  assert.equal(last.end, reset)
+  // A reset already past rolls forward a week.
+  assert.deepEqual(budgetDay(reset + 60_000, reset, TZ), { start: reset, end: reset + DAY_MS, daysLeft: 7, basis: 'reset' })
+  // 24 h, not local days: a DST change inside the week does not move the boundary in UTC.
+  const ny = budgetDay(Date.parse('2026-11-02T12:00:00Z'), Date.parse('2026-11-06T03:30:00Z'), 'America/New_York')
+  assert.equal(ny.start, Date.parse('2026-11-02T03:30:00Z'))
+})
+
+test('D10: with no resetsAt the budget day is local midnight in the zone, and the decision says so', () => {
+  const day = budgetDay(NOW, null, TZ)
+  assert.deepEqual(day, { start: Date.parse('2026-11-29T18:30:00Z'), end: MIDNIGHT_IST, daysLeft: null, basis: 'midnight' })
+  const d = unattended(state(0.91, 0.76, { resetsAt: null }))
+  assert.equal(d.verdict, 'pause')
+  assert.equal(d.resumeAt, MIDNIGHT_IST)
+  assert.match(d.warning ?? '', /reset time is unknown: the budget day ends at local midnight \(Asia\/Kolkata\)/)
+})
+
+test('D11: both caps are reported; flat enforces by default', () => {
+  // Day 1 of 7, baseline 0.76: adaptive = 0.24 / 7 ≈ 3.4%.
+  const d = unattended(state(0.8, 0.76))
+  assert.equal(d.capMode, 'flat')
+  assert.equal(d.cap, 0.15)
+  assert.equal(d.capFlat, 0.15)
+  assert.ok(Math.abs((d.capAdaptive ?? 0) - 0.24 / 7) < 1e-12)
+  assert.equal(d.verdict, 'allow')
+  const adaptive = unattended(state(0.8, 0.76), { ...SETTINGS, capMode: 'adaptive' })
+  assert.equal(adaptive.cap, adaptive.capAdaptive)
+  assert.equal(adaptive.verdict, 'pause')
+  assert.equal(adaptive.binding, 'daily')
+  assert.match(adaptive.reason, /today 4% of weekly used, cap 3\.4% adaptive \(weekly 80%\)/)
+})
+
+test('D11: unused budget carries forward: a quiet week leaves a bigger adaptive cap for each day after', () => {
+  const reset = Date.parse(RESETS)
+  const settings = { ...SETTINGS, capMode: 'adaptive' as const }
+  const on = (daysLeft: number, d: number) => {
+    const now = reset - daysLeft * DAY_MS + 3_600_000
+    const s = state(d, d, { lastGoodAt: new Date(now - 60_000).toISOString(), dayStart: { date: '', timezone: TZ, utilization: d, at: new Date(now - 30 * 60_000).toISOString(), why: '' } })
+    return decide({ now, state: s, settings, kind: 'new-work', attended: false })
+  }
+  assert.ok(Math.abs((on(7, 0).cap) - 1 / 7) < 1e-12)
+  assert.ok(Math.abs((on(4, 0.1).cap) - 0.9 / 4) < 1e-12) // 10% used over three days: 22.5% a day now
+})
+
+test('D11: on the last budget day the adaptive cap is all that is left of the week', () => {
+  const reset = Date.parse(RESETS)
+  const now = reset - 2 * 3_600_000
+  const s = state(0.6, 0.55, { lastGoodAt: new Date(now - 60_000).toISOString(), dayStart: { date: '', timezone: TZ, utilization: 0.55, at: new Date(reset - DAY_MS + 60_000).toISOString(), why: '' } })
+  const d = decide({ now, state: s, settings: { ...SETTINGS, capMode: 'adaptive' }, kind: 'new-work', attended: false })
+  assert.equal(d.day?.daysLeft, 1)
+  assert.ok(Math.abs((d.capAdaptive ?? 0) - 0.45) < 1e-12)
+  assert.equal(d.verdict, 'allow')
+  // ... but the weekly floor still binds first: 0.4 of weekly is far more than 95% - 60% leaves.
+  assert.ok(Math.abs((d.remainingToday ?? 0) - 0.35) < 1e-12)
+})
+
+test('D11 / D5: a day with weekly at or over 95% pauses on the floor in both modes', () => {
+  for (const capMode of ['flat', 'adaptive'] as const) {
+    const d = unattended(state(0.96, 0.95), { ...SETTINGS, capMode })
+    assert.equal(d.verdict, 'pause', capMode)
+    assert.equal(d.binding, 'weekly-floor', capMode)
+    assert.equal(d.resumeAt, Date.parse(RESETS))
+  }
+})
+
+test('D11: adaptive with no reset time falls back to the flat cap, with a warning', () => {
+  const d = unattended(state(0.8, 0.76, { resetsAt: null }), { ...SETTINGS, capMode: 'adaptive' })
+  assert.equal(d.capAdaptive, null)
+  assert.equal(d.cap, 0.15)
+  assert.match(d.warning ?? '', /adaptive cap needs the week's reset time/)
+})
+
+test('D12: the credit suggestion is the monthly limit ÷ days in the month, else $5/day; display only', () => {
+  assert.deepEqual(creditSuggestion(SETTINGS, NOW, TZ), { usdPerDay: 5, basis: 'default', note: 'suggested, set your limit' })
+  assert.deepEqual(creditSuggestion({ ...SETTINGS, creditMonthlyLimitUsd: 300 }, NOW, TZ), { usdPerDay: 10, basis: 'monthly-limit', note: 'suggested: $300.00 a month ÷ 30 days' })
+  assert.equal(creditSuggestion({ ...SETTINGS, creditMonthlyLimitUsd: 100 }, Date.parse('2026-12-10T00:00:00Z'), TZ).usdPerDay, 3.22)
+  // The suggestion never enforces: no cap set, no credit pause.
+  const d = unattended(state(0.8, 0.79, { credit: { date: '2026-11-29', spentUsd: 50, source: 'admin-api', readAt: null, error: null } }))
+  assert.equal(d.verdict, 'allow')
+  assert.equal(d.creditSuggestion.usdPerDay, 5)
 })

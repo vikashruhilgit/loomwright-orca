@@ -319,7 +319,8 @@ function fit(q) {
     const roomWeek = (decision.remainingWeek ?? 0) * 100;
     // What runs out first: the day's share, or the week before its floor.
     const binding = roomWeek + budget_1.EPSILON < roomToday ? 'weekly-floor' : 'daily';
-    const resumeAt = binding === 'weekly-floor' ? decision.resetsAt : (0, budget_1.nextLocalMidnight)(q.now, (0, budget_1.effectiveTimezone)(q.settings.timezone).zone);
+    // The daily room comes back when the budget day ends (D10), the week's at its reset.
+    const resumeAt = binding === 'weekly-floor' ? decision.resetsAt : decision.day?.end ?? null;
     if (fitCount >= q.count && each * q.count <= room + budget_1.EPSILON) {
         return { ...base, verdict: 'fits', fitCount, reason: `${q.count} × ${each}% fits in ${Math.round(room * 10) / 10}% left today` };
     }

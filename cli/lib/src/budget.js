@@ -9,7 +9,7 @@
 // Units: utilization, today's use, cap, floor and the remainders are FRACTIONS of the weekly
 // limit (0.15 = 15%), as the API reports utilization. The CLI turns them into percents.
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.BUDGET_SETTING_KEYS = exports.DEFAULT_BUDGET_SETTINGS = exports.EPSILON = exports.BUDGET_HISTORY_FILE = exports.BUDGET_SETTINGS_FILE = exports.BUDGET_STATE_FILE = void 0;
+exports.DEFAULT_CREDIT_SUGGESTION_USD = exports.WEEK_DAYS = exports.DAY_MS = exports.BUDGET_SETTING_KEYS = exports.DEFAULT_BUDGET_SETTINGS = exports.EPSILON = exports.BUDGET_HISTORY_FILE = exports.BUDGET_SETTINGS_FILE = exports.BUDGET_STATE_FILE = void 0;
 exports.isValidTimezone = isValidTimezone;
 exports.systemTimezone = systemTimezone;
 exports.effectiveTimezone = effectiveTimezone;
@@ -17,6 +17,9 @@ exports.localDate = localDate;
 exports.nextLocalMidnight = nextLocalMidnight;
 exports.localClock = localClock;
 exports.localStamp = localStamp;
+exports.localDayStart = localDayStart;
+exports.budgetDay = budgetDay;
+exports.creditSuggestion = creditSuggestion;
 exports.isoMs = isoMs;
 exports.parseBudgetState = parseBudgetState;
 exports.budgetSettingsFrom = budgetSettingsFrom;
@@ -35,24 +38,28 @@ exports.BUDGET_HISTORY_FILE = 'usage-history.jsonl';
 exports.EPSILON = 1e-9;
 exports.DEFAULT_BUDGET_SETTINGS = {
     enabled: true,
+    capMode: 'flat',
     dailyPercent: 15,
     weeklyFloorPercent: 95,
     timezone: '',
     probeMinutes: 15,
     staleMinutes: 30,
     creditDailyUsd: 0,
-    botCreditDailyUsd: 0
+    botCreditDailyUsd: 0,
+    creditMonthlyLimitUsd: 0
 };
 /** The plugin settings keys (orca-plugin.json `contributes.settings`) for each field. */
 exports.BUDGET_SETTING_KEYS = {
     enabled: 'budgetEnabled',
+    capMode: 'budgetCapMode',
     dailyPercent: 'budgetDailyPercent',
     weeklyFloorPercent: 'budgetWeeklyFloorPercent',
     timezone: 'budgetTimezone',
     probeMinutes: 'budgetProbeMinutes',
     staleMinutes: 'budgetStaleMinutes',
     creditDailyUsd: 'budgetCreditDailyUsd',
-    botCreditDailyUsd: 'budgetBotCreditDailyUsd'
+    botCreditDailyUsd: 'budgetBotCreditDailyUsd',
+    creditMonthlyLimitUsd: 'budgetCreditMonthlyLimitUsd'
 };
 // --- Time zones --------------------------------------------------------------------------------
 const formatters = new Map();
@@ -148,6 +155,51 @@ function localStamp(epochMs, timeZone) {
     const w = wall(epochMs, timeZone);
     const weekday = WEEKDAYS[new Date(Date.UTC(w.year, w.month - 1, w.day)).getUTCDay()];
     return `${weekday} ${String(w.day).padStart(2, '0')} ${MONTHS[w.month - 1]} ${localClock(epochMs, timeZone)}`;
+}
+exports.DAY_MS = 86_400_000;
+exports.WEEK_DAYS = 7;
+/** The first instant of `epochMs`'s local date in `timeZone` (bisection, DST-proof). */
+function localDayStart(epochMs, timeZone) {
+    const today = localDate(epochMs, timeZone);
+    let lo = epochMs - 27 * 3_600_000;
+    while (localDate(lo, timeZone) >= today)
+        lo -= 3_600_000;
+    let hi = epochMs;
+    while (hi - lo > 1) {
+        const mid = lo + Math.floor((hi - lo) / 2);
+        if (localDate(mid, timeZone) >= today)
+            hi = mid;
+        else
+            lo = mid;
+    }
+    return hi;
+}
+/** The budget day holding `now` (D10). With the week's reset known: 24 h days counted back from it
+ *  (a reset already past rolls forward a week at a time). Unknown: local midnight in `timeZone`. */
+function budgetDay(now, resetsAt, timeZone) {
+    if (resetsAt === null)
+        return { start: localDayStart(now, timeZone), end: nextLocalMidnight(now, timeZone), daysLeft: null, basis: 'midnight' };
+    let reset = resetsAt;
+    while (now >= reset)
+        reset += exports.WEEK_DAYS * exports.DAY_MS;
+    // Normally 1..7; a reset reported more than a week ahead gives more days, never a start after now.
+    const k = Math.max(1, Math.ceil((reset - now) / exports.DAY_MS));
+    return { start: reset - k * exports.DAY_MS, end: reset - (k - 1) * exports.DAY_MS, daysLeft: k, basis: 'reset' };
+}
+function daysInMonth(epochMs, timeZone) {
+    const [y, m] = localDate(epochMs, timeZone).split('-').map(Number);
+    return new Date(Date.UTC(y, m, 0)).getUTCDate();
+}
+exports.DEFAULT_CREDIT_SUGGESTION_USD = 5;
+/** The daily credit cap to suggest (D12): the monthly limit ÷ the days in this month (the billing
+ *  period is taken as the calendar month), else a conservative $5/day. Display only. */
+function creditSuggestion(settings, now, timeZone) {
+    if (settings.creditMonthlyLimitUsd > 0) {
+        const days = daysInMonth(now, timeZone);
+        const usdPerDay = Math.floor((settings.creditMonthlyLimitUsd / days) * 100) / 100;
+        return { usdPerDay, basis: 'monthly-limit', note: `suggested: $${settings.creditMonthlyLimitUsd.toFixed(2)} a month ÷ ${days} days` };
+    }
+    return { usdPerDay: exports.DEFAULT_CREDIT_SUGGESTION_USD, basis: 'default', note: 'suggested, set your limit' };
 }
 // --- Parsing -----------------------------------------------------------------------------------
 function num(value) {
@@ -266,16 +318,24 @@ function budgetSettingsFrom(raw) {
     const tzRaw = typeof r[k.timezone] === 'string' ? r[k.timezone].trim() : '';
     if (tzRaw && !isValidTimezone(tzRaw))
         problems.push(`${k.timezone} "${tzRaw}" is not a known IANA time zone; using the Mac's zone (${systemTimezone()})`);
+    const modeRaw = r[k.capMode];
+    let capMode = exports.DEFAULT_BUDGET_SETTINGS.capMode;
+    if (modeRaw === 'flat' || modeRaw === 'adaptive')
+        capMode = modeRaw;
+    else if (modeRaw !== undefined && modeRaw !== null && modeRaw !== '')
+        problems.push(`${k.capMode} ${JSON.stringify(modeRaw)} is not flat or adaptive; using flat`);
     return {
         settings: {
             enabled,
+            capMode,
             dailyPercent: intIn(r[k.dailyPercent], exports.DEFAULT_BUDGET_SETTINGS.dailyPercent, 1, 100, k.dailyPercent, problems),
             weeklyFloorPercent: intIn(r[k.weeklyFloorPercent], exports.DEFAULT_BUDGET_SETTINGS.weeklyFloorPercent, 50, 100, k.weeklyFloorPercent, problems),
             timezone: tzRaw,
             probeMinutes,
             staleMinutes,
             creditDailyUsd: usd(r[k.creditDailyUsd], k.creditDailyUsd, problems),
-            botCreditDailyUsd: usd(r[k.botCreditDailyUsd], k.botCreditDailyUsd, problems)
+            botCreditDailyUsd: usd(r[k.botCreditDailyUsd], k.botCreditDailyUsd, problems),
+            creditMonthlyLimitUsd: usd(r[k.creditMonthlyLimitUsd], k.creditMonthlyLimitUsd, problems)
         },
         problems
     };
@@ -320,7 +380,7 @@ function minutesAgo(now, at) {
 function decide(input) {
     const { now, settings } = input;
     const tz = effectiveTimezone(settings.timezone);
-    const cap = settings.dailyPercent / 100;
+    const capFlat = settings.dailyPercent / 100;
     const floorOff = settings.weeklyFloorPercent >= 100;
     const floor = settings.weeklyFloorPercent / 100;
     const base = {
@@ -328,7 +388,11 @@ function decide(input) {
         binding: null,
         reason: '',
         today: null,
-        cap,
+        cap: capFlat,
+        capMode: settings.capMode,
+        capFlat,
+        capAdaptive: null,
+        day: null,
         weekly: null,
         floor,
         remainingToday: null,
@@ -339,7 +403,8 @@ function decide(input) {
         warning: tz.warning,
         stale: false,
         timezone: tz.zone,
-        readingAgeMin: null
+        readingAgeMin: null,
+        creditSuggestion: creditSuggestion(settings, now, tz.zone)
     };
     const state = typeof input.state === 'string' ? null : input.state;
     const lastGood = state ? isoMs(state.lastGoodAt) : null;
@@ -367,6 +432,7 @@ function decide(input) {
         return failOpen(`no fresh usage reading (last ${minutesAgo(now, lastGood)} min ago${probeError ? `, probe error: ${probeError}` : ''}): budget not enforced`);
     }
     const resetsAt = isoMs(state.resetsAt);
+    const day = budgetDay(now, resetsAt, tz.zone);
     let u = state.utilization;
     let d = state.dayStart?.utilization ?? u;
     if (resetsAt !== null && now >= resetsAt) {
@@ -375,35 +441,60 @@ function decide(input) {
         d = 0;
     }
     else if (state.dayStart) {
-        // A reading from before local midnight counts as a new day (today = 0), not as over (S3).
-        const zone = state.dayStart.timezone && isValidTimezone(state.dayStart.timezone) ? state.dayStart.timezone : tz.zone;
-        if (state.dayStart.date !== localDate(now, zone))
-            d = u;
+        // A baseline from before today's budget day began counts as a new day (today = 0), not as
+        // over (S3): the probe has not re-baselined yet.
+        const baselineAt = isoMs(state.dayStart.at);
+        if (day.basis === 'reset' && baselineAt !== null) {
+            if (baselineAt < day.start)
+                d = u;
+        }
+        else {
+            const zone = state.dayStart.timezone && isValidTimezone(state.dayStart.timezone) ? state.dayStart.timezone : tz.zone;
+            if (state.dayStart.date !== localDate(now, zone))
+                d = u;
+        }
     }
+    // D11: the adaptive cap spreads what is left of the week over the budget days left, today
+    // included, so unused budget carries forward and the week cannot run dry before the reset.
+    const capAdaptive = day.daysLeft !== null ? Math.max(0, 1 - d) / day.daysLeft : null;
+    const adaptiveUnknown = settings.capMode === 'adaptive' && capAdaptive === null;
+    const cap = settings.capMode === 'adaptive' && capAdaptive !== null ? capAdaptive : capFlat;
     const today = Math.max(0, u - d);
     const remainingWeek = Math.max(0, (floorOff ? 1 : floor) - u);
     const remainingToday = Math.max(0, Math.min(cap - today, remainingWeek));
-    const midnight = nextLocalMidnight(now, tz.zone);
+    const dayEnd = day.end;
     const decided = {
         ...base,
         today,
+        cap,
+        capAdaptive,
+        day,
         weekly: u,
         remainingToday,
         remainingWeek,
         resetsAt,
-        warning: [probeError ? `last probe failed (${probeError}); using the reading from ${minutesAgo(now, lastGood)} min ago` : null, tz.warning]
+        warning: [
+            probeError ? `last probe failed (${probeError}); using the reading from ${minutesAgo(now, lastGood)} min ago` : null,
+            day.basis === 'midnight' ? `the week's reset time is unknown: the budget day ends at local midnight (${tz.zone})` : null,
+            adaptiveUnknown ? 'adaptive cap needs the week\'s reset time: the flat cap enforces' : null,
+            tz.warning
+        ]
             .filter(Boolean)
             .join('; ') || null
     };
     // Credit (S6/S13): only when a source reported today's spend and a cap is set.
     const credit = state.credit;
+    // Credit is billed by calendar day, so its day is the local date and it resumes at local
+    // midnight; the subscription's budget day follows the weekly reset (D10).
     if (credit && credit.source && credit.spentUsd !== null && credit.date === localDate(now, tz.zone)) {
         decided.credit = { spentUsd: credit.spentUsd, capUsd: settings.creditDailyUsd, source: credit.source };
     }
     let binding = null;
     let reason = '';
     let resumeAt = null;
-    const nums = `today ${pct(today)} of weekly used, cap ${pct(cap)} (weekly ${pct(u)})`;
+    const capText = `cap ${pct(cap)}${settings.capMode === 'adaptive' && !adaptiveUnknown ? ' adaptive' : ''}`;
+    const nums = `today ${pct(today)} of weekly used, ${capText} (weekly ${pct(u)})`;
+    const nextDay = `${localClock(dayEnd, tz.zone)} ${tz.zone}`;
     if (!floorOff && u + exports.EPSILON >= floor) {
         binding = 'weekly-floor';
         resumeAt = resetsAt;
@@ -412,18 +503,18 @@ function decide(input) {
     }
     else if (today + exports.EPSILON >= cap) {
         binding = 'daily';
-        resumeAt = midnight;
-        reason = `daily budget reached: ${nums}; new unattended work resumes ${localClock(midnight, tz.zone)} ${tz.zone}`;
+        resumeAt = dayEnd;
+        reason = `daily budget reached: ${nums}; new unattended work resumes ${nextDay}`;
     }
     else if (decided.credit && settings.creditDailyUsd > 0 && decided.credit.spentUsd + exports.EPSILON >= settings.creditDailyUsd) {
         binding = 'credit';
-        resumeAt = midnight;
-        reason = `daily credit cap reached: ${usdText(decided.credit.spentUsd)} of ${usdText(settings.creditDailyUsd)} today (${decided.credit.source}); new unattended work resumes ${localClock(midnight, tz.zone)} ${tz.zone}`;
+        resumeAt = nextLocalMidnight(now, tz.zone);
+        reason = `daily credit cap reached: ${usdText(decided.credit.spentUsd)} of ${usdText(settings.creditDailyUsd)} today (${decided.credit.source}); new unattended work resumes ${localClock(resumeAt, tz.zone)} ${tz.zone}`;
     }
     if (!binding) {
         return {
             ...decided,
-            reason: `within budget: today ${pct(today)} of weekly (cap ${pct(cap)}), weekly ${pct(u)}${floorOff ? '' : ` (floor ${pct(floor)})`}`
+            reason: `within budget: today ${pct(today)} of weekly (${capText}), weekly ${pct(u)}${floorOff ? '' : ` (floor ${pct(floor)})`}`
         };
     }
     // Running steps finish: an ordinary tool call is never refused (S3, D4).

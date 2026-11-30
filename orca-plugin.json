@@ -102,9 +102,17 @@
         "default": true
       },
       {
+        "key": "budgetCapMode",
+        "title": "Daily cap mode",
+        "description": "flat: the daily budget below. adaptive (recommended): what is left of the week divided by the budget days left, today included, so unused budget carries forward and the week cannot run dry before the reset. The Work panel shows both; the weekly floor applies in both.",
+        "type": "string",
+        "default": "flat",
+        "enum": ["flat", "adaptive"]
+      },
+      {
         "key": "budgetDailyPercent",
         "title": "Daily budget (% of weekly)",
-        "description": "Today's share of the weekly subscription limit. New unattended work pauses when today's use reaches it, and resumes after local midnight.",
+        "description": "The flat cap: each budget day's share of the weekly subscription limit. A budget day starts at the weekly reset's time of day. New unattended work pauses when today's use reaches the cap, and resumes when the next budget day starts.",
         "type": "integer",
         "default": 15,
         "minimum": 1,
@@ -122,7 +130,7 @@
       {
         "key": "budgetTimezone",
         "title": "Budget time zone",
-        "description": "IANA zone whose midnight starts a new budget day, e.g. Asia/Kolkata. Empty: this Mac's zone. An unknown name falls back to this Mac's zone with a warning.",
+        "description": "IANA zone times are shown in, e.g. Asia/Kolkata. Budget days start at the weekly reset's time of day; only when the reset is unknown does local midnight in this zone start one. Empty: this Mac's zone. An unknown name falls back to this Mac's zone with a warning.",
         "type": "string",
         "default": "",
         "maxLength": 64,
@@ -149,7 +157,15 @@
       {
         "key": "budgetCreditDailyUsd",
         "title": "Daily API credit cap (USD)",
-        "description": "Daily credit cap across API keys; needs an admin key (later). 0 = no cap.",
+        "description": "Daily credit cap across API keys; enforcing it needs an admin key (later). 0 = no cap; the panel shows a suggested value.",
+        "type": "number",
+        "default": 0,
+        "minimum": 0
+      },
+      {
+        "key": "budgetCreditMonthlyLimitUsd",
+        "title": "Monthly API credit limit (USD)",
+        "description": "Your monthly API credit limit, if you know it. The panel then suggests a daily credit cap of this divided by the days in the month; otherwise it suggests $5/day. 0 = unknown.",
         "type": "number",
         "default": 0,
         "minimum": 0
