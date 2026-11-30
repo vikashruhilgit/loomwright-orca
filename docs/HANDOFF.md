@@ -240,8 +240,10 @@ session whose `LOOMWRIGHT_CLAIM_HOLDER` (or command prefix) is the holder may ru
 
 ### Where merge-step reads the settings
 
-From the plugin's store file, read-only: `storage.json` in Orca's plugins-data folder, key
-`project:<owner>/<repo>` (docs/PROJECTS.md; the same folder the settings guard protects). There is
+From the plugin's store file, read-only: `storage.json` in the store folder `src/store-path.ts`
+resolves ([PROJECTS.md](PROJECTS.md#which-folder): `LOOMWRIGHT_GUARD_STORE`, else the installed
+plugin's folder, else the single dev-load folder holding it, else `plugin store unreadable: <why>`),
+key `project:<owner>/<repo>` (the same folder the settings guard protects). There is
 no CLI path to an installed plugin's worker: `orca plugin dev request` reaches development
 plugins only ("Installed plugins are refused"), and Orca 1.4.277 has no `orca plugin request`. A
 repo that is not set up is `ask-owner`, without reading the PR.

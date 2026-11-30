@@ -30,16 +30,96 @@ One entry per repo, key `project:<owner>/<repo>` (lower-cased), in Orca's storag
 ([HANDOFF.md](HANDOFF.md#where-merge-step-reads-the-settings)).
 
 Orca keeps a plugin's storage in `<Orca user data>/plugins-data/<plugin key>/storage.json`. The
-key is `loomwright-orca`, prefixed by its source when Orca loads it from a folder:
-`local.loomwright-orca`. On macOS, as loaded today:
+plugin key is the manifest id prefixed by where the plugin came from: `vikashruhilgit.loomwright-orca`
+for the install from GitHub (`orca plugin install`), `local.loomwright-orca` for a folder or dev
+load. On macOS, with the plugin installed:
 
 ```
-~/Library/Application Support/orca/plugins-data/local.loomwright-orca/storage.json
+~/Library/Application Support/orca/plugins-data/vikashruhilgit.loomwright-orca/storage.json
 ```
 
-Linux: `~/.config/orca/plugins-data/…`; Windows: `%APPDATA%\orca\plugins-data\…`. The panel prints
-the folder it found. `settings.json` (the plugin's Settings) and `secrets.json` sit beside it, and
-are protected the same way.
+Linux: `~/.config/orca/plugins-data/…`; Windows: `%APPDATA%\orca\plugins-data\…`. The Projects
+panel prints the folder the CLIs and the hook read (or why there is none). `settings.json` (the
+plugin's Settings) and `secrets.json` sit beside it, and are protected the same way.
+
+### Which folder
+
+A machine that has run both a dev load and the install has both folders, and the `local.` one goes
+stale once the install is used. The worker, the bot CLIs (merge-step, claim-step, handoff-step,
+reply-step) and the claim-guard hook all resolve the store with one function,
+`resolveStore` in `src/store-path.ts`:
+
+1. **`LOOMWRIGHT_GUARD_STORE`** (a `storage.json` path), when set: explicit beats discovered. Agents
+   are refused setting or unsetting it ([GUARD.md](GUARD.md)), so it stays an owner and test tool.
+2. **The installed plugin**, from Orca's install record `<Orca user data>/plugins/plugins.lock.json`
+   (keys `<source>.loomwright-orca`, bundled entries ignored; dev loads are never in it). Its folder
+   is used whether or not Orca has made it yet; a handoff-log write makes it (mode 700), and Orca
+   writes `storage.json` into it on the first panel save. A non-`local.` install wins over a
+   `local.` one, so nothing is read from or written to a stale `local.` store while an install is
+   recorded.
+3. **With no install recorded:** the single `[<source>.]loomwright-orca` folder that holds
+   `storage.json` (a dev load).
+4. **Otherwise it fails, never guesses:** two installs, two candidate folders with no install, or an
+   unreadable lock file is ambiguous; no candidate at all is "no store". merge-step reports
+   `plugin store unreadable: <why>`; the handoff log is not written and the CLI's `log.note` says
+   why; the hook refuses a PR write when the store is ambiguous (it needs project policy) with the
+   message and lets everything else run, and with no store at all applies no project policy
+   (nothing is set up), as before; the Projects panel shows the message; the Work panel shows it as the log's error.
+
+| Install recorded | `local.` store | Env | Result |
+| --- | --- | --- | --- |
+| `vikashruhilgit.` | none | unset | installed folder (made on first write) |
+| none | has `storage.json` | unset | the `local.` folder |
+| `vikashruhilgit.` | has `storage.json` | unset | installed folder |
+| none | none | unset | no store (fail) |
+| any | any | set | the env file's folder |
+| two installs, or none and two folders with `storage.json`, or lock unreadable | any | unset | ambiguous (fail) |
+
+Tests: `src/store-path.test.ts` (the table), `hooks/claim-guard/src/e2e.test.ts` (the compiled
+hook on a temp HOME), `cli/src/handoff-step.test.ts` (`logTargetOf`).
+
+**Limit:** the lock file does not say whether a plugin is disabled (Orca keeps `disabledPlugins` in
+its settings database, `profiles/<id>/profile-state.db`), so a disabled install still wins. To work
+against a dev load while a disabled install is present, the owner sets `LOOMWRIGHT_GUARD_STORE`.
+The worker itself has no way to learn its own plugin key (the worker API does not expose it), so
+a dev-loaded worker next to an install reads the install's folder for the handoff log and push
+approvals, like the CLIs.
+
+**Evidence for the folder name** (read on this Mac 2026-11-30, Orca 1.4.277, read-only):
+- Orca's uninstall removes `join(pluginsDataDir, pluginKey)` (`iRt`/`aRt` in
+  `Orca.app/…/app.asar.unpacked/out/main/chunks/orcad-retained-source-*.js`, with
+  `pluginsDataDir = join(userDataPath, "plugins-data")`), and refuses a key that is not a
+  qualified `<source>.<id>`.
+- `plugins/plugins.lock.json` records the install as `"vikashruhilgit.loomwright-orca"`
+  (`source.kind: git`, `resolvedCommit 29bae6a`); `orca plugin list --json` reports the same
+  `pluginKey`.
+- `plugins-data/audit.log` records the dev load's writes as actor `plugin:local.loomwright-orca`,
+  method `storage.set`, and they are in `plugins-data/local.loomwright-orca/storage.json`: the
+  storage folder is the plugin key.
+- `plugins-data/vikashruhilgit.loomwright-orca/` did not exist yet: the installed plugin had not
+  stored anything. The resolver on this Mac returned `how: installed` for that folder.
+
+### Moving an old dev store's handoff log
+
+Not automatic. Before this change the CLIs wrote the handoff log into the folder holding
+`storage.json`, which on a Mac with only a past dev load was `local.loomwright-orca`. To carry it
+to the installed store, the owner runs once, from a plain terminal (agents are refused writes to
+both folders), after checking that `orca plugin list` shows `vikashruhilgit.loomwright-orca`
+enabled:
+
+```sh
+D="$HOME/Library/Application Support/orca/plugins-data"
+L="$D/local.loomwright-orca/handoff-log.jsonl"
+N="$D/vikashruhilgit.loomwright-orca/handoff-log.jsonl"
+mkdir -p -m 700 "$D/vikashruhilgit.loomwright-orca"
+# Old lines first, then any the installed store already has, so the file stays in time order.
+if [ -f "$N" ]; then cat "$L" "$N" > "$N.new"; else cat "$L" > "$N.new"; fi && mv "$N.new" "$N"
+```
+
+Run it while no bot is mid-handoff (a CLI appending between the `cat` and the `mv` would lose that
+line). The `local.` copy can stay (nothing reads it while the install is recorded).
+`storage.json` is not copied: the owner sets projects up again in the installed plugin's panel,
+which reads GitHub's protection fresh.
 
 ## The guard
 

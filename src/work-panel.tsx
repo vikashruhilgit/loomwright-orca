@@ -200,7 +200,7 @@ export default function Panel() {
         <Stack gap="xs">
           <Text muted size="xs">
             {s.log.error
-              ? `Handoff log unreadable (${s.log.file}): ${s.log.error}`
+              ? `Handoff log unreadable${s.log.file ? ` (${s.log.file})` : ''}: ${s.log.error}`
               : s.log.missing
                 ? `No handoff log yet (${s.log.file}): rounds and replies show once a dev bot runs handoff-step.js.`
                 : `Handoff log: ${s.log.entries} entr${s.log.entries === 1 ? 'y' : 'ies'}${s.log.skipped ? `, ${s.log.skipped} unreadable line(s) skipped` : ''} (${s.log.file})`}

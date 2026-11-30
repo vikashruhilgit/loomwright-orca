@@ -9,16 +9,17 @@
 //   LOOMWRIGHT_CLAIM_CACHE_DIR      where they are kept (default <tmpdir>/loomwright-claim-guard)
 //   LOOMWRIGHT_CLAIM_GUARD_LOG      append one line per PR-write decision to this file
 //   LOOMWRIGHT_CLAIM_GH             path to gh (default: gh on PATH, then Homebrew's)
-//   LOOMWRIGHT_GUARD_STORE          the plugin store file to read project policies from (tests;
-//                                   default: storage.json in Orca's plugins-data folder)
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
+//   LOOMWRIGHT_GUARD_STORE          the plugin store file to read project policies from (owner and
+//                                   tests; default: src/store-path.ts's resolution)
+import { appendFileSync, mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync } from 'node:fs'
 import { homedir, platform, tmpdir } from 'node:os'
 import { approvalsDir, fsApprovalStore } from '../../../src/approvals-fs'
 import { ghClient, ghRunner, gitRunner, listLabeledPrs, parseGitHubRemote } from '../../../src/gh'
 import { CLAIM_LABEL, isValidHolder } from '../../../src/claim'
 import { findWrites } from '../../../src/guard'
 import { policiesFromStore } from '../../../src/policy'
-import { guardPaths, installedGuardDirs, pluginsDataDir, settingsStoreDir } from '../../../src/settings-guard'
+import { guardPaths, installedGuardDirs } from '../../../src/settings-guard'
+import { resolveStoreOnDisk } from '../../../src/store-path'
 import { cached, denyOutput, evaluate, parseOwners, type CacheStore, type HookDeps, type HookPayload } from './core'
 
 declare const process: {
@@ -32,18 +33,6 @@ declare const __filename: string
 function ownGuardDir(): string | null {
   const at = __filename.replace(/\\/g, '/').lastIndexOf('/lib/hooks/claim-guard/src/')
   return at > 0 ? __filename.replace(/\\/g, '/').slice(0, at) : null
-}
-
-function storeFile(env: Record<string, string | undefined>, home: string): string {
-  if (env.LOOMWRIGHT_GUARD_STORE) return env.LOOMWRIGHT_GUARD_STORE
-  const dataDir = pluginsDataDir(platform(), home, env.APPDATA)
-  let entries: string[] = []
-  try {
-    entries = readdirSync(dataDir)
-  } catch {
-    entries = []
-  }
-  return `${settingsStoreDir(dataDir, entries, (dir) => existsSync(`${dir}/storage.json`))}/storage.json`
 }
 
 function readJson(file: string): unknown {
@@ -101,8 +90,13 @@ function realDeps(env: Record<string, string | undefined>): HookDeps {
   const store = fileCache(env.LOOMWRIGHT_CLAIM_CACHE_DIR || `${tmpdir()}/loomwright-claim-guard`)
   const holder = (env.LOOMWRIGHT_CLAIM_HOLDER ?? '').trim()
   const home = homedir()
-  const storePath = storeFile(env, home)
-  const storeDir = storePath.replace(/[\\/][^\\/]*$/, '')
+  // The store (src/store-path.ts). None at all: nothing is set up on this machine, so no project
+  // policy applies. Ambiguous: a PR write needs project policy and which policy is live is
+  // unknown, so projects() throws and main() refuses that write with the resolver's message;
+  // anything else runs. Either way the settings guard still protects every
+  // [<source>.]loomwright-orca folder by pattern.
+  const pluginStore = resolveStoreOnDisk(env, home)
+  const storeDir = pluginStore.ok ? pluginStore.dir : null
   let userSettings = ''
   try {
     userSettings = readFileSync(`${home}/.claude/settings.json`, 'utf8')
@@ -112,8 +106,12 @@ function realDeps(env: Record<string, string | undefined>): HookDeps {
   const own = ownGuardDir()
   const guardDirs = [...new Set([...(own ? [own] : []), ...installedGuardDirs(userSettings)])]
   return {
-    projects: () => policiesFromStore(readJson(storePath)),
-    approvals: fsApprovalStore(approvalsDir(storeDir)),
+    projects: () => {
+      if (pluginStore.ok) return policiesFromStore(readJson(pluginStore.file))
+      if (pluginStore.how === 'none') return []
+      throw new Error(`Loomwright store: ${pluginStore.message}`)
+    },
+    approvals: storeDir ? fsApprovalStore(approvalsDir(storeDir)) : null,
     paths: guardPaths({ platform: platform(), home, appData: env.APPDATA, guardDirs, storeDir }),
     realpath: resolveReal,
     async remoteRepo(path, remote) {

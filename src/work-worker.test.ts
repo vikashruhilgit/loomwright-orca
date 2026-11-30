@@ -91,6 +91,19 @@ test('answers from a 30 s cache unless forced; repeat requests share one read', 
   await worker.deactivate()
 })
 
+test('an ambiguous store: the log is reported unreadable with the reason, and no folder is read', async () => {
+  const { d, calls } = deps({
+    storeDir: () => {
+      throw new Error('Loomwright store: two installs. Not guessing')
+    }
+  })
+  const { worker } = await start(d)
+  const s = await worker.request('work.status')
+  assert.deepEqual([s.log.file, s.log.missing, s.log.error], ['', true, 'Loomwright store: two installs. Not guessing'])
+  assert.equal(calls.some((c) => c.startsWith('read ')), false)
+  await worker.deactivate()
+})
+
 test('no log yet, a bot list that fails, and the worker never writes storage', async () => {
   const { d } = deps({
     readText: () => null,

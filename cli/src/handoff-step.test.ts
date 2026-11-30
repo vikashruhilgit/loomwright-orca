@@ -11,7 +11,7 @@ import { parseHandoff } from '../../src/handoff'
 import { handoffStep, isWorkerRefusal, MAX_ROUND, notReady, orcaSender, parseHandoffArgs, type HandoffArgs, type SendOutcome, type SendRequest } from './handoff-step-core'
 import { parsePrView } from '../../src/merge'
 import { formatLogEntry, parseLog, type LogEntry } from '../../src/handoff-log'
-import { fileLogWriter, storeLogFile } from './log-writer'
+import { fileLogWriter, logTargetOf, storeLogFile } from './log-writer'
 
 const REPO = 'acme/widgets'
 const SHA = 'a'.repeat(40)
@@ -375,8 +375,8 @@ test('storeLogFile: a --store override puts the log beside that file, only when 
   const dir = mkdtempSync(`${tmpdir()}/lwo-store-`)
   try {
     writeFileSync(`${dir}/storage.json`, '{}')
-    assert.equal(storeLogFile(`${dir}/storage.json`), `${dir}/handoff-log.jsonl`)
-    assert.equal(storeLogFile(`${dir}/missing.json`), null)
+    assert.deepEqual(storeLogFile(`${dir}/storage.json`), { file: `${dir}/handoff-log.jsonl` })
+    assert.equal(storeLogFile(`${dir}/missing.json`).file, null)
     const entry: LogEntry = { v: 1, at: '2026-11-28T12:00:00.000Z', event: 'parked-pickup', repo: REPO, pr: 7, holder: 'pr-merge', via: 'unpark' }
     assert.equal(fileLogWriter(storeLogFile(`${dir}/storage.json`))(entry).written, true)
     assert.equal(fileLogWriter(storeLogFile(`${dir}/storage.json`))(entry).written, true)
@@ -384,4 +384,23 @@ test('storeLogFile: a --store override puts the log beside that file, only when 
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('logTargetOf: makes only a not-yet-created installed store; ambiguous or none writes nothing', () => {
+  const ok = (how: 'env' | 'installed' | 'single', dir: string) => ({ ok: true as const, how, dir, file: `${dir}/storage.json`, pluginKey: null })
+  const D = '/d/plugins-data/vikashruhilgit.loomwright-orca'
+  assert.deepEqual(logTargetOf(ok('installed', D), () => true), { file: `${D}/handoff-log.jsonl` })
+  assert.deepEqual(logTargetOf(ok('installed', D), () => false), { file: `${D}/handoff-log.jsonl`, mkdir: D })
+  assert.equal(logTargetOf(ok('single', '/d/plugins-data/local.loomwright-orca'), () => false).file, null)
+  assert.equal(logTargetOf(ok('env', '/tmp/gone'), () => false).file, null)
+  assert.deepEqual(logTargetOf({ ok: false, how: 'ambiguous', message: 'two installs' }), { file: null, note: 'handoff log not written: two installs' })
+  assert.equal(logTargetOf({ ok: false, how: 'none', message: 'x' }).file, null)
+
+  const made: string[] = []
+  const writes: string[] = []
+  const entry: LogEntry = { v: 1, at: '2026-11-28T12:00:00.000Z', event: 'parked-pickup', repo: REPO, pr: 7, holder: 'pr-merge', via: 'unpark' }
+  const out = fileLogWriter({ file: `${D}/handoff-log.jsonl`, mkdir: D }, (p) => void writes.push(p), (p) => void made.push(p))(entry)
+  assert.deepEqual(out, { written: true, file: `${D}/handoff-log.jsonl` })
+  assert.deepEqual(made, [D])
+  assert.deepEqual(writes, [`${D}/handoff-log.jsonl`])
 })

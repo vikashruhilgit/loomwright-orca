@@ -6,8 +6,9 @@ Object.defineProperty(exports, "__esModule", { value: true });
 // head is still the SHA it evaluated. Exit 0 with a decision; 1 when --apply was refused; 2 on
 // bad arguments or a GitHub read that failed.
 //
-// Settings are read, read-only, from the plugin's store (`storage.json` in Orca's plugins-data
-// folder, docs/PROJECTS.md). `orca plugin dev request` reaches development plugins only, and
+// Settings are read, read-only, from the plugin's store (`storage.json` in the folder
+// src/store-path.ts resolves, docs/PROJECTS.md); an ambiguous or missing store is reported, never
+// guessed. `orca plugin dev request` reaches development plugins only, and
 // installed plugins have no CLI request path, so the store file is the one source that works for
 // both. `--store <file>` reads another file instead: for tests; the output names the source.
 //
@@ -17,19 +18,13 @@ Object.defineProperty(exports, "__esModule", { value: true });
 const node_fs_1 = require("node:fs");
 const node_os_1 = require("node:os");
 const gh_1 = require("../../src/gh");
-const settings_guard_1 = require("../../src/settings-guard");
+const store_path_1 = require("../../src/store-path");
 const merge_step_core_1 = require("./merge-step-core");
 const log_writer_1 = require("./log-writer");
+/** storage.json of the store src/store-path.ts resolves, or why there is none to read. */
 function storeFile() {
-    const dataDir = (0, settings_guard_1.pluginsDataDir)((0, node_os_1.platform)(), (0, node_os_1.homedir)(), process.env.APPDATA);
-    let entries = [];
-    try {
-        entries = (0, node_fs_1.readdirSync)(dataDir);
-    }
-    catch {
-        entries = [];
-    }
-    return `${(0, settings_guard_1.settingsStoreDir)(dataDir, entries, (dir) => (0, node_fs_1.existsSync)(`${dir}/storage.json`))}/storage.json`;
+    const r = (0, store_path_1.resolveStoreOnDisk)(process.env);
+    return r.ok ? { file: r.file } : { error: r.message };
 }
 function readStore(file, override) {
     const source = override ? `${file} (--store override)` : file;
@@ -57,7 +52,12 @@ async function main() {
         const result = await (0, merge_step_core_1.mergeStep)(args, {
             run,
             github: (0, gh_1.ghClient)(run),
-            readStore: () => (args.store ? readStore(args.store, true) : readStore(storeFile(), false)),
+            readStore: () => {
+                if (args.store)
+                    return readStore(args.store, true);
+                const at = storeFile();
+                return 'file' in at ? readStore(at.file, false) : { source: 'plugin store (unresolved)', error: at.error };
+            },
             now: () => Date.now(),
             log: (0, log_writer_1.fileLogWriter)((0, log_writer_1.storeLogFile)(args.store))
         });

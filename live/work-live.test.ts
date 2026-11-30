@@ -7,14 +7,13 @@
 //
 // LOOMWRIGHT_LIVE_STORE reads the handoff log beside that file instead of this machine's store
 // (the log merge-step / claim-step write with `--store` it), so a live check can use a temp store.
-import { existsSync, readdirSync, readFileSync } from 'node:fs'
-import { homedir, platform } from 'node:os'
+import { existsSync, readFileSync } from 'node:fs'
 import { assert, mockHost, mount, test } from 'orca/testing'
 import { claimsFrom, type Claim } from '../src/claim'
 import { ghClient, ghRunner } from '../src/gh'
 import { HANDOFF_LOG_FILE, parseLog } from '../src/handoff-log'
 import { listBots, orcaCli } from '../src/orca-cli'
-import { pluginsDataDir, settingsStoreDir } from '../src/settings-guard'
+import { resolveStoreOnDisk } from '../src/store-path'
 import { buildProjectWork, claimCandidates, listOpenPulls, sortWarnings } from '../src/work'
 import * as panel from '../src/work-panel'
 import type { WorkStatus } from '../src/work-protocol'
@@ -32,8 +31,8 @@ test(`live Work view of ${REPO} (read-only)`, async () => {
   const run = ghRunner()
   const github = ghClient(run)
   const pulls = await listOpenPulls(run, REPO)
-  const dataDir = pluginsDataDir(platform(), homedir(), process.env.APPDATA)
-  const dir = settingsStoreDir(dataDir, existsSync(dataDir) ? readdirSync(dataDir) : [], (d) => existsSync(`${d}/storage.json`))
+  const store = resolveStoreOnDisk(process.env)
+  const dir = store.ok ? store.dir : `<${store.message}>`
   const override = process.env.LOOMWRIGHT_LIVE_STORE
   const file = override ? `${override.slice(0, override.lastIndexOf('/'))}/${HANDOFF_LOG_FILE}` : `${dir}/${HANDOFF_LOG_FILE}`
   const text = existsSync(file) ? readFileSync(file, 'utf8') : null

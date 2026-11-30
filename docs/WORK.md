@@ -60,10 +60,11 @@ repo or PR in them, and the round is only in the handoff's body. GitHub has neit
 CLIs append one JSON line each time they act to
 
 ```
-<Orca user data>/plugins-data/[local.]loomwright-orca/handoff-log.jsonl
+<Orca user data>/plugins-data/<plugin key>/handoff-log.jsonl
 ```
 
-beside `storage.json` (the folder `merge-step` reads, [PROJECTS.md](PROJECTS.md#where-it-is-on-disk)):
+beside `storage.json`, in the store folder every reader and writer resolves the same way
+([PROJECTS.md](PROJECTS.md#which-folder): the installed plugin's folder when one is installed):
 
 - `handoff-step.js`: every attempt that got past the readiness check (a claim write may have
   happened): `{"v":1,"at":…,"event":"handoff","repo","pr","round","devBot","to","head","ok","refused"?,"sentAs"?,"reason"}`.
@@ -89,9 +90,11 @@ beside `storage.json` (the folder `merge-step` reads, [PROJECTS.md](PROJECTS.md#
 Each CLI's JSON output has `log: {written, file | note}` when it logged or decided not to
 (merge-step), absent otherwise. `merge-step --store <file>` and `claim-step --store <file>` (tests)
 write the log beside that file instead, and only when that file exists; the live check below uses
-it with a temp store. When the store folder does not exist (the
-plugin never stored anything on this machine) nothing is written: the CLI does not create a folder
-Orca would not read. Text fields are flattened to one line and cut at 300 characters.
+it with a temp store. When the store is the installed
+plugin's and Orca has not made its folder yet, the CLI makes it (mode 700; Orca writes
+`storage.json` into it later). When the store is ambiguous or there is none, nothing is written and
+`log.note` says why: never into a guessed folder, so never into a stale `local.` store while an
+install is recorded. Text fields are flattened to one line and cut at 300 characters.
 
 **Who may write it.** Agents append only by running the CLIs. The settings guard
 ([PROJECTS.md](PROJECTS.md#the-guard)) refuses any agent tool call that writes into the store folder,
