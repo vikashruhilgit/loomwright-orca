@@ -148,8 +148,14 @@ whose target path is protected.
   protected value earlier on the line or loops over the line's words (`for f in …`, `read f`), or
   its name says settings, store or guard (`"$SETTINGS_FILE"`). A protected path named only in
   another argument (`printf '… ~/.claude/settings.json …' > $S/note.md`) does not count;
-- a line with `$(…)`, backticks or `<(…)` that names a protected path (the guard does not parse
-  those);
+- command substitutions (`$(…)`, backticks, `<(…)`, `>(…)`) are read like any other command: a
+  write inside one is refused as above, and its output counts as a variable the guard cannot
+  resolve, as does a variable set from it (`s=$(…)`). So the output is refused as a write target
+  (`> "$(echo ~/.claude/settings.json)"`, `tee "$s"`, `cp x "$(…)/settings.json"`) when the line
+  names a protected path, and `eval` / `bash -c` of computed text naming one is refused. A
+  substitution that only feeds a read stays allowed (`s=$(jq … ~/.claude/settings.json); echo "$s"`,
+  `grep x "$(echo ~/.claude/settings.json)"`). One the guard cannot read (unclosed, or nested more
+  than 8 deep) on a line that names a protected path is refused;
 - running `claim-guard/install.sh` / `uninstall.sh` against the real user settings (`--dry-run` and
   `--settings <another file>` are fine);
 - setting or unsetting `LOOMWRIGHT_CLAIM_GUARD`, `LOOMWRIGHT_GUARD_STORE` or `LOOMWRIGHT_CLAIM_OWNERS`

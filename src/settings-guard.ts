@@ -47,8 +47,8 @@ const STORE_RE = new RegExp(`plugins-data/+(?:[A-Za-z0-9_-]+\\.)*${PLUGIN_KEY}(?
 /** Any project's (and the user's) Claude Code settings file. */
 const CLAUDE_SETTINGS_RE = /(?:^|\/)\.claude\/settings[^/]*\.json$/i
 /** Loosely: code that names a Claude settings file, also when it builds the path from parts
- *  (`'.claude', 'settings.json'`, `".claude" / "settings.local.json"`). */
-const CLAUDE_SETTINGS_LOOSE = /\.claude\b[^\n]{0,60}?settings[\w.-]*\.json/i
+ *  (`'.claude', 'settings.json'`, `".claude" / "settings.local.json"`) or globs it (`settings*.json`). */
+const CLAUDE_SETTINGS_LOOSE = /\.claude\b[^\n]{0,60}?settings[\w.*?[\]-]*\.json/i
 /** Orca file names worth naming in code even without their folder. */
 const ORCA_NAMES = /profile-state\.db|orca-data\.json|orca-profile-index\.json|plugin-kill-list\.json|plugins\.lock\.json|\.?orca\/agent-hooks/i
 
@@ -543,6 +543,103 @@ function unresolvedHit(raw: string, vars: ReadonlyMap<string, Binding>, lineMent
   return null
 }
 
+/** A command substitution taken out of a line: `$(…)`, `` `…` ``, `<(…)`, `>(…)` (and `$((…))`). */
+type Substitution = { name: string; inner: string; text: string }
+
+const SUB_PREFIX = '__lwsub'
+const SUB_REF = new RegExp(`\\$\\{(${SUB_PREFIX}\\d+)\\}`, 'g')
+
+/** The index of the `)` closing a `(` opened just before `start`, or -1. Quotes and nested
+ *  substitutions are honoured. */
+function closeParen(line: string, start: number): number {
+  let depth = 1
+  let quote: '"' | "'" | null = null
+  for (let i = start; i < line.length; i += 1) {
+    const c = line[i]
+    if (quote === "'") {
+      if (c === "'") quote = null
+      continue
+    }
+    if (c === '\\') {
+      i += 1
+      continue
+    }
+    if (c === '"') {
+      quote = quote ? null : '"'
+      continue
+    }
+    if (quote) {
+      if (c === '$' && line[i + 1] === '(') {
+        const end = closeParen(line, i + 2)
+        if (end < 0) return -1
+        i = end
+      }
+      continue
+    }
+    if (c === "'") quote = "'"
+    else if (c === '(') depth += 1
+    else if (c === ')') {
+      depth -= 1
+      if (depth === 0) return i
+    }
+  }
+  return -1
+}
+
+/** The line with each outermost substitution replaced by `${__lwsubN}`, and what each one runs.
+ *  Single-quoted text is literal and stays. Null when a substitution does not close (the guard then
+ *  cannot read the line). Nested substitutions are left inside their parent's `inner`. */
+export function extractSubstitutions(line: string): { line: string; subs: Substitution[] } | null {
+  let out = ''
+  const subs: Substitution[] = []
+  let quote: '"' | "'" | null = null
+  const add = (inner: string, text: string) => {
+    const name = `${SUB_PREFIX}${subs.length}`
+    subs.push({ name, inner, text })
+    out += `\${${name}}`
+  }
+  for (let i = 0; i < line.length; i += 1) {
+    const c = line[i]
+    if (quote === "'") {
+      if (c === "'") quote = null
+      out += c
+      continue
+    }
+    if (c === '\\' && i + 1 < line.length) {
+      out += c + line[i + 1]
+      i += 1
+      continue
+    }
+    if (c === '"') quote = quote ? null : '"'
+    else if (c === "'" && !quote) quote = "'"
+    else if ((c === '$' && line[i + 1] === '(') || (!quote && (c === '<' || c === '>') && line[i + 1] === '(')) {
+      const end = closeParen(line, i + 2)
+      if (end < 0) return null
+      add(line.slice(i + 2, end), line.slice(i, end + 1))
+      i = end
+      continue
+    } else if (c === '`') {
+      let j = i + 1
+      let inner = ''
+      while (j < line.length && line[j] !== '`') {
+        if (line[j] === '\\' && j + 1 < line.length) {
+          inner += '`\\$'.includes(line[j + 1]) ? line[j + 1] : line[j] + line[j + 1]
+          j += 2
+        } else inner += line[j++]
+      }
+      if (j >= line.length) return null
+      add(inner, line.slice(i, j + 1))
+      i = j
+      continue
+    }
+    out += c
+  }
+  return { line: out, subs }
+}
+
+/** How deep substitutions inside substitutions are read before the guard treats the rest as unreadable. */
+const MAX_SUB_DEPTH = 8
+
 /** `orca plugin dev request <dir> project.save|project.remove|project.approvePush …`: the owner's
  *  panel path, run by an agent; and `orca plugin disable|uninstall loomwright-orca`. */
 function orcaDenial(words: readonly string[]): boolean {
@@ -612,25 +709,59 @@ export function guardUpdateCommand(line: string, ctx: GuardContext): string | nu
 export function shellDenial(line: string, ctx: GuardContext): string | null {
   // The one way an agent may change an installed guard's checkout: its own update.sh, exactly.
   if (guardUpdateCommand(line, ctx)) return null
-  const { commands, substitution } = parseShell(line)
+  return lineDenial(line, ctx, ctx.cwd, new Map(), mentionsProtected(line, ctx), 0)
+}
+
+/** One shell line (the tool call's, or a substitution's inner command), run from `startCwd` with
+ *  the variables the enclosing line had set (`inherited`). `mentions` says the whole tool call
+ *  names a protected path, which an unresolvable target may then be fed.
+ *
+ *  A substitution is read like any other command: its inner command is checked for writes, and its
+ *  output stands in the outer line as a variable the guard cannot resolve (`${__lwsubN}`). So
+ *  `s=$(jq … ~/.claude/settings.json)` and `grep x "$(echo ~/.claude/settings.json)"` stay reads,
+ *  while `> "$(echo ~/.claude/settings.json)"`, `tee "$s"` after it, and `eval "$(…)"` are refused. */
+function lineDenial(line: string, ctx: GuardContext, startCwd: string | null, inherited: ReadonlyMap<string, Binding>, mentions: boolean, depth: number): string | null {
+  const extracted = depth < MAX_SUB_DEPTH ? extractSubstitutions(line) : null
+  const parsedLine = extracted ? extracted.line : line
+  const subs = extracted ? extracted.subs : []
+  const { commands, substitution } = parseShell(parsedLine)
   const paths = ctx.paths
-  const mentions = mentionsProtected(line, ctx)
-  if (substitution && mentions) {
+  if (!extracted && substitution && mentions) {
+    // A substitution that does not close, or nested past MAX_SUB_DEPTH: the guard cannot read it.
     return denyText(line, { what: 'a protected settings file, through a command substitution the guard cannot read', path: '$(…)' })
   }
+  /** Text as typed: each `${__lwsubN}` put back as the substitution it stands for. */
+  const restore = (text: string) => (subs.length ? text.replace(SUB_REF, (all, name: string) => subs.find((s) => s.name === name)?.text ?? all) : text)
   const guardEnv = (name: string) =>
     `Loomwright settings guard: \`${line.slice(0, 200)}\` sets ${name}, which the claim guard reads, so a session it ` +
     'starts would run with the guard changed or off. Only the owner sets it, outside Claude Code (docs/GUARD.md).'
-  let cwd = ctx.cwd
-  const vars = new Map<string, Binding>()
+  let cwd = startCwd
+  const vars = new Map<string, Binding>(inherited)
+  // A substitution's output is text the guard cannot see.
+  for (const sub of subs) vars.set(sub.name, { values: [], sure: false, dynamic: true })
   const bindDynamic = (names: readonly string[]) => {
     for (const name of names) if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) vars.set(name, { values: vars.get(name)?.values ?? [], sure: false, dynamic: true })
   }
+  const checked = new Set<string>()
+  /** Each substitution's inner command, checked once, from where it runs. */
+  const checkSubs = (text: string, at: string | null): string | null => {
+    for (const match of text.matchAll(SUB_REF)) {
+      const sub = subs.find((s) => s.name === match[1])
+      if (!sub || checked.has(sub.name)) continue
+      checked.add(sub.name)
+      const refused = lineDenial(sub.inner, ctx, at, vars, mentions, depth + 1)
+      if (refused) return refused
+    }
+    return null
+  }
   for (const command of commands) {
+    // Substitutions run before the command that holds them, in the same folder.
+    const inner = checkSubs([...command.words, ...command.redirects, command.heredoc].join('\n'), cwd)
+    if (inner) return inner
     let words = command.words.map((w) => expandVars(w, vars))
     // Redirects expand like words: before this command's own `X=1` prefix takes effect.
     const redirects = command.redirects.map((r) => expandVars(r, vars))
-    const text = words.join(' ')
+    const text = restore(words.join(' '))
     if (orcaDenial(words)) return SETTINGS_DENY
     // Leading assignments: a bare `X=1` (later commands see it) or `X=1 cmd` (only cmd does).
     let i = 0
@@ -643,7 +774,10 @@ export function shellDenial(line: string, ctx: GuardContext): string | null {
       // either: it stays resolved only while every assignment agrees.
       const before = vars.get(name)
       const values = [...new Set([...(before?.values ?? []), value])]
-      vars.set(name, { values, sure: sure && values.length === 1 && !before?.dynamic && (before?.sure ?? true), dynamic: before?.dynamic ?? false })
+      // `s=$(…)`, `x=$f` (f a loop variable): it holds text the guard cannot see.
+      const fed = (value.match(VAR_TOKEN) ?? []).some((t) => vars.get(varName(t))?.dynamic)
+      const dynamic = (before?.dynamic ?? false) || fed
+      vars.set(name, { values, sure: sure && values.length === 1 && !dynamic && (before?.sure ?? true), dynamic })
       return null
     }
     while (i < words.length && /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i])) prefixes.push(words[i++])
@@ -699,6 +833,8 @@ export function shellDenial(line: string, ctx: GuardContext): string | null {
       cwd = canonical(to, cwd, paths.home)
     } else if (program === '') {
       // Assignments or a bare redirect only.
+    } else if (program === 'case') {
+      // `case WORD in`: matches a word; the pattern's `)` ends it, so the branch is its own command.
     } else if (program === 'for' || program === 'select') {
       // `for f in …`: f holds each listed word, which the body may write to.
       bindDynamic([args[0] ?? ''])
@@ -810,7 +946,7 @@ export function shellDenial(line: string, ctx: GuardContext): string | null {
     }
     if (opaque) {
       // xargs and parallel take their arguments from the pipe: the whole line is their code.
-      const code = program === 'xargs' || program === 'parallel' ? line : `${text}\n${command.heredoc}`
+      const code = program === 'xargs' || program === 'parallel' ? line : `${text}\n${restore(command.heredoc)}`
       const here = cwd ? canonical(cwd, null, paths.home) : ''
       const inProtected = !!here && (protectedHit(here, paths) !== null || /(?:^|\/)\.claude(?:\/|$)/.test(here))
       if (mentionsProtected(code, ctx) || (inProtected && /settings|storage|profile|\.json|\.db/i.test(code))) {
@@ -818,7 +954,8 @@ export function shellDenial(line: string, ctx: GuardContext): string | null {
       }
     }
   }
-  return null
+  // Substitutions no command holds as a word (`wc < $(…)`, `cat <(…)` after a dropped `<`).
+  return checkSubs(parsedLine, startCwd)
 }
 
 // --- Tool calls ----------------------------------------------------------------------------------
