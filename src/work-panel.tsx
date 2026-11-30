@@ -2,6 +2,8 @@
 // comes from `work.status` (src/work-worker.ts): the bot list, GitHub's open PRs and claim markers,
 // and the handoff log the dev bot's CLIs append to. Nothing here takes, releases or hands a claim.
 // Warnings first. Refresh: on open, every refreshSeconds (≥ 60) while visible, and on press.
+// Above it all, the daily usage budget's strip (`budget.status`, docs/BUDGET.md): read-only too,
+// except the owner's answer to the one-time import offer from the temporary scripts.
 import {
   atom,
   Badge,
@@ -22,10 +24,15 @@ import {
 } from 'orca'
 import { ago, handoffLine, type BotPresence, type PrWork, type ProjectWork, type WorkWarning } from './work'
 import type { WorkStatus } from './work-protocol'
+import type { BudgetStatus } from './budget-protocol'
+import { budgetView, importOffer } from './budget-view'
 
 const status = atom<WorkStatus | null>(null)
 const error = atom<string | null>(null)
 const loading = atom(false)
+const budget = atom<BudgetStatus | null>(null)
+const budgetError = atom<string | null>(null)
+const offerHidden = atom(false)
 
 function errorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e)
@@ -34,6 +41,12 @@ function errorText(e: unknown): string {
 export async function refresh(force = false): Promise<void> {
   if (read(loading)) return
   set(loading, true)
+  try {
+    set(budget, await plugin.request('budget.status', undefined, { timeoutMs: 30_000 }))
+    set(budgetError, null)
+  } catch (e) {
+    set(budgetError, `Could not read the daily budget: ${errorText(e)}`)
+  }
   try {
     set(status, await plugin.request('work.status', force ? { force: true } : undefined, { timeoutMs: 90_000 }))
     set(error, null)
@@ -66,6 +79,56 @@ export function setup(ctx: PanelContext): () => void {
   }
   ctx.signal.addEventListener('abort', stop)
   return stop
+}
+
+async function answerImport(accept: boolean): Promise<void> {
+  set(offerHidden, true)
+  if (!accept) return
+  try {
+    await plugin.request('budget.import', { accept: true })
+  } catch (e) {
+    set(budgetError, `Import failed: ${errorText(e)}`)
+  }
+  await refresh(true)
+}
+
+function BudgetStrip() {
+  const s = read(budget)
+  const failed = read(budgetError)
+  if (!s) return failed ? <Callout tone="warning">{failed}</Callout> : null
+  const view = budgetView(s)
+  const offer = read(offerHidden) ? null : importOffer(s)
+  return (
+    <Stack gap="xs">
+      {failed ? <Callout tone="warning">{failed}</Callout> : null}
+      {view.alerts.map((a) => (
+        <Callout key={a.text} tone={a.tone === 'danger' ? 'danger' : 'warning'}>
+          {a.text}
+        </Callout>
+      ))}
+      {view.lines.map((line) => (
+        <Text key={line} size="sm">
+          {line}
+        </Text>
+      ))}
+      {offer ? (
+        <Row gap="xs" wrap>
+          <Text size="sm">{offer}</Text>
+          <Button variant="solid" onPress={() => answerImport(true)}>
+            Import
+          </Button>
+          <Button variant="ghost" onPress={() => answerImport(false)}>
+            Not now
+          </Button>
+        </Row>
+      ) : null}
+      {view.notes.map((n) => (
+        <Text key={n} muted size="xs">
+          {n}
+        </Text>
+      ))}
+    </Stack>
+  )
 }
 
 function Warnings({ list }: { list: WorkWarning[] }) {
@@ -181,6 +244,7 @@ export default function Panel() {
           Refresh
         </Button>
       </Row>
+      <BudgetStrip />
       {failed ? <Callout tone="danger">{failed}</Callout> : null}
       <Warnings list={s?.warnings ?? []} />
       {s?.botsError ? (

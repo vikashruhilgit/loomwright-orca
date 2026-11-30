@@ -81,7 +81,8 @@ import {
   type GuardPaths
 } from './settings-guard'
 import { resolveStoreOnDisk, storeDirOrThrow } from './store-path'
-import { nodeBudgetFs, PROBE_ARGS, PROBE_TIMEOUT_MS, probeEnv, registerBudget, type BudgetDeps } from './budget-worker'
+import { TEMP_DIR_NAME } from './budget-migrate'
+import { harnessBudgetDeps, isPluginHarness, nodeBudgetFs, PROBE_ARGS, probeFailureText, PROBE_TIMEOUT_MS, probeEnv, registerBudget, type BudgetDeps } from './budget-worker'
 import { runBudget } from '../cli/src/budget-core'
 import { nodeBudgetDeps } from '../cli/src/budget-fs'
 import { listOpenPulls } from './work'
@@ -810,6 +811,28 @@ function realWorkDeps(): WorkDeps {
   }
 }
 
+/** Each bot home's `.claude/settings.local.json` env NAMES (S3: does it carry the marker?). The
+ *  values are dropped as soon as the file is parsed; nothing here logs or returns them. */
+function botEnvNames(botsDir: string): { name: string; envNames: string[] | null }[] {
+  let homes: string[] = []
+  try {
+    homes = readdirSync(botsDir)
+  } catch {
+    return []
+  }
+  return homes
+    .filter((name) => !name.startsWith('.') && existsSync(`${botsDir}/${name}/bot.json`))
+    .map((name) => {
+      try {
+        const settings = JSON.parse(readFileSync(`${botsDir}/${name}/.claude/settings.local.json`, 'utf8')) as { env?: unknown }
+        const env = settings.env && typeof settings.env === 'object' && !Array.isArray(settings.env) ? Object.keys(settings.env) : []
+        return { name, envNames: env }
+      } catch {
+        return { name, envNames: existsSync(`${botsDir}/${name}/.claude/settings.local.json`) ? null : [] }
+      }
+    })
+}
+
 /** The budget's files (atomic writes, an O_EXCL lock) and its probe: one minimal `claude -p`. */
 function realBudgetDeps(): BudgetDeps {
   const home = homedir()
@@ -820,17 +843,28 @@ function realBudgetDeps(): BudgetDeps {
     now: () => Date.now(),
     timers: true,
     fs: nodeBudgetFs(),
+    tempDir: `${home}/${TEMP_DIR_NAME}`,
+    bots: () => botEnvNames(`${home}/.orca/bots`),
+    userSettingsText: () => {
+      try {
+        return readFileSync(`${home}/.claude/settings.json`, 'utf8')
+      } catch {
+        return null
+      }
+    },
     recordWorker: (sessionId) => {
       const r = runBudget(['record', '--kind', 'worker', '--session', sessionId, '--ok', 'true'], nodeBudgetDeps(process.env))
       return { ok: r.exit === 0, note: r.exit === 0 ? String(r.stdout?.file ?? '') : r.stderr.trim().split('\n')[0] }
     },
     runProbe: () =>
       new Promise((resolve, reject) => {
-        execFile(claude(), PROBE_ARGS, { cwd: tmpdir(), timeout: PROBE_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024, env: probeEnv(process.env, pathDirs) }, (error, stdout, stderr) => {
+        const child = execFile(claude(), PROBE_ARGS, { cwd: tmpdir(), timeout: PROBE_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024, env: probeEnv(process.env, pathDirs) }, (error, stdout, stderr) => {
           // Exit status aside, the stream may still carry the rate_limit_event: parse what came.
-          if (error && !stdout.includes('rate_limit_event')) reject(new Error(`${error.message}${stderr ? `: ${stderr.trim().split('\n')[0]}` : ''}`))
+          if (error && !stdout.includes('rate_limit_event')) reject(new Error(probeFailureText(error, stdout, stderr)))
           else resolve(stdout)
-        })
+        }) as { stdin?: { end(): void } | null }
+        // No input: an open stdin makes `claude -p` wait for it before it starts (seen: 3 s+).
+        child.stdin?.end()
       })
   }
 }
@@ -843,7 +877,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     timers: true,
     runs: realRunsDeps({ execFile, readdir: readdirSync, exists: existsSync, home: homedir(), repoOfPath: (path) => repoOfPath(path, gitRunner()) }),
     work: realWorkDeps(),
-    budget: realBudgetDeps(),
+    // Never the real store under `orca plugin check` (src/budget-worker.ts isPluginHarness).
+    budget: isPluginHarness(process.env) ? harnessBudgetDeps() : realBudgetDeps(),
     storeDir: realStoreDir,
     guardPaths: realGuardPaths,
     approvals: {

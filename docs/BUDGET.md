@@ -15,7 +15,7 @@ What is built so far:
 | Budget days at the weekly reset's time (D10), flat and adaptive caps (D11), the suggested credit cap (D12) | built (this doc) |
 | The probe on the plugin worker's timer, the cache, the settings mirror, `budget.status`, fail-open warnings | built (this doc) |
 | Enforcement (Claude Code `UserPromptSubmit` / `PreToolUse`, Orca `agent.launch.before` / `agent.prompt.before` / `agent.tool.before`), `worker` history lines | built (this doc); the prompt gate needs `install.sh` re-run by the owner |
-| The Work panel strip, start-what-fits plan lines in the panel, migration from `~/.local/share/usage-budget` | later PR |
+| The Work panel strip, start-what-fits plan lines in `budget.status`, migration from `~/.local/share/usage-budget` | built (this doc) |
 
 Enforcement reads the cache only: no gate calls `claude` or the API, and no gate stops work that
 is already running.
@@ -115,8 +115,14 @@ could not be written). It never probes.
 
 **Verified live (2026-11-30 16:37Z):** one probe with the call above returned
 `seven_day` utilization 0.83, `resetsAt` 1796058000 (17:00Z), cost $0.0068; the event (ids
-removed) is `src/fixtures/budget/probe-live-2026-11-30-above.jsonl`. D1 (is the window reported
-below 75%?) is checked after that reset and recorded in the requirement.
+removed) is `src/fixtures/budget/probe-live-2026-11-30-above.jsonl`. **D1:** after that reset
+(17:11Z) the window was still reported, below the 75% threshold, as
+`unifiedWindows.seven_day.utilization: 0` (`probe-live-2026-11-30-after-reset.jsonl`).
+
+A failed call is logged with its exit code or signal and the stream's `result` line (or the last
+stderr / stdout line), and the probe's stdin is closed (an open stdin makes `claude -p` wait for it).
+On 2026-11-30 the installed plugin's probes in Orca failed with only "Command failed: <command>"; the
+cause was not visible from outside Orca and is what this detail is for.
 
 ## Enforcement
 
@@ -202,6 +208,79 @@ report; the unit tests run the compiled hooks over a temp store.
   settings; the panel's check for that comes with the Work panel strip.
 - Work-start detection reads the command text: a script that spawns `claude` itself is only caught
   when it is one of Loomwright's listed entry scripts.
+
+## The Work panel
+
+A budget strip sits at the top of the Work panel, from `budget.status`:
+
+```
+Today 3.2% of weekly (cap 15% flat · adaptive 3.3%, flat enforces) · weekly 80% (floor 95%) · budget day 1 of 7, next starts 22:30 · week resets Sun 06 Dec 22:30 · read 6 min ago (Asia/Kolkata)
+Recommended: the adaptive cap (Settings → Loomwright → Daily cap mode) …     ← while flat enforces (D11)
+Credit cap: suggested $5.00/day (suggested, set your limit); not enforced until set.   ← D12
+Usage probe: 9 today, $0.06 notional.
+```
+
+Warnings come first, above the Work panel's own:
+
+- over the cap: *Daily budget reached: new unattended work paused until 22:30 Asia/Kolkata (today
+  15.2% of weekly, cap 15%). Your own prompts still run.*
+- the weekly floor: *Weekly usage at 96%: new unattended work paused until the week resets (Sun 06
+  Dec 22:30).*
+- stale, no reading, a probe error, an ambiguous store: the decision's warning, ending *the budget
+  is not being enforced*;
+- disabled: *Daily budget off.* (a plain line).
+
+Setup notes follow: *Budget prompt gate not installed* (the `UserPromptSubmit` entry is missing
+from `~/.claude/settings.json`), *Budget does not gate bot X yet* (its `.claude/settings.local.json`
+`env` lacks `LOOMWRIGHT_UNATTENDED`; only the env names are read), the temporary scripts still in
+use with their removal command, a double-probe warning, and the plan lines planners wrote today
+(`budget plan`, read back from the history: *Queued by run R: items (reason)*).
+
+The strip is read-only: it writes no storage, settings or secrets. Its one action is the owner's
+answer to the import offer below.
+
+## Migration from the temporary scripts (S8)
+
+On start and on every `budget.status`, the worker reads (never writes) `~/.local/share/usage-budget/
+config` (`DAILY_CAP`) and `state.json`. When the cap differs from `budgetDailyPercent` (or there is a
+current baseline and no reading of our own), the strip offers *Import cap 20% and today's baseline
+0.76 from the temporary scripts?* **Import** (`budget.import {accept: true}`) sets
+`budgetDailyPercent` and, only when the temporary baseline was taken inside today's budget day,
+seeds `dayStart` in the cache (under the lock). **Not now** changes nothing. The folder's files are
+byte-for-byte unchanged either way (tested on a fixture copy).
+
+**Removal plan** (the owner or Tony, from a plain terminal):
+
+1. Wait until the plugin's own probe has a fresh reading and the Work panel's budget strip has
+   shown for a full budget day (`budget status` exits 0 or 10, not 20).
+2. Remove `--precheck …/usage-ok.sh` from each automation that has it, and disable, then delete, the
+   temporary probe automations. The Work panel lists them with the exact command ("Temporary scripts
+   still in use"), matched by name: Orca's automation list does not return prechecks, so check each
+   with `orca automations show <id>` first. On this Mac on 2026-11-30 (`orca automations list --json`):
+   - `Hourly sweep: answer bots' questions`: precheck `bash ~/.local/share/usage-budget/usage-ok.sh`
+     → `orca automations edit <id> --precheck ""`;
+   - `Usage budget watchdog (15%/day)`: runs `usage-probe.sh` in its precheck → `orca automations
+     edit <id> --disabled`, a day later `orca automations remove <id>`;
+   - `Usage budget resume (22:35 IST, after budget-day start)` and `Check usage probe after weekly
+     reset`: the temporary version's helpers → disable, then remove;
+   - `sys-keeper-watch` is named in D8 but its precheck is `~/.config/sys-keeper/check.sh`, not the
+     temporary scripts: leave it. PR #1060's automation was not in the list.
+3. Remove any `UserPromptSubmit` entry that calls the temporary scripts from `~/.claude/settings.json`
+   (none on this Mac on 2026-11-30: its only prompt hook is Orca's own).
+4. Delete `~/.local/share/usage-budget/` (or `touch ~/.local/share/usage-budget/DISABLED` first and
+   wait a day). Until then both probes may run, and the panel warns "temporary usage-budget probe
+   still scheduled (double probe cost)".
+
+Nothing in the plugin deletes that folder or edits those automations.
+
+## `orca plugin check` and the real store
+
+`orca plugin check` mounts the plugin's real `activate()` on a mock host in the author's own Node
+process. Until PR 4 the budget's worker then resolved the machine's **installed** plugin store,
+wrote its settings mirror there and spent a probe (it happened on 2026-11-30 at 16:38Z). Now, when
+`ORCA_PLUGIN_CHECK_PANELS` is set, the budget gets no store, no probe and no timer
+(`isPluginHarness`); a test mounts the real worker that way over a temp installed store and checks
+nothing is written there.
 
 ## Settings
 

@@ -299,6 +299,33 @@ The first refusal wins, and its reason says which rule refused and what to do in
   about 30 s in the live run. The hook's 15 s cache adds to that, so a just-released claim can still
   refuse for up to a minute.
 
+## The temporary usage-budget scripts
+
+The daily usage budget ([BUDGET.md](BUDGET.md)) replaces the temporary scripts in
+`~/.local/share/usage-budget/`. Their removal is an owner step, like every settings change here:
+
+1. Wait until the plugin's own probe has a fresh reading and the Work panel's budget strip has
+   shown for a full budget day (`budget status` exits 0 or 10, not 20).
+2. Remove `--precheck …/usage-ok.sh` from each automation that has it, and disable, then delete, the
+   temporary probe automations. The Work panel lists them with the exact command ("Temporary scripts
+   still in use"), matched by name: Orca's automation list does not return prechecks, so check each
+   with `orca automations show <id>` first. On this Mac on 2026-11-30 (`orca automations list --json`):
+   - `Hourly sweep: answer bots' questions`: precheck `bash ~/.local/share/usage-budget/usage-ok.sh`
+     → `orca automations edit <id> --precheck ""`;
+   - `Usage budget watchdog (15%/day)`: runs `usage-probe.sh` in its precheck → `orca automations
+     edit <id> --disabled`, a day later `orca automations remove <id>`;
+   - `Usage budget resume (22:35 IST, after budget-day start)` and `Check usage probe after weekly
+     reset`: the temporary version's helpers → disable, then remove;
+   - `sys-keeper-watch` is named in D8 but its precheck is `~/.config/sys-keeper/check.sh`, not the
+     temporary scripts: leave it. PR #1060's automation was not in the list.
+3. Remove any `UserPromptSubmit` entry that calls the temporary scripts from `~/.claude/settings.json`
+   (none on this Mac on 2026-11-30: its only prompt hook is Orca's own).
+4. Delete `~/.local/share/usage-budget/` (or `touch ~/.local/share/usage-budget/DISABLED` first and
+   wait a day). Until then both probes may run, and the panel warns "temporary usage-budget probe
+   still scheduled (double probe cost)".
+
+Nothing in the plugin deletes that folder or edits those automations.
+
 ## Verified live
 
 2026-11-28, Claude Code 2.1.332, against `vikashruhilgit/studio-sandbox` only. The hook was compiled

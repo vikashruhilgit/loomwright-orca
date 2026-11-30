@@ -29,6 +29,9 @@ import {
 import { nextState, parseProbeOutput, type ProbeOutcome } from './budget-probe'
 import type { BudgetStatus } from './budget-protocol'
 import { budgetOff, pauseText, terminalPromptIsNewWork, toolGate, unattendedKind, type UnattendedKind } from './budget-gate'
+import { BUDGET_HISTORY_FILE, budgetDay } from './budget'
+import { parseHistory } from './budget-history'
+import { botsWithoutMarker, parseTempBudget, seedableDayStart, tempAutomations, tempProbeRecent, withImportedDayStart } from './budget-migrate'
 
 export const PROBE_TIMEOUT_MS = 90_000
 export const LOCK_FILE = 'usage-budget.lock'
@@ -72,6 +75,13 @@ export type BudgetDeps = {
   /** Records a finished orchestration worker's `worker` line (S9) from its Claude session;
    *  absent: not recorded. */
   recordWorker?: (sessionId: string) => { ok: boolean; note: string }
+  /** The temporary scripts' folder (~/.local/share/usage-budget), read only (S8); absent: none. */
+  tempDir?: string
+  /** Each Orca bot and the env NAMES in its `.claude/settings.local.json` (null: unreadable);
+   *  values are never read into the result (S3). Absent: not checked. */
+  bots?: () => { name: string; envNames: string[] | null }[]
+  /** The user's Claude Code settings text, for "is the prompt gate installed?"; absent: unknown. */
+  userSettingsText?: () => string | null
 }
 
 /** What the plugin worker's own hooks ask of the budget (docs/BUDGET.md "Enforcement"). */
@@ -79,6 +89,29 @@ export type BudgetGates = {
   stop(): void
   /** agent.tool.before: a work-starting command in a terminal the budget knows is unattended. */
   toolDenial(terminalId: string | undefined, command: string): { deny: string } | null
+}
+
+/** True when this worker runs under `orca plugin check`, which mounts the plugin's real
+ *  `activate()` on a mock host in the author's own Node process (it sets ORCA_PLUGIN_CHECK_PANELS).
+ *  There the real store resolver would find the machine's INSTALLED plugin store, so the budget
+ *  must not write its mirror or cache there, nor spend a probe (seen 2026-11-30: a check run wrote
+ *  both into the installed store and ran a real probe). */
+export function isPluginHarness(env: Record<string, string | undefined>): boolean {
+  return !!env.ORCA_PLUGIN_CHECK_PANELS
+}
+
+/** The budget under the check harness: no store, no probe, no timer, nothing written. */
+export function harnessBudgetDeps(): BudgetDeps {
+  const none = () => {
+    throw new Error('orca plugin check: the worker runs on a mock host, so the budget reads and writes no store')
+  }
+  return {
+    storeDir: none,
+    fs: { readText: () => null, writeAtomic: none, createExclusive: () => false, remove: () => {}, exists: () => false },
+    runProbe: () => Promise.reject(new Error('no probe under orca plugin check')),
+    now: () => Date.now(),
+    timers: false
+  }
 }
 
 /** The real files: atomic writes in the same folder, an O_EXCL lock. */
@@ -124,6 +157,30 @@ export function probeEnv(env: Record<string, string | undefined>, pathDirs: read
   return out
 }
 
+/** Why a probe call failed, with what it printed: the exit code or signal, then the stream's
+ *  `result` line (Claude Code reports errors such as a missing login there), else the last stderr
+ *  or stdout line. "Command failed: <the command>" alone said nothing (2026-11-30). */
+export function probeFailureText(error: Error & { code?: unknown; signal?: unknown; killed?: unknown }, stdout: string, stderr: string): string {
+  const how = error.killed || error.signal ? `killed (${String(error.signal ?? 'timeout')})` : `exit ${String(error.code ?? '?')}`
+  let detail = ''
+  for (const line of stdout.split('\n').reverse()) {
+    try {
+      const raw = JSON.parse(line) as { type?: unknown; result?: unknown; subtype?: unknown; is_error?: unknown }
+      if (raw.type === 'result') {
+        detail = `result ${String(raw.subtype ?? '')}${raw.is_error ? ' (error)' : ''}: ${String(raw.result ?? '').slice(0, 200)}`
+        break
+      }
+    } catch {
+      // Not JSON: keep looking.
+    }
+  }
+  const lastLine = (text: string) => text.trim().split('\n').filter(Boolean).pop()?.slice(0, 200) ?? ''
+  const stderrLine = lastLine(stderr.replace(/^Warning: no stdin data received.*$/m, ''))
+  return [`claude ${how}`, detail || null, stderrLine ? `stderr: ${stderrLine}` : null, !detail && !stderrLine && stdout.trim() ? `stdout: ${lastLine(stdout)}` : null]
+    .filter(Boolean)
+    .join('; ')
+}
+
 function errorText(error: unknown): string {
   return (error instanceof Error ? error.message : String(error)).split('\n')[0].trim().slice(0, 300)
 }
@@ -132,6 +189,21 @@ export type ProbeRun = { ran: true; state: BudgetState } | { ran: false; why: st
 
 /** One probe: lock, call, merge into the cache, write, unlock. Exported for tests; the worker's
  *  timer is the only caller in production. */
+/** Takes the cache's lock file, or says why not. `release` removes it only if it is still ours. */
+function takeLock(deps: BudgetDeps, dir: string): { release: () => void } | { why: string } {
+  const lock = `${dir}/${LOCK_FILE}`
+  const stamp = `${deps.now()}`
+  if (!deps.fs.createExclusive(lock, stamp)) {
+    const held = Number(deps.fs.readText(lock) ?? '0')
+    if (!(deps.now() - held > LOCK_STALE_MS)) return { why: 'another probe is running (lock held)' }
+    // A dead probe's lock: take it over (remove, then race for it like a fresh one).
+    deps.fs.remove(lock)
+    if (!deps.fs.createExclusive(lock, stamp)) return { why: 'another probe took the stale lock' }
+  }
+  // Only our own lock: a takeover after we went stale must not be removed by us.
+  return { release: () => void (deps.fs.readText(lock) === stamp && deps.fs.remove(lock)) }
+}
+
 export async function probeOnce(deps: BudgetDeps, timezone: string): Promise<ProbeRun> {
   let dir: string
   try {
@@ -139,15 +211,8 @@ export async function probeOnce(deps: BudgetDeps, timezone: string): Promise<Pro
   } catch (error) {
     return { ran: false, why: `no store: ${errorText(error)}` }
   }
-  const lock = `${dir}/${LOCK_FILE}`
-  const stamp = String(deps.now())
-  if (!deps.fs.createExclusive(lock, stamp)) {
-    const held = Number(deps.fs.readText(lock) ?? '0')
-    if (!(deps.now() - held > LOCK_STALE_MS)) return { ran: false, why: 'another probe is running (lock held)' }
-    // A dead probe's lock: take it over (remove, then race for it like a fresh one).
-    deps.fs.remove(lock)
-    if (!deps.fs.createExclusive(lock, stamp)) return { ran: false, why: 'another probe took the stale lock' }
-  }
+  const lock = takeLock(deps, dir)
+  if ('why' in lock) return { ran: false, why: lock.why }
   try {
     let outcome: ProbeOutcome
     try {
@@ -163,8 +228,7 @@ export async function probeOnce(deps: BudgetDeps, timezone: string): Promise<Pro
     deps.fs.writeAtomic(file, `${JSON.stringify(state, null, 2)}\n`)
     return { ran: true, state }
   } finally {
-    // Only our own lock: a takeover after we went stale must not be removed by us.
-    if (deps.fs.readText(lock) === stamp) deps.fs.remove(lock)
+    lock.release()
   }
 }
 
@@ -249,6 +313,47 @@ export function registerBudget(orca: OrcaWorkerApi, deps: BudgetDeps): BudgetGat
     const warnings = [decision.warning, ...problems, mirrorError ? `budget settings mirror not written (${mirrorError}): the hook and CLI use the defaults` : null].filter(
       (w): w is string => !!w
     )
+    // S11: what planners queued in today's budget day (plan lines in the history).
+    let plan: BudgetStatus['plan'] = []
+    if (!storeError) {
+      try {
+        const day = budgetDay(deps.now(), decision.resetsAt, decision.timezone)
+        const { plans } = parseHistory(deps.fs.readText(`${deps.storeDir()}/${BUDGET_HISTORY_FILE}`))
+        plan = plans
+          .filter((p) => (Date.parse(p.at) || 0) >= day.start)
+          .map((p) => ({ at: p.at, runId: p.runId, queued: p.queued, reason: p.reason }))
+          .slice(-20)
+      } catch (error) {
+        orca.log(`budget: history unreadable: ${errorText(error)}`)
+      }
+    }
+    // S8: what the temporary scripts left, read only.
+    const temp = readTemp()
+    let tempInfo: BudgetStatus['temp'] = null
+    if (temp) {
+      const seed = seedableDayStart(temp.parsed, deps.now(), decision.resetsAt, decision.timezone)
+      tempInfo = {
+        dir: temp.parsed.dir,
+        dailyPercent: temp.parsed.dailyPercent,
+        baseline: seed ? seed.utilization : null,
+        probeRecent: tempProbeRecent(temp.stateText, deps.now(), 2 * 3_600_000),
+        imported: temp.parsed.dailyPercent !== null && temp.parsed.dailyPercent === settings.dailyPercent
+      }
+    }
+    if (orca.grantedCapabilities.includes('automation:read') && deps.now() - automationsReadAt > 60_000) await refreshAutomations()
+    let unmarked: string[] | null = null
+    try {
+      unmarked = deps.bots ? botsWithoutMarker(deps.bots()) : null
+    } catch {
+      unmarked = null
+    }
+    let promptGateInstalled: boolean | null = null
+    try {
+      const text = deps.userSettingsText?.()
+      promptGateInstalled = text === undefined ? null : text !== null && text.includes('# loomwright-budget-prompt')
+    } catch {
+      promptGateInstalled = null
+    }
     return {
       decision,
       settings,
@@ -258,13 +363,66 @@ export function registerBudget(orca: OrcaWorkerApi, deps: BudgetDeps): BudgetGat
       lastRun,
       storeError,
       warnings,
+      plan,
+      temp: tempInfo,
+      tempAutomations: tempAutomations(automations).map((a) => ({ id: a.id, name: a.name, enabled: a.enabled, removal: a.removal })),
+      botsWithoutMarker: unmarked,
+      promptGateInstalled,
       refreshedAt: deps.now()
     }
+  }
+
+  function readTemp() {
+    if (!deps.tempDir) return null
+    const stateText = deps.fs.readText(`${deps.tempDir}/state.json`)
+    const parsed = parseTempBudget(deps.tempDir, deps.fs.readText(`${deps.tempDir}/config`), stateText)
+    return parsed ? { parsed, stateText } : null
+  }
+
+  /** S8: the owner accepted the import: the cap into Orca's settings, and today's baseline into the
+   *  cache when it is still today's. The temporary folder is only read. */
+  async function importTemp(): Promise<{ imported: boolean; dailyPercent: number | null; seeded: boolean; why: string }> {
+    const temp = readTemp()
+    if (!temp) return { imported: false, dailyPercent: null, seeded: false, why: 'no temporary usage-budget folder' }
+    await loadSettings()
+    let dailyPercent: number | null = null
+    if (temp.parsed.dailyPercent !== null) {
+      if (!orca.grantedCapabilities.includes('settings:own')) return { imported: false, dailyPercent: null, seeded: false, why: 'settings:own is not granted' }
+      await orca.settings.set('budgetDailyPercent', temp.parsed.dailyPercent)
+      dailyPercent = temp.parsed.dailyPercent
+      await loadSettings()
+      writeMirror()
+    }
+    let seeded = false
+    const { state, storeError } = readState()
+    const prev = typeof state === 'object' && state ? state : null
+    const zone = effectiveTimezone(settings.timezone).zone
+    const seed = seedableDayStart(temp.parsed, deps.now(), prev?.resetsAt ? Date.parse(prev.resetsAt) : null, zone)
+    if (seed && !storeError) {
+      const dir = deps.storeDir()
+      const lock = takeLock(deps, dir)
+      if (!('why' in lock)) {
+        try {
+          const latest = parseBudgetState(deps.fs.readText(`${dir}/${BUDGET_STATE_FILE}`))
+          deps.fs.writeAtomic(`${dir}/${BUDGET_STATE_FILE}`, `${JSON.stringify(withImportedDayStart(typeof latest === 'object' ? latest : null, seed), null, 2)}\n`)
+          seeded = true
+        } finally {
+          lock.release()
+        }
+      }
+    }
+    orca.log(`budget: imported from the temporary scripts: cap ${dailyPercent ?? 'unchanged'}%, baseline ${seeded ? 'seeded' : 'not seeded'}`)
+    orca.panels.post('budget.changed', {})
+    return { imported: true, dailyPercent, seeded, why: seed ? 'today\'s baseline was still current' : 'the temporary baseline is not from today\'s budget day' }
   }
 
   // No "probe now" request: the probe runs only from this timer (S2), never on a request an agent
   // could send.
   orca.panels.handle('budget.status', () => status())
+  // The owner's answer to the panel's import offer (S8). Declining changes nothing.
+  orca.panels.handle('budget.import', async (input) =>
+    input?.accept === true ? importTemp() : { imported: false, dailyPercent: null, seeded: false, why: 'declined' }
+  )
 
   if (orca.grantedCapabilities.includes('settings:own')) {
     orca.settings.onDidChange(() => {
@@ -298,13 +456,15 @@ export function registerBudget(orca: OrcaWorkerApi, deps: BudgetDeps): BudgetGat
   /** Terminals the budget knows are unattended, and how many Orca prompts each has had. */
   const terminals = new Map<string, { kind: UnattendedKind; prompts: number; recorded: boolean }>()
   let automationPrompts: string[] = []
+  let automations: { id: string; name: string; enabled: boolean }[] = []
   let automationsReadAt = 0
 
   async function refreshAutomations(): Promise<void> {
     if (!orca.host.has('automation.list')) return
     try {
-      const { automations } = await orca.host.call('automation.list', {})
-      automationPrompts = automations.filter((a) => a.enabled).map((a) => a.prompt)
+      const listed = (await orca.host.call('automation.list', {})).automations
+      automationPrompts = listed.filter((a) => a.enabled).map((a) => a.prompt)
+      automations = listed.map((a) => ({ id: a.id, name: a.name, enabled: a.enabled }))
       automationsReadAt = deps.now()
     } catch (error) {
       orca.log(`budget: automation.list failed: ${errorText(error)}`)

@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { BUDGET_SETTINGS_FILE, BUDGET_STATE_FILE, parseBudgetState, parseSettingsMirror } from './budget'
-import { LOCK_FILE, LOCK_STALE_MS, nodeBudgetFs, PROBE_ARGS, probeEnv, probeOnce, registerBudget, type BudgetDeps } from './budget-worker'
+import { harnessBudgetDeps, isPluginHarness, LOCK_FILE, LOCK_STALE_MS, nodeBudgetFs, PROBE_ARGS, probeEnv, probeFailureText, probeOnce, registerBudget, type BudgetDeps } from './budget-worker'
 
 declare const process: { cwd(): string }
 
@@ -335,4 +335,144 @@ test('S9: a dispatched worker\'s terminal reaching done records one worker line 
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+// --- PR 4: plan lines, migration, setup checks (S3, S8, S11) -------------------------------------
+
+function tempFolder(cap: string, dayStartTs: number | null): string {
+  const dir = mkdtempSync(`${tmpdir()}/usage-budget-temp-`)
+  writeFileSync(`${dir}/config`, `# Daily share of the weekly limit.\nDAILY_CAP=${cap}\n`)
+  writeFileSync(`${dir}/state.json`, JSON.stringify({ utilization: 0.8, resetsAt: Date.parse('2026-12-06T17:00:00Z') / 1000, day_start_utilization: 0.76, day_start_ts: dayStartTs, daily_cap: Number(cap), ts: NOW / 1000 - 600, probe_error: null }))
+  writeFileSync(`${dir}/usage-ok.sh`, '#!/bin/bash\nexit 0\n')
+  return dir
+}
+
+function snapshot(dir: string): string[] {
+  return readdirSync(dir).sort().map((f) => `${f}:${readFileSync(`${dir}/${f}`, 'utf8')}`)
+}
+
+async function withExtras(dir: string, extra: Partial<BudgetDeps>, automations: { id: string; name: string }[] = []) {
+  let api: OrcaWorkerApi | null = null
+  const worker = await mountWorker(
+    { default: (orca: OrcaWorkerApi) => void ((api = orca), registerBudget(orca, { ...deps(dir), ...extra })) },
+    {
+      host: mockHost({
+        settings: { budgetTimezone: 'Asia/Kolkata' } as never,
+        results: { 'automation.list': { automations: automations.map((a) => ({ ...a, agent: 'claude', prompt: 'p', promptTruncated: false, projectId: null, hostId: null, workspaceId: null, workspaceMode: 'existing', schedule: null, timezone: 'UTC', enabled: true, nextRunAt: null, lastRunAt: null, createdByThisPlugin: false })), truncated: false } }
+      })
+    }
+  )
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  return { worker, orca: api! }
+}
+
+test('S11: budget plan lines from today\'s budget day are read back by budget.status', async () => {
+  const dir = tempStore()
+  try {
+    writeFileSync(`${dir}/usage-history.jsonl`, [
+      JSON.stringify({ v: 1, event: 'plan', at: '2026-11-29T10:00:00Z', runId: 'old', queued: ['x'], reason: 'yesterday' }),
+      JSON.stringify({ v: 1, event: 'plan', at: '2026-11-30T16:00:00Z', runId: 'run-9', queued: ['i3', 'i4'], reason: 'budget: daily, resumes 2026-11-30T17:00:00.000Z' })
+    ].join('\n') + '\n')
+    const { worker } = await withExtras(dir, {})
+    const status = await worker.request('budget.status')
+    assert.deepEqual(status.plan, [{ at: '2026-11-30T16:00:00Z', runId: 'run-9', queued: ['i3', 'i4'], reason: 'budget: daily, resumes 2026-11-30T17:00:00.000Z' }])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('S8: with the temp folder at DAILY_CAP=0.20, accepting the import sets budgetDailyPercent to 20 and seeds today\'s baseline; the folder is unchanged', async () => {
+  const dir = tempStore()
+  const temp = tempFolder('0.20', Date.parse('2026-11-30T10:00:00Z') / 1000) // inside today's budget day (from 17:00Z on the 29th)
+  try {
+    const before = snapshot(temp)
+    const { worker, orca } = await withExtras(dir, { tempDir: temp })
+    const status = await worker.request('budget.status')
+    assert.deepEqual(status.temp, { dir: temp, dailyPercent: 20, baseline: 0.76, probeRecent: true, imported: false })
+    const result = await worker.request('budget.import', { accept: true })
+    assert.deepEqual(result, { imported: true, dailyPercent: 20, seeded: true, why: "today's baseline was still current" })
+    assert.equal(await orca.settings.get('budgetDailyPercent'), 20)
+    assert.equal(parseSettingsMirror(readFileSync(`${dir}/${BUDGET_SETTINGS_FILE}`, 'utf8')).settings.dailyPercent, 20)
+    const seeded = cache(dir)
+    assert.ok(seeded && typeof seeded === 'object')
+    assert.deepEqual([seeded.dayStart?.utilization, seeded.dayStart?.at], [0.76, '2026-11-30T10:00:00.000Z'])
+    assert.equal(seeded.utilization, null) // no reading of our own yet: fails open until the first probe
+    assert.deepEqual(snapshot(temp), before)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+    rmSync(temp, { recursive: true, force: true })
+  }
+})
+
+test('S8: declining changes nothing; a baseline from an earlier budget day is not seeded; no folder, no offer', async () => {
+  const dir = tempStore()
+  const temp = tempFolder('0.20', Date.parse('2026-11-29T10:00:00Z') / 1000) // before today's budget day
+  try {
+    const before = snapshot(temp)
+    const { worker, orca } = await withExtras(dir, { tempDir: temp })
+    assert.deepEqual(await worker.request('budget.import', { accept: false }), { imported: false, dailyPercent: null, seeded: false, why: 'declined' })
+    assert.equal(await orca.settings.get('budgetDailyPercent'), undefined)
+    assert.equal(readdirSync(dir).includes(BUDGET_STATE_FILE), false)
+    assert.equal((await worker.request('budget.status')).temp?.baseline, null)
+    const accepted = await worker.request('budget.import', { accept: true })
+    assert.equal(accepted.seeded, false)
+    assert.deepEqual(snapshot(temp), before)
+    const none = await withExtras(dir, { tempDir: `${temp}/missing` })
+    assert.equal((await none.worker.request('budget.status')).temp, null)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+    rmSync(temp, { recursive: true, force: true })
+  }
+})
+
+test('S8 / S3: budget.status lists the automations using the temp scripts with their removal command, bots without the marker, and whether the prompt gate is installed; it runs nothing', async () => {
+  const dir = tempStore()
+  try {
+    const { worker } = await withExtras(
+      dir,
+      {
+        bots: () => [{ name: 'tony', envNames: ['OTEL_RESOURCE_ATTRIBUTES'] }, { name: 'lw-dev', envNames: ['LOOMWRIGHT_UNATTENDED'] }, { name: 'pr-merge', envNames: null }],
+        userSettingsText: () => '{"hooks":{"PreToolUse":[]}}'
+      },
+      [
+        { id: 'a1', name: "Hourly sweep: answer bots' questions" },
+        { id: 'a2', name: 'sys-keeper-watch' },
+        { id: 'a3', name: 'Usage budget watchdog (15%/day)' },
+        { id: 'a4', name: 'Nightly docs' }
+      ]
+    )
+    const status = await worker.request('budget.status')
+    assert.deepEqual(status.tempAutomations.map((a) => [a.name, a.removal]), [
+      ["Hourly sweep: answer bots' questions", 'orca automations edit a1 --precheck ""   # removes its --precheck …/usage-ok.sh; check with: orca automations show a1'],
+      ['Usage budget watchdog (15%/day)', 'orca automations edit a3 --disabled   # then, after a day: orca automations remove a3']
+    ])
+    assert.deepEqual(status.botsWithoutMarker, ['pr-merge', 'tony'])
+    assert.equal(status.promptGateInstalled, false)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('orca plugin check mounts the real activate(): under it the budget writes no store, runs no probe and arms no timer', async () => {
+  assert.equal(isPluginHarness({ ORCA_PLUGIN_CHECK_PANELS: '{"panels":[]}' }), true)
+  assert.equal(isPluginHarness({}), false)
+  const d = harnessBudgetDeps()
+  assert.equal(d.timers, false)
+  assert.throws(() => d.storeDir(), /mock host/)
+  await assert.rejects(d.runProbe(), /no probe/)
+  const { worker } = await withExtras('/nonexistent', d)
+  const status = await worker.request('budget.status')
+  assert.equal(status.decision.verdict, 'allow-stale')
+  assert.match(status.storeError ?? '', /mock host/)
+  // The worker's real entry picks the harness deps by itself.
+  const text = readFileSync(`${process.cwd()}/src/worker.ts`, 'utf8')
+  assert.match(text, /budget: isPluginHarness\(process\.env\) \? harnessBudgetDeps\(\) : realBudgetDeps\(\)/)
+})
+
+test('S2: a failed probe call says why: exit code or signal, the result line, else the stderr or stdout tail', () => {
+  const failed = Object.assign(new Error('Command failed: claude -p …'), { code: 1 })
+  const result = '{"type":"system","subtype":"init"}\n{"type":"result","subtype":"success","is_error":true,"result":"Not logged in · Please run /login"}\n'
+  assert.equal(probeFailureText(failed, result, ''), 'claude exit 1; result success (error): Not logged in · Please run /login')
+  assert.equal(probeFailureText(failed, '', 'Warning: no stdin data received in 3s, proceeding without it.\nError: Invalid API key\n'), 'claude exit 1; stderr: Error: Invalid API key')
+  assert.equal(probeFailureText(Object.assign(new Error('x'), { killed: true, signal: 'SIGTERM' }), 'partial', ''), 'claude killed (SIGTERM); stdout: partial')
 })
