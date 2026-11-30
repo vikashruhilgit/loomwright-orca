@@ -3,8 +3,8 @@
 A share of the weekly Claude subscription limit per day. Once today's share is used, or the week
 reaches its floor, **new unattended work** (bots, workers, `/automate` items, Launch Pad,
 automations) stops starting; work already running finishes and pushes; everything starts again
-after local midnight (or the week's reset). The owner's own typed prompts are never blocked.
-The requirement, with the owner's decisions D1-D9, is
+when the next budget day starts (or at the week's reset). The owner's own typed prompts are never
+blocked. The requirement, with the owner's decisions D1-D12, is
 [docs/requirements/usage-budget.md](requirements/usage-budget.md).
 
 What is built so far:
@@ -12,6 +12,7 @@ What is built so far:
 | Part | Status |
 | --- | --- |
 | The decision (`src/budget.ts`), history and estimates (`src/budget-history.ts`), the `budget` CLI, the settings | built (this doc) |
+| Budget days at the weekly reset's time (D10), flat and adaptive caps (D11), the suggested credit cap (D12) | built (this doc) |
 | The probe on the plugin worker's timer, the cache, the settings mirror, fail-open warnings | next PR |
 | Enforcement (Claude Code `UserPromptSubmit` / `PreToolUse`, Orca `agent.launch.before` / `agent.prompt.before`) | later PR |
 | The Work panel strip, start-what-fits plan lines in the panel, migration from `~/.local/share/usage-budget` | later PR |
@@ -24,9 +25,12 @@ Until the probe ships, nothing writes `usage-budget.json`, so every answer below
 | Term | Meaning |
 | --- | --- |
 | weekly utilization `u` | The subscription's `seven_day` window, 0..1, as the API reports it. |
-| day baseline `d` | `u` at the start of the local day (the probe keeps it). |
+| budget day | 24 h, counted back from the week's `resetsAt` in whole days: each starts at the reset's time of day (22:30 IST for a 22:30 IST reset) and the last ends exactly at the reset (D10). Only when `resetsAt` is unknown: local midnight in `budgetTimezone`, with a warning. |
+| day baseline `d` | `u` at the start of the budget day (the probe keeps it). |
 | today's use | `u - d`, a share of the **weekly** limit (0.032 = 3.2% of weekly). |
-| daily cap `c` | `budgetDailyPercent` / 100 (default 0.15). Today is over when `u - d ≥ c`. |
+| flat cap | `budgetDailyPercent` / 100 (default 0.15). |
+| adaptive cap | `(1 - d) / budget days left in the week, today included` (D11): unused budget carries forward, and the week cannot run dry before the reset. Unknown (`null`) without `resetsAt`. |
+| daily cap `c` | The one `budgetCapMode` picks (`flat` by default; the panel recommends `adaptive`). Today is over when `u - d ≥ c`. |
 | weekly floor `f` | `budgetWeeklyFloorPercent` / 100 (default 0.95; 100 = off). The week is over when `u ≥ f`. |
 | remaining today | `min(c - (u - d), f - u)`, never below 0. |
 
@@ -44,22 +48,32 @@ imports nothing from Node or Orca, and is compiled into `cli/lib` (and, with enf
 | `budgetEnabled` false | `allow`, no warning |
 | no cache, unreadable cache, no store, no good reading yet, or the last good reading older than `budgetStaleMinutes` | `allow-stale`, `warning` set (fail open) |
 | `u ≥ f` | unattended new work `pause`, `binding: weekly-floor`, `resumeAt` = the week's reset |
-| `u - d ≥ c` | unattended new work `pause`, `binding: daily`, `resumeAt` = next local 00:00 |
-| a credit cap set, a credit reading for today, and spend ≥ cap | unattended new work `pause`, `binding: credit` (no credit source exists yet: Later) |
+| `u - d ≥ c` | unattended new work `pause`, `binding: daily`, `resumeAt` = the end of today's budget day |
+| a credit cap set, a credit reading for today, and spend ≥ cap | unattended new work `pause`, `binding: credit`, `resumeAt` = next local midnight (credit is billed by calendar day; no credit source exists yet: Later) |
 | any of the three, attended | `warn` with the same reason (D3: the owner is never blocked) |
 | any of the three, `kind: 'tool'` | `allow` (running steps finish) |
 | `kind: 'status'` | what unattended new work would get (the panel and `budget status`) |
 
-A reading whose `dayStart.date` is not today (in the configured zone) counts as a new day
-(today = 0) until the probe re-baselines; one from before the week's `resetsAt` counts as a new
-week. The weekly floor still applies.
+A reading whose baseline (`dayStart.at`) is from before today's budget day began counts as a new
+day (today = 0) until the probe re-baselines; one from before the week's `resetsAt` counts as a new
+week (`u` and `d` 0). The weekly floor still applies.
 
-All numbers in the decision (`today`, `cap`, `weekly`, `floor`, `remainingToday`,
-`remainingWeek`) are fractions of the weekly limit; times (`resetsAt`, `resumeAt`) are epoch ms.
+The decision also carries both caps and which enforces (`capMode`, `capFlat`, `capAdaptive`, and
+`cap` = the enforcing one), today's budget day (`day: {start, end, daysLeft, basis}`, `basis`
+`reset` or `midnight`) and the suggested daily credit cap (`creditSuggestion: {usdPerDay, basis,
+note}`, D12: `budgetCreditMonthlyLimitUsd` ÷ the days in this month, the billing period taken as
+the calendar month, else $5/day "suggested, set your limit"). The suggestion is display only: only
+`budgetCreditDailyUsd` with a credit reading can pause.
 
-Midnight is computed in the configured IANA zone (`budgetTimezone`, empty = this Mac's zone) by
-bisection on the local date, so DST days, including zones where DST skips 00:00, are right. An
-unknown zone falls back to the Mac's with a warning; the decision never runs with an invalid zone.
+All numbers in the decision (`today`, `cap`, `capFlat`, `capAdaptive`, `weekly`, `floor`,
+`remainingToday`, `remainingWeek`) are fractions of the weekly limit; times (`resetsAt`,
+`resumeAt`, `day.start`, `day.end`) are epoch ms.
+
+Budget days are exact 24 h steps back from the reset, so a DST change inside the week does not move
+them. `budgetTimezone` (empty = this Mac's zone) sets how times are shown and, only without a
+reset time, local midnight, computed by bisection on the local date (DST-proof, including zones
+where DST skips 00:00). An unknown zone falls back to the Mac's with a warning; the decision never
+runs with an invalid zone.
 
 ## Settings
 
@@ -70,12 +84,14 @@ call Orca's settings API; a missing or unreadable mirror means the defaults, wit
 | Key | Type | Default | Bounds | Meaning |
 | --- | --- | --- | --- | --- |
 | `budgetEnabled` | boolean | `true` | | Off: always allow, no warning. |
-| `budgetDailyPercent` | integer | `15` | 1..100 | Daily share of the weekly limit. |
+| `budgetCapMode` | string | `"flat"` | `flat` \| `adaptive` | Which daily cap enforces (D11). Both are always shown. |
+| `budgetDailyPercent` | integer | `15` | 1..100 | The flat cap: each budget day's share of the weekly limit. |
 | `budgetWeeklyFloorPercent` | integer | `95` | 50..100 | Pause unattended new work at this weekly utilization. 100 = off. |
-| `budgetTimezone` | string | `""` | IANA name | Local midnight for the day boundary. Empty: the Mac's zone. |
+| `budgetTimezone` | string | `""` | IANA name | How times are shown; the day boundary only when the week's reset is unknown (D10). Empty: the Mac's zone. |
 | `budgetProbeMinutes` | integer | `15` | 5..60 | Probe interval. |
 | `budgetStaleMinutes` | integer | `30` | 10..1440, ≥ 2 × probe | Older readings fail open. |
-| `budgetCreditDailyUsd` | number | `0` | ≥ 0 | Daily credit cap across keys; 0 = no cap (Later: needs an admin key). |
+| `budgetCreditDailyUsd` | number | `0` | ≥ 0 | Daily credit cap across keys; 0 = no cap (the panel shows the D12 suggestion; enforcing it is Later: needs an admin key). |
+| `budgetCreditMonthlyLimitUsd` | number | `0` | ≥ 0 | Your monthly credit limit, for the suggested daily cap; 0 = unknown ($5/day suggested). |
 | `budgetBotCreditDailyUsd` | number | `0` | ≥ 0 | Per-bot credit cap for credit bots; 0 = no cap (Later). |
 
 Out-of-bounds values are clamped (`budgetSettingsFrom`) and the clamp is reported. Keys never go
@@ -144,11 +160,13 @@ anything?", or `auto` to use `budget estimate` for `--kind` / `--size` (both req
 ```json
 {"v":1,"verdict":"does-not-fit","estimatePct":1,"count":5,"fitCount":3,
  "remainingTodayPct":3,"remainingWeekPct":15,"binding":"daily",
- "resumeAt":"2026-11-30T18:30:00.000Z","readingAgeMin":6,"stale":false,"confidence":null,
+ "resumeAt":"2026-11-30T17:00:00.000Z","readingAgeMin":6,"stale":false,"confidence":null,
  "reason":"3 of 5 × 1% fit in 3% left today"}
 ```
 
 - `fits` (exit 0) when `estimate × count ≤ min(remaining today, remaining week)`.
+- The room is `min(cap - today, floor - u)` with the enforcing cap (`budgetCapMode`); the daily
+  room comes back at the end of the budget day (`resumeAt`), the week's at its reset.
 - `does-not-fit` (exit 10) when even `count` do not fit, or the budget is already paused
   (`fitCount: 0`, the pause's `binding` and `resumeAt`). `fitCount` = `floor(room / estimate)`,
   capped at `count`. `binding` says what runs out first: `daily` or `weekly-floor`.

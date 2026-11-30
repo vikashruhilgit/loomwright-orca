@@ -6,7 +6,7 @@
 // written only by the plugin worker and the `budget` CLI (agents are refused direct writes: the
 // store folder is protected, docs/GUARD.md rule 3). Lines without `event` are finished units
 // (S9); `event: "plan"` lines are what a planner queued (S11).
-import { EPSILON, decide, effectiveTimezone, isoMs, nextLocalMidnight, type BudgetDecision, type BudgetSettings, type BudgetState, type Binding, type Reading } from './budget'
+import { EPSILON, decide, isoMs, type BudgetDecision, type BudgetSettings, type BudgetState, type Binding, type Reading } from './budget'
 
 export const UNIT_KINDS = ['automate-item', 'worker', 'drain-round', 'launch-pad'] as const
 export type UnitKind = (typeof UNIT_KINDS)[number]
@@ -387,7 +387,8 @@ export function fit(q: {
   const roomWeek = (decision.remainingWeek ?? 0) * 100
   // What runs out first: the day's share, or the week before its floor.
   const binding: Binding = roomWeek + EPSILON < roomToday ? 'weekly-floor' : 'daily'
-  const resumeAt = binding === 'weekly-floor' ? decision.resetsAt : nextLocalMidnight(q.now, effectiveTimezone(q.settings.timezone).zone)
+  // The daily room comes back when the budget day ends (D10), the week's at its reset.
+  const resumeAt = binding === 'weekly-floor' ? decision.resetsAt : decision.day?.end ?? null
   if (fitCount >= q.count && each * q.count <= room + EPSILON) {
     return { ...base, verdict: 'fits', fitCount, reason: `${q.count} × ${each}% fits in ${Math.round(room * 10) / 10}% left today` }
   }

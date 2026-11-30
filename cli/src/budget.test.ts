@@ -22,7 +22,7 @@ function cache(u: number, d: number, over: Partial<BudgetState> = {}): BudgetSta
     probedAt: '2026-11-30T16:24:00Z',
     ok: true,
     utilization: u,
-    resetsAt: '2026-12-07T17:00:00Z',
+    resetsAt: '2026-12-06T17:00:00Z',
     window: 'seven_day',
     dayStart: { date: '2026-11-30', timezone: TZ, utilization: d, at: '2026-11-29T18:30:12Z', why: 'new local day' },
     lastGoodAt: '2026-11-30T16:24:00Z',
@@ -93,7 +93,7 @@ test('S10: today 12% of a 15% cap, weekly 80%: 5 × 1% does not fit (3 do, exit 
   assert.equal(five.stdout?.remainingTodayPct, 3)
   assert.equal(five.stdout?.remainingWeekPct, 15)
   assert.equal(five.stdout?.binding, 'daily')
-  assert.equal(five.stdout?.resumeAt, '2026-11-30T18:30:00.000Z')
+  assert.equal(five.stdout?.resumeAt, '2026-11-30T17:00:00.000Z')
   const three = runBudget(['fit', '--estimate', '1', '--count', '3'], deps)
   assert.equal(three.exit, 0)
   assert.equal(three.stdout?.verdict, 'fits')
@@ -106,7 +106,7 @@ test('S10: the weekly floor binds when it is closer than the daily cap', () => {
   assert.equal(r.exit, 10)
   assert.equal(r.stdout?.binding, 'weekly-floor')
   assert.equal(r.stdout?.fitCount, 1)
-  assert.equal(r.stdout?.resumeAt, '2026-12-07T17:00:00.000Z')
+  assert.equal(r.stdout?.resumeAt, '2026-12-06T17:00:00.000Z')
 })
 
 test('S10: fit --estimate 0 is a cheap "may I start anything?": 0 unless paused (10) or stale (20)', () => {
@@ -222,6 +222,10 @@ test('S10: status is the S1 decision (kind status) plus probedAt and error; exit
   assert.equal(r.exit, 10)
   const expected = decide({ now: NOW, state: cache(0.91, 0.76), settings: { ...DEFAULT_BUDGET_SETTINGS, timezone: TZ }, kind: 'status', attended: false })
   assert.deepEqual(r.stdout, { v: 1, ...expected, probedAt: '2026-11-30T16:24:00Z', error: null })
+  // D11 / D12: both caps, which enforces, today's budget day and the credit suggestion are in it.
+  assert.deepEqual([r.stdout?.capMode, r.stdout?.capFlat, (r.stdout?.day as { daysLeft: number }).daysLeft], ['flat', 0.15, 7])
+  assert.ok(Math.abs(Number(r.stdout?.capAdaptive) - 0.24 / 7) < 1e-12)
+  assert.equal((r.stdout?.creditSuggestion as { usdPerDay: number }).usdPerDay, 5)
 })
 
 // --- bad input -------------------------------------------------------------------------------
@@ -345,7 +349,7 @@ test('S9: with no store folder, record writes nothing and says why (exit 3, not 
 
 test('S11: plan writes one plan line; it reads back from the history', () => {
   const deps = fake({})
-  const r = runBudget(['plan', '--run', 'run-7', '--queued', 'item-3', 'item-4', '--queued', 'item-5', '--reason', 'budget: daily, resumes 2026-11-30T18:30:00.000Z'], deps)
+  const r = runBudget(['plan', '--run', 'run-7', '--queued', 'item-3', 'item-4', '--queued', 'item-5', '--reason', 'budget: daily, resumes 2026-11-30T17:00:00.000Z'], deps)
   assert.equal(r.exit, 0)
   const { plans } = parseHistory(deps.files.get(`${STORE}/usage-history.jsonl`) ?? '')
   assert.equal(plans.length, 1)
@@ -369,7 +373,7 @@ test('S11: a planner following the rule starts the first fitCount items in prior
   assert.deepEqual(started, ['i1', 'i2'])
   const plan = parseHistory(deps.files.get(`${STORE}/usage-history.jsonl`) ?? '').plans[0]
   assert.deepEqual(plan.queued, ['i3', 'i4', 'i5'])
-  assert.equal(plan.reason, 'budget: daily, resumes 2026-11-30T18:30:00.000Z')
+  assert.equal(plan.reason, 'budget: daily, resumes 2026-11-30T17:00:00.000Z')
 })
 
 test('S11: a running item whose real use passes the cap finishes (its tool calls allowed); only the next start is refused', () => {

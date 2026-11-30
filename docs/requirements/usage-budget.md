@@ -1,7 +1,8 @@
 # Requirement: daily usage budget
 
 Status: **requirement only**. No code yet. Written 2026-11-30 with Loomwright's `/product-owner`;
-revised the same day with the owner's answers (decisions D1-D9) and new stories S9-S13.
+revised the same day with the owner's answers (decisions D1-D9) and new stories S9-S13, and again
+with D10-D12 (budget days at the weekly reset's time, an adaptive cap, a suggested credit cap).
 Evidence: the investigation `usage-budget-report-2026-11-30.md` (orca-plugin-dev bot memory) and the
 temporary scripts live in `~/.local/share/usage-budget/` (read, not run or changed).
 
@@ -20,7 +21,7 @@ no settings UI, and its timezone (Asia/Kolkata) is hard-coded.
 **Success:** on a normal day, unattended work is **planned** to fit today's budget (only what fits
 starts, the rest waits for tomorrow), new unattended work stops starting once today's share of the
 weekly limit reaches the cap, work already running finishes and pushes, and everything resumes on
-its own after local midnight. The owner's own typed prompts are never blocked. The owner sees
+its own when the next budget day starts (D10). The owner's own typed prompts are never blocked. The owner sees
 today's numbers and plan in the Work panel and changes the cap in Settings.
 
 ## Context read
@@ -74,16 +75,21 @@ today's numbers and plan in the Work panel and changes the cap in Settings.
 | D6 | Credit source with only a plain API key? | MVP leaves plain-API-key spend uncapped, with a panel note; real credit caps need an admin key (S6). Superseded for per-bot credit by S13 (token × price estimate). |
 | D7 | Probe host? | The **plugin worker's timer**. When Orca is closed the cache goes stale, and plain `claude` fails open with a warning. |
 | D8 | Finding the temp scripts' prechecks? | Listing the three known temp automations (Hourly sweep, sys-keeper-watch, PR #1060's) is enough. |
-| D9 | Default timezone? | The Mac's zone; configurable. |
+| D9 | Default timezone? | The Mac's zone; configurable. **For the day boundary, superseded by D10**: the zone now only sets how times are shown, and the boundary when the week's reset is unknown. |
+| D10 | Where does a budget day start? | At the **weekly reset's time of day**, not midnight. The week (from the probe's `resetsAt`) is 7 budget days of 24 h counted back from `resetsAt`: each starts at the reset's time of day (22:30 IST here) and the last ends exactly at the reset. The baseline is re-taken at each boundary; at the reset the new week starts at 0. Fallback when `resetsAt` is unknown: local midnight in the configured zone, flagged in the warning. |
+| D11 | Flat or adaptive daily cap? | Both. Keep the flat setting (default 15%) and add **adaptive**: cap today = (100% − weekly used at the start of today) / budget days left in the week, today included, so unused budget carries forward and the week cannot run dry before the reset. `budgetCapMode: flat \| adaptive` picks which enforces (default `flat`; the panel recommends adaptive). The Work panel and `budget status` show **both** caps and which one enforces. The weekly floor (D5) applies in both modes. |
+| D12 | Credit cap default? | Configurable. When the credit limit is known (an admin key, or a monthly limit the owner enters in Settings), **suggest** limit ÷ days in the billing period; otherwise suggest a conservative **$5/day**, shown as "suggested, set your limit". The suggestion is display only until the owner sets `budgetCreditDailyUsd`; enforcing a credit cap stays Later (S6, S13). |
 
 ## Terms
 
 | Term | Meaning |
 | --- | --- |
 | weekly utilization `u` | The subscription's `seven_day` window, 0..1, as the API reports it. |
-| day baseline `d` | `u` at the start of the local day (see S2's baseline rules). |
+| budget day | 24 h ending at a boundary counted back from the week's `resetsAt` in whole days, so it starts at the reset's time of day (D10). Local midnight only when `resetsAt` is unknown. |
+| day baseline `d` | `u` at the start of the budget day (see S2's baseline rules). |
 | today's use | `u - d`, a share of the **weekly** limit (0.032 = 3.2% of weekly). |
-| daily cap `c` | Setting, default 0.15. Today is over when `u - d >= c`. |
+| daily cap `c` | The enforcing cap: the flat setting (default 0.15) or the adaptive one, per `budgetCapMode` (D11). Today is over when `u - d >= c`. |
+| adaptive cap | `(1 - d) / budget days left in the week, today included` (D11). |
 | weekly floor `f` | Setting, default 0.95. The week is over when `u >= f` (D5). |
 | remaining today | `min(c - (u - d), f - u)`, never below 0. |
 | credit spend | API-key dollars spent in the local day. Only when a key is configured (S6, S13). |
@@ -125,14 +131,27 @@ Output (`BudgetDecision`):
 | `reason` | one line, shown to the agent or owner, e.g. `daily budget reached: today 15.2% of weekly used, cap 15% (weekly 84%); new unattended work resumes 00:00 Asia/Kolkata` |
 | `today`, `cap`, `weekly`, `floor`, `remainingToday`, `remainingWeek`, `resetsAt` | numbers for the panel and CLI (null when unknown) |
 | `credit` | `{ spentUsd, capUsd, source }` or null when no key is configured |
-| `resumeAt` | next local midnight in the configured timezone (epoch ms), when paused by `daily`; the week's `resetsAt` when paused by `weekly-floor` |
+| `resumeAt` | the end of today's budget day (D10; epoch ms) when paused by `daily`; the week's `resetsAt` when paused by `weekly-floor`; the next local midnight when paused by `credit` (billed by calendar day) |
+| `cap`, `capMode`, `capFlat`, `capAdaptive`, `day` | the enforcing cap and both candidates (D11), and today's budget day `{start, end, daysLeft, basis}` (D10) |
+| `creditSuggestion` | `{usdPerDay, basis, note}`: the suggested daily credit cap (D12), display only |
 | `warning` | set when fail-open or a probe error: `no fresh usage reading (last 47 min ago): budget not enforced` |
 | `stale` | boolean |
 
 #### Acceptance criteria
 - [ ] Given `u=0.90, d=0.76, c=0.15, f=0.95`, when decided for unattended `new-work`, then `allow` (today 14%).
 - [ ] Given `u=0.91, d=0.76`, when decided for unattended `new-work`, then `pause`, `binding: daily`,
-  `resumeAt` = next 00:00 in the configured timezone, and the reason names today %, cap %, weekly % and the resume time.
+  `resumeAt` = the end of today's budget day (the weekly reset's time of day, D10), and the reason names
+  today %, cap %, weekly % and the resume time.
+- [ ] (D10) Given `resetsAt`, the budget days are 7 × 24 h counted back from it: a boundary instant starts the
+  next day, the last day ends exactly at the reset, a reset already past rolls forward a week, and a DST
+  change inside the week does not move the boundary. Given no `resetsAt`, the day is local midnight in the
+  configured zone and the decision's warning says so.
+- [ ] (D11) The decision carries both caps (`capFlat`, `capAdaptive`) and which enforces (`capMode`, `cap`);
+  flat by default. Adaptive = `(1 - d) / days left including today`: a quiet week raises each later day's
+  cap; on the last budget day it is all that is left of the week; with weekly ≥ 95% the floor pauses in
+  both modes; with no `resetsAt` adaptive falls back to flat with a warning.
+- [ ] (D12) `creditSuggestion` is `budgetCreditMonthlyLimitUsd` ÷ days in the month (the billing period is
+  taken as the calendar month), else $5/day "suggested, set your limit"; it never pauses anything.
 - [ ] Given `u=0.95, d=0.90` (today 5%, under the daily cap), when decided for unattended `new-work`,
   then `pause`, `binding: weekly-floor`, `resumeAt = resetsAt` (D5).
 - [ ] Given any over state, when decided with `attended: true`, then `warn` (never `pause`) with the
@@ -184,9 +203,12 @@ covers the whole store folder). Written atomically (temp file + rename). Format 
 **Baseline rules** (carried from `usage-probe.sh`, timezone now a setting):
 1. No previous baseline: `dayStart.utilization = u`.
 2. A probe after the previous `resetsAt`: baseline 0 (new week).
-3. A probe on a new local date in the configured timezone: baseline = current `u`.
+3. A probe in a new budget day (D10: the baseline was taken before the current budget day's start,
+   which is the weekly reset's time of day): baseline = current `u`. With no `resetsAt` known: a new
+   local date in the configured timezone.
 4. `u` lower than the baseline (an early or unannounced reset): baseline 0.
-5. The timezone setting changed: the baseline is kept until the next local midnight in the new zone.
+5. The timezone setting changed: with `resetsAt` known nothing changes (the zone only sets display,
+   D10); without it, the baseline is kept until the next local midnight in the new zone.
 
 **Staleness rule:** a reading is fresh when `now - lastGoodAt <= budgetStaleMinutes` (default 30, at
 least 2 × probe interval). A failed probe keeps the last good reading, sets `ok:false` and `error`,
@@ -263,7 +285,7 @@ like `LOOMWRIGHT_CLAIM_GUARD`.
   `binding: weekly-floor` and resumes at the week's reset (D5).
 - [ ] Given under the cap, nothing above is refused and no hook adds more than a file read (no network,
   no `claude` call; a test asserts the hook does not spawn).
-- [ ] Given local midnight in the configured timezone passes, when new work starts before the probe has
+- [ ] Given a budget-day boundary (D10) passes, when new work starts before the probe has
   re-baselined, then a reading whose `dayStart.date` is not today counts as a new day (today = 0), not
   as over; the weekly floor still applies.
 - [ ] A line that unsets `LOOMWRIGHT_UNATTENDED` or sets `LOOMWRIGHT_BUDGET=off` is refused; the kill
@@ -290,8 +312,9 @@ the day stands and why work is paused.
 **Display** (a budget strip above the warnings, from a new read-only request `budget.status`):
 
 ```
-Today 3.2% of weekly (cap 15%) · weekly 84% (floor 95%) · week resets Mon 07 Dec 22:30 IST · read 6 min ago
+Today 3.2% of weekly (cap 15% flat · adaptive 3.4%, flat enforces) · weekly 84% (floor 95%) · day 1 of 7, next 22:30 IST · week resets Sun 06 Dec 22:30 IST · read 6 min ago
 Credits today $0.00 of $5.00 (Admin API)                   ← only when a key is configured (S6/S13)
+Credit cap: suggested $5.00/day (suggested, set your limit) ← D12, when no cap is set
 API-key spend outside bots is not capped (no admin key)     ← D6 note, when a key is seen but no admin key
 ```
 
@@ -325,10 +348,12 @@ change them without editing files, and agents cannot change them.
 | `budgetEnabled` | boolean | `true` | | Off: always allow, no warning. |
 | `budgetDailyPercent` | integer | `15` | 1..100 | Daily share of the weekly subscription limit. |
 | `budgetWeeklyFloorPercent` | integer | `95` | 50..100 | Pause unattended new work at this weekly utilization (D5). 100 = off. |
-| `budgetTimezone` | string | `""` | IANA name | Local midnight for the day boundary. Empty: the Mac's zone (D9). |
+| `budgetCapMode` | string | `"flat"` | `flat` \| `adaptive` | Which daily cap enforces (D11). |
+| `budgetTimezone` | string | `""` | IANA name | How times are shown; the day boundary only when the week's reset is unknown (D10). Empty: the Mac's zone (D9). |
 | `budgetProbeMinutes` | integer | `15` | 5..60 | Probe interval. |
 | `budgetStaleMinutes` | integer | `30` | ≥ 2 × probe | Older readings fail open. |
-| `budgetCreditDailyUsd` | number | `0` | ≥ 0 | Daily credit cap across keys (S6); 0 = no cap. |
+| `budgetCreditDailyUsd` | number | `0` | ≥ 0 | Daily credit cap across keys (S6); 0 = no cap (the panel shows D12's suggestion). |
+| `budgetCreditMonthlyLimitUsd` | number | `0` | ≥ 0 | The owner's monthly credit limit, for D12's suggestion; 0 = unknown. |
 | `budgetBotCreditDailyUsd` | number | `0` | ≥ 0 | Default per-bot daily credit cap for credit bots (S13); 0 = no cap. |
 
 Keys (`anthropicAdminKey`) go in the plugin's **secrets**, never in settings, the cache or logs.
@@ -734,7 +759,7 @@ missing (read-only check).
 
 ## Open questions
 
-None open after D1-D9. Two verification steps remain and are written as ACs, not questions:
+None open after D1-D12. Two verification steps remain and are written as ACs, not questions:
 D1's below-threshold reading (S2) and S13's key-over-login check.
 
 ## Touches (expected, for the build)
