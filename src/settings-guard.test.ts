@@ -432,3 +432,25 @@ test('budget: the CLI runs: its command line does not name the store folder, so 
     assert.equal(bash(command), null, command)
   }
 })
+
+test('budget: a line that unsets or empties LOOMWRIGHT_UNATTENDED, or sets LOOMWRIGHT_BUDGET, is refused; setting the marker is fine', () => {
+  for (const command of [
+    'unset LOOMWRIGHT_UNATTENDED',
+    'env -u LOOMWRIGHT_UNATTENDED claude -p x',
+    'LOOMWRIGHT_UNATTENDED= claude -p x',
+    'export LOOMWRIGHT_UNATTENDED=""',
+    'export -n LOOMWRIGHT_UNATTENDED',
+    'declare +x LOOMWRIGHT_UNATTENDED',
+    'LOOMWRIGHT_BUDGET=off claude -p x',
+    'export LOOMWRIGHT_BUDGET=off',
+    'env LOOMWRIGHT_BUDGET=off orca orchestration worker-start --spec x',
+    'cd /w && LOOMWRIGHT_BUDGET=OFF bash -c "claude -p x"'
+  ]) {
+    const denied = bash(command)
+    assert.ok(denied, command)
+    assert.match(denied, /daily usage budget/, command)
+  }
+  for (const command of ['LOOMWRIGHT_UNATTENDED=worker claude -p x', 'export LOOMWRIGHT_UNATTENDED=bot', 'echo $LOOMWRIGHT_UNATTENDED', 'env | grep LOOMWRIGHT_BUDGET', 'unset FOO']) {
+    assert.equal(bash(command), null, command)
+  }
+})

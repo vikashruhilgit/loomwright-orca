@@ -28,6 +28,7 @@ import {
 } from './budget'
 import { nextState, parseProbeOutput, type ProbeOutcome } from './budget-probe'
 import type { BudgetStatus } from './budget-protocol'
+import { budgetOff, pauseText, terminalPromptIsNewWork, toolGate, unattendedKind, type UnattendedKind } from './budget-gate'
 
 export const PROBE_TIMEOUT_MS = 90_000
 export const LOCK_FILE = 'usage-budget.lock'
@@ -68,6 +69,16 @@ export type BudgetDeps = {
   now(): number
   /** The probe timer; tests turn it off and call probeOnce. */
   timers: boolean
+  /** Records a finished orchestration worker's `worker` line (S9) from its Claude session;
+   *  absent: not recorded. */
+  recordWorker?: (sessionId: string) => { ok: boolean; note: string }
+}
+
+/** What the plugin worker's own hooks ask of the budget (docs/BUDGET.md "Enforcement"). */
+export type BudgetGates = {
+  stop(): void
+  /** agent.tool.before: a work-starting command in a terminal the budget knows is unattended. */
+  toolDenial(terminalId: string | undefined, command: string): { deny: string } | null
 }
 
 /** The real files: atomic writes in the same folder, an O_EXCL lock. */
@@ -157,7 +168,7 @@ export async function probeOnce(deps: BudgetDeps, timezone: string): Promise<Pro
   }
 }
 
-export function registerBudget(orca: OrcaWorkerApi, deps: BudgetDeps): () => void {
+export function registerBudget(orca: OrcaWorkerApi, deps: BudgetDeps): BudgetGates {
   let settings: BudgetSettings = budgetSettingsFrom({}).settings
   let problems: string[] = []
   let mirrorError: string | null = null
@@ -276,8 +287,105 @@ export function registerBudget(orca: OrcaWorkerApi, deps: BudgetDeps): () => voi
     if (!fresh) void probe()
   })
 
-  return () => {
-    if (timer) clearInterval(timer)
-    timer = null
+  // --- Terminal gates (S3) -------------------------------------------------------------------
+  //
+  // Orca's agent.launch.before carries no launch source (verified against Orca's host typings:
+  // agent, workspaceId, workspaceKind, terminalId, command, env), so a launch is unattended only
+  // when its env already has the marker. The launch prompt then says what it is: a worker dispatch,
+  // or an automation's own prompt (automation.list); those are refused at agent.prompt.before, so
+  // the agent Orca started idles without work. A person's own prompts are never hooked by Orca.
+
+  /** Terminals the budget knows are unattended, and how many Orca prompts each has had. */
+  const terminals = new Map<string, { kind: UnattendedKind; prompts: number; recorded: boolean }>()
+  let automationPrompts: string[] = []
+  let automationsReadAt = 0
+
+  async function refreshAutomations(): Promise<void> {
+    if (!orca.host.has('automation.list')) return
+    try {
+      const { automations } = await orca.host.call('automation.list', {})
+      automationPrompts = automations.filter((a) => a.enabled).map((a) => a.prompt)
+      automationsReadAt = deps.now()
+    } catch (error) {
+      orca.log(`budget: automation.list failed: ${errorText(error)}`)
+    }
+  }
+
+  /** The decision for unattended new work now: the cache read synchronously (a small file). */
+  function gateInput() {
+    return { now: deps.now(), state: readState().state, settings }
+  }
+
+  function overFor(kind: UnattendedKind | null): string | null {
+    const input = gateInput()
+    const d = decide({ ...input, kind: 'new-work', attended: false })
+    return d.verdict === 'pause' ? pauseText(d, kind) : null
+  }
+
+  orca.hooks.on('agent.launch.before', (event) => {
+    if (budgetOff(event.env)) return undefined
+    const kind = unattendedKind(event.env)
+    if (!kind) return undefined
+    if (event.terminalId) terminals.set(event.terminalId, { kind, prompts: 0, recorded: false })
+    const deny = overFor(kind)
+    if (deny) {
+      orca.log(`budget: launch refused (${kind}): ${deny}`)
+      return { deny }
+    }
+    return undefined
+  })
+
+  orca.hooks.on('agent.prompt.before', (event) => {
+    // A stale list is refreshed in the background; this prompt uses what is known now.
+    if (deps.now() - automationsReadAt > 5 * 60_000) void refreshAutomations()
+    const known = terminals.get(event.terminalId)
+    const role = terminalPromptIsNewWork({
+      inputKind: event.inputKind,
+      prompt: event.prompt,
+      automationPrompts,
+      launchedUnattended: !!known,
+      promptsSeen: known?.prompts ?? 0
+    })
+    if (!role.newWork) {
+      if (known) known.prompts++
+      return undefined
+    }
+    const kind: UnattendedKind = known?.kind ?? (role.why === 'an automation run' ? 'automation' : 'worker')
+    const deny = overFor(kind)
+    if (deny) {
+      orca.log(`budget: prompt refused (${role.why})`)
+      return { deny }
+    }
+    terminals.set(event.terminalId, { kind, prompts: (known?.prompts ?? 0) + 1, recorded: false })
+    return undefined
+  })
+
+  if (deps.recordWorker) {
+    const record = deps.recordWorker
+    orca.events.on('agent.status.changed', (event) => {
+      const t = event.terminalId ? terminals.get(event.terminalId) : undefined
+      if (!t || t.kind !== 'worker' || t.recorded || event.state !== 'done' || !event.sessionId) return
+      t.recorded = true
+      const result = record(event.sessionId)
+      orca.log(`budget: worker line ${result.ok ? 'written' : 'not written'} for session ${event.sessionId}: ${result.note}`)
+    })
+  }
+
+  void refreshAutomations()
+
+  return {
+    stop: () => {
+      if (timer) clearInterval(timer)
+      timer = null
+    },
+    toolDenial: (terminalId, command) => {
+      const t = terminalId ? terminals.get(terminalId) : undefined
+      if (!t) return null
+      try {
+        return toolGate({ env: { LOOMWRIGHT_UNATTENDED: t.kind }, command, read: gateInput })
+      } catch {
+        return null
+      }
+    }
   }
 }

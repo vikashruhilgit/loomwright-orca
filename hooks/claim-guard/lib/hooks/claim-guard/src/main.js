@@ -13,6 +13,9 @@ Object.defineProperty(exports, "__esModule", { value: true });
 //   LOOMWRIGHT_CLAIM_GH             path to gh (default: gh on PATH, then Homebrew's)
 //   LOOMWRIGHT_GUARD_STORE          the plugin store file to read project policies from (owner and
 //                                   tests; default: src/store-path.ts's resolution)
+//   LOOMWRIGHT_UNATTENDED, LOOMWRIGHT_RUN_ID, LOOMWRIGHT_BUDGET
+//                                   the daily usage budget: an unattended session's command that
+//                                   starts new work is refused over the cap (docs/BUDGET.md)
 const node_fs_1 = require("node:fs");
 const node_os_1 = require("node:os");
 const approvals_fs_1 = require("../../../src/approvals-fs");
@@ -22,6 +25,8 @@ const guard_1 = require("../../../src/guard");
 const policy_1 = require("../../../src/policy");
 const settings_guard_1 = require("../../../src/settings-guard");
 const store_path_1 = require("../../../src/store-path");
+const budget_gate_1 = require("../../../src/budget-gate");
+const budget_io_1 = require("./budget-io");
 const core_1 = require("./core");
 /** This hook's own `<checkout>/hooks/claim-guard` (main.js is `lib/hooks/claim-guard/src/main.js` in it). */
 function ownGuardDir() {
@@ -154,8 +159,6 @@ function realDeps(env) {
 }
 async function main() {
     const env = process.env;
-    if ((env.LOOMWRIGHT_CLAIM_GUARD ?? '').toLowerCase() === 'off')
-        return;
     let payload;
     try {
         payload = JSON.parse((0, node_fs_1.readFileSync)(0, 'utf8'));
@@ -163,6 +166,26 @@ async function main() {
     catch {
         return; // Not a PreToolUse payload this hook understands: nothing to guard.
     }
+    // The daily usage budget first: an unattended session starting new work over the cap. Pure text
+    // unless the command starts work; then two file reads (the cache, the settings mirror). Any
+    // error lets the call through (the budget fails open).
+    const command = payload.tool_input?.command;
+    if (payload.tool_name === 'Bash' && typeof command === 'string') {
+        let budget = null;
+        try {
+            budget = (0, budget_gate_1.toolGate)({ env, command, read: () => (0, budget_io_1.readBudget)(env, (0, node_os_1.homedir)()) });
+        }
+        catch {
+            budget = null;
+        }
+        if (budget) {
+            process.stdout.write(`${(0, core_1.denyOutput)(budget.deny)}\n`);
+            return;
+        }
+    }
+    // The claim guard's own switch (the budget has LOOMWRIGHT_BUDGET).
+    if ((env.LOOMWRIGHT_CLAIM_GUARD ?? '').toLowerCase() === 'off')
+        return;
     let result;
     try {
         result = await (0, core_1.evaluate)(payload, realDeps(env));
