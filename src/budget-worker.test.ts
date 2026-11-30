@@ -237,3 +237,102 @@ test('S5: a mirror that cannot be written is reported in budget.status', async (
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+// --- Terminal gates (S3) ---------------------------------------------------------------------
+
+async function gated(dir: string, overCap: boolean, automations: string[] = []) {
+  writeFileSync(`${dir}/${BUDGET_STATE_FILE}`, JSON.stringify({
+    v: 1, probedAt: '2026-11-30T16:25:00Z', ok: true, utilization: overCap ? 0.92 : 0.8, resetsAt: '2026-12-06T17:00:00Z', window: 'seven_day',
+    dayStart: { date: '2026-11-30', timezone: 'Asia/Kolkata', utilization: 0.76, at: '2026-11-29T18:00:00Z', why: '' },
+    lastGoodAt: '2026-11-30T16:25:00Z', error: null, credit: null
+  }))
+  const recorded: string[] = []
+  let gates: ReturnType<typeof registerBudget> | null = null
+  const worker = await mountWorker(
+    {
+      default: (orca: OrcaWorkerApi) => {
+        gates = registerBudget(orca, {
+          ...deps(dir),
+          recordWorker: (sessionId) => {
+            recorded.push(sessionId)
+            return { ok: true, note: 'written' }
+          }
+        })
+      }
+    },
+    {
+      host: mockHost({
+        settings: { budgetTimezone: 'Asia/Kolkata' } as never,
+        results: { 'automation.list': { automations: automations.map((prompt, i) => ({ id: `a${i}`, name: `auto ${i}`, agent: 'claude', prompt, promptTruncated: false, projectId: null, hostId: null, workspaceId: null, workspaceMode: 'existing', schedule: '0 * * * *', timezone: 'UTC', enabled: true, nextRunAt: null, lastRunAt: null, createdByThisPlugin: false })), truncated: false } }
+      })
+    }
+  )
+  await new Promise((resolve) => setTimeout(resolve, 20))
+  return { worker, gates: gates!, recorded }
+}
+
+const DISPATCH = 'You are working inside Orca, a multi-agent IDE. You are a dispatched worker.\n=== TASK ===\nDo it'
+
+test('S3: over the cap, agent.launch.before refuses a launch carrying the unattended marker; the owner\'s launch goes on', async () => {
+  const dir = tempStore()
+  try {
+    const { worker } = await gated(dir, true)
+    const launch = (env: Record<string, string>) => worker.hooks.fire('agent.launch.before', { agent: 'claude', workspaceId: null, workspaceKind: null, terminalId: 't1', command: 'claude', env })
+    const denied = await launch({ LOOMWRIGHT_UNATTENDED: 'automation' })
+    assert.equal(denied.kind, 'deny')
+    assert.match((denied as { reason: string }).reason, /daily budget reached/)
+    assert.equal((await launch({})).kind, 'continue')
+    assert.equal((await launch({ LOOMWRIGHT_UNATTENDED: 'worker', LOOMWRIGHT_BUDGET: 'off' })).kind, 'continue')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('S3: over the cap, agent.prompt.before refuses a worker dispatch and an automation\'s own prompt; a reply into a running worker and the owner\'s launch prompt go on', async () => {
+  const dir = tempStore()
+  try {
+    const { worker } = await gated(dir, true, ['Run the hourly sweep'])
+    const send = (terminalId: string, inputKind: 'launch' | 'orchestration' | 'driving', prompt: string) => worker.hooks.fire('agent.prompt.before', { agent: 'claude', terminalId, prompt, inputKind })
+    assert.equal((await send('t1', 'orchestration', DISPATCH)).kind, 'deny')
+    assert.equal((await send('t2', 'launch', 'Run the hourly sweep')).kind, 'deny')
+    assert.equal((await send('t3', 'orchestration', 'Answer: yes, use main.')).kind, 'continue')
+    assert.equal((await send('t4', 'launch', 'Fix issue #12 for me')).kind, 'continue')
+    assert.equal((await send('t5', 'driving', 'continue')).kind, 'continue')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('S3: in a worker terminal the budget knows, agent.tool.before refuses a work-starting command over the cap and lets git push and tests run', async () => {
+  const dir = tempStore()
+  try {
+    const under = await gated(dir, false)
+    assert.equal((await under.worker.hooks.fire('agent.prompt.before', { agent: 'claude', terminalId: 'w1', prompt: DISPATCH, inputKind: 'orchestration' })).kind, 'continue')
+    assert.equal(under.gates.toolDenial('w1', 'orca orchestration worker-start --spec x'), null) // under the cap
+    const over = await gated(dir, true)
+    // The day went over after the worker started (gated() rewrote the cache): the terminal is known from its dispatch.
+    assert.equal(under.gates.toolDenial('w1', 'orca orchestration worker-start --spec x')?.deny.includes('daily budget reached'), true)
+    assert.equal(under.gates.toolDenial('w1', 'git push origin HEAD'), null)
+    assert.equal(under.gates.toolDenial('w1', 'npm test'), null)
+    assert.equal(under.gates.toolDenial('other', 'claude -p x'), null) // a terminal the budget does not know: the owner's
+    assert.equal(over.gates.toolDenial('w1', 'claude -p x'), null) // this worker has not seen w1
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('S9: a dispatched worker\'s terminal reaching done records one worker line from its Claude session', async () => {
+  const dir = tempStore()
+  try {
+    const { worker, recorded } = await gated(dir, false)
+    await worker.hooks.fire('agent.prompt.before', { agent: 'claude', terminalId: 'w9', prompt: DISPATCH, inputKind: 'orchestration' })
+    const status = (state: 'working' | 'done', terminalId = 'w9') => worker.emit('agent.status.changed', { workspaceId: null, paneKey: 'p', terminalId, state, receivedAt: NOW, sessionId: 'sess-9' })
+    await status('working')
+    await status('done')
+    await status('done')
+    await status('done', 'someone-else')
+    assert.deepEqual(recorded, ['sess-9'])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

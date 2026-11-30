@@ -14,11 +14,11 @@ What is built so far:
 | The decision (`src/budget.ts`), history and estimates (`src/budget-history.ts`), the `budget` CLI, the settings | built (this doc) |
 | Budget days at the weekly reset's time (D10), flat and adaptive caps (D11), the suggested credit cap (D12) | built (this doc) |
 | The probe on the plugin worker's timer, the cache, the settings mirror, `budget.status`, fail-open warnings | built (this doc) |
-| Enforcement (Claude Code `UserPromptSubmit` / `PreToolUse`, Orca `agent.launch.before` / `agent.prompt.before`) | later PR |
+| Enforcement (Claude Code `UserPromptSubmit` / `PreToolUse`, Orca `agent.launch.before` / `agent.prompt.before` / `agent.tool.before`), `worker` history lines | built (this doc); the prompt gate needs `install.sh` re-run by the owner |
 | The Work panel strip, start-what-fits plan lines in the panel, migration from `~/.local/share/usage-budget` | later PR |
 
-Nothing enforces yet: the decision is computed and shown (`budget status`, `budget.status`), and
-planners can ask `budget fit`, but no hook refuses anything until enforcement ships.
+Enforcement reads the cache only: no gate calls `claude` or the API, and no gate stops work that
+is already running.
 
 ## Terms
 
@@ -117,6 +117,91 @@ could not be written). It never probes.
 `seven_day` utilization 0.83, `resetsAt` 1796058000 (17:00Z), cost $0.0068; the event (ids
 removed) is `src/fixtures/budget/probe-live-2026-11-30-above.jsonl`. D1 (is the window reported
 below 75%?) is checked after that reset and recorded in the requirement.
+
+## Enforcement
+
+Only **new unattended work** is ever refused, and only while the decision says `pause` (the daily
+cap or the weekly floor). The owner's own prompts are never blocked (D3); running steps finish (D4).
+
+**Who is unattended.** A session whose start environment has `LOOMWRIGHT_UNATTENDED=<kind>`
+(`bot`, `worker`, `automate`, `launch-pad`, `automation`; another value counts as `other`). Until
+Orca sets the marker itself, a structured session Orca's orchestration spawned also counts as a
+`worker`: `ORCA_STRUCTURED_SESSION=1` with `ORCA_TERMINAL_HANDLE=structworker_<id>` (verified on
+Orca 1.4.277 from a dispatched structured worker's own environment; Orca's code tests the same
+prefix; the owner's Orca chat does not carry it). Everything else is the owner's.
+
+| Who sets the marker | How |
+| --- | --- |
+| Loomwright (`/automate` items, Launch Pad, `/supervisor`, `/review-pr` runners) | Sets `LOOMWRIGHT_UNATTENDED=<automate\|launch-pad\|worker>` on every session it spawns, and `LOOMWRIGHT_RUN_ID=<run>` at PICK (lw-dev's side). |
+| Orca bots | The owner adds `"LOOMWRIGHT_UNATTENDED": "bot"` to each bot's `~/.orca/bots/<bot>/.claude/settings.local.json` `env`, from a plain terminal (the settings guard refuses agents). |
+| Orca structured workers | Recognised by their `structworker_` handle (above). |
+| Orca terminal launches | Recognised by their launch prompt (below); a launcher may also pass the marker in the launch env. |
+
+**The gates:**
+
+| Gate | Refuses | Allows |
+| --- | --- | --- |
+| Claude Code `UserPromptSubmit` (`budget-prompt.js`, every Claude Code session: bots, structured workers, plain `claude`, `claude -p`) | over the cap: **every** prompt to a `bot` session (each wake is new work); the **first** prompt of any other unattended session, unless it started with `LOOMWRIGHT_RUN_ID` (a phase of a picked item). Output: `{"decision":"block","reason":…}` | a later prompt to a worker or run (a reply, a heal round); the owner's prompts, with **one** `systemMessage` warning per session naming the numbers; no fresh reading: allowed, one warning per session |
+| Claude Code `PreToolUse` (the claim guard's `main.js`) and the plugin's `agent.tool.before` | over the cap, from an unattended session: a command that starts new work: `claude -p` / `--print` / `--agent`, `orca orchestration worker-start`, `orca automations run`, Loomwright's entry scripts (`automate-lanes.sh`, `automate-wave.sh`, `launch-pad-phase.sh`, `supervisor-next-step.sh`, `dispatch-pr-review.sh`, `dispatch-pr-postmortem.sh`), through `X=… cmd`, `env`, wrappers, `bash -c` and `$(…)` | every other tool call (`git push`, `gh pr create`, tests…); a spawn whose `LOOMWRIGHT_RUN_ID` (prefix or inherited) equals the session's own (lw-dev Q1) |
+| Orca `agent.launch.before` | over the cap: a terminal launch whose env carries the marker | every other launch |
+| Orca `agent.prompt.before` | over the cap: an orchestration **dispatch** (Orca's worker preamble), and a launch prompt equal to an enabled automation's prompt (`automation.list`) | a reply into a running worker, an issue or task prompt the owner started, `orca terminal send` text |
+
+`LOOMWRIGHT_BUDGET=off` in a session's start environment turns every gate off for that session
+(the owner's kill switch); `budgetEnabled = false` turns them all off. The settings guard refuses
+an agent line that sets `LOOMWRIGHT_BUDGET`, or unsets, empties or un-exports
+`LOOMWRIGHT_UNATTENDED` ([GUARD.md](GUARD.md#settings-files-rule-3)).
+
+**What it costs.** The prompt hook reads two small files (the cache, the settings mirror) and a
+per-session note in the temp folder (`<tmp>/loomwright-budget/<session>.json`: prompts seen,
+warnings shown); the `PreToolUse` check is pure text unless the command starts work. Neither loads
+`child_process`, `http` or `net` (a test follows their compiled `require` graphs). Any error lets
+the prompt or command through: the budget fails open.
+
+**Why prompts, not launches, for Orca terminals.** `agent.launch.before` carries no launch source
+(its event is `agent, workspaceId, workspaceKind, terminalId, command, env`, verified against
+Orca's host typings), and Orca sets no env marking an automation or orchestration launch (none in
+its bundle), so a launch cannot be told from the owner's own new tab. The launch prompt can: Orca
+never hooks a prompt a person submits, so a hooked dispatch or automation prompt is unattended. It
+is refused there, and the agent Orca started idles without work. The plugin needs `automation:read`
+(automation prompts) and `agent:read` (the status events for `worker` lines), so Orca asks the
+owner to approve the plugin again.
+
+**`worker` history lines (S9).** When a terminal the budget saw a worker dispatch for reaches
+`done`, the plugin records one `worker` line from its Claude session (`budget record --kind worker
+--session <id> --ok true`, the same code as the CLI). Structured workers are not seen by plugin
+hooks (issue #3), so their lines are not written yet.
+
+**Install (owner, from a plain terminal).** The `UserPromptSubmit` entry goes in
+`~/.claude/settings.json` with the claim guard's `install.sh`, which now adds both entries (and
+`uninstall.sh` removes both):
+
+```sh
+hooks/claim-guard/install.sh --dry-run    # shows both entries; changes nothing
+hooks/claim-guard/install.sh
+```
+
+The added entry is `{"hooks": [{"type": "command", "command": "'<node>'
+'<checkout>/hooks/claim-guard/lib/hooks/claim-guard/src/budget-prompt.js' # loomwright-budget-prompt",
+"timeout": 10}]}` under `hooks.UserPromptSubmit`, after any prompt hooks already there.
+
+**Verified live (2026-11-30, Claude Code 2.1.332).** (1) A `UserPromptSubmit` command hook printing
+`{"decision":"block","reason":…}` in a real `claude -p --settings <temp file>` session gave
+`prompt_submit_outcome: blocked_by_hook`, 0 turns, $0: the shape blocks. (2) The compiled
+`budget-prompt.js`, installed the same way, in a real `LOOMWRIGHT_UNATTENDED=bot` session read the
+installed plugin's live cache (weekly 83%, under the cap) and let the prompt run. The real
+`~/.claude/settings.json` was unchanged (sha256 before and after). A live over-the-cap block needs
+a store override (`LOOMWRIGHT_GUARD_STORE`), which only the owner may set: the steps are in the
+report; the unit tests run the compiled hooks over a temp store.
+
+**Limits.**
+- A session that changes its own environment inside a Bash call does not change what the hooks
+  read (they read the session's start environment).
+- `env -i … claude -p` starts a session without the marker; it is refused over the cap like any
+  work start, but under the cap the new session counts as the owner's.
+- A structured Orca chat that is not the owner's (a bot) is gated only with the marker in its
+  settings; the panel's check for that comes with the Work panel strip.
+- Work-start detection reads the command text: a script that spawns `claude` itself is only caught
+  when it is one of Loomwright's listed entry scripts.
 
 ## Settings
 

@@ -97,3 +97,63 @@ export function parseSettings(text: string): Obj {
   if (!isObj(parsed)) throw new Error('settings file is not a JSON object')
   return parsed
 }
+
+// --- The daily usage budget's UserPromptSubmit entry (docs/BUDGET.md "Enforcement") ------------
+
+/** Marks the budget's prompt hook entry as ours, as TAG does the PreToolUse one. */
+export const PROMPT_TAG = '# loomwright-budget-prompt'
+/** The prompt hook reads two small files; a short timeout keeps a hung disk from holding a prompt. */
+export const PROMPT_TIMEOUT_SECONDS = 10
+
+export function promptHookCommand(node: string, script: string): string {
+  return `${quote(node)} ${quote(script)} ${PROMPT_TAG}`
+}
+
+function isOurPrompt(item: Json): boolean {
+  return isObj(item) && typeof item.command === 'string' && item.command.trimEnd().endsWith(PROMPT_TAG)
+}
+
+/** A copy of `settings` without our UserPromptSubmit entry. */
+export function removePromptHook(settings: Obj): Obj {
+  const next = JSON.parse(JSON.stringify(settings)) as Obj
+  const hooks = next.hooks
+  if (!isObj(hooks) || !Array.isArray(hooks.UserPromptSubmit)) return next
+  const groups: Json[] = []
+  for (const group of hooks.UserPromptSubmit) {
+    if (!isObj(group) || !Array.isArray((group as Group).hooks)) {
+      groups.push(group)
+      continue
+    }
+    const items = (group.hooks as Json[]).filter((item) => !isOurPrompt(item))
+    if (items.length === (group.hooks as Json[]).length) groups.push(group)
+    else if (items.length > 0) groups.push({ ...group, hooks: items })
+  }
+  if (groups.length > 0) hooks.UserPromptSubmit = groups
+  else delete hooks.UserPromptSubmit
+  if (Object.keys(hooks).length === 0) delete next.hooks
+  return next
+}
+
+/** `settings` with exactly one budget prompt entry running `command`, in a group of its own after
+ *  any UserPromptSubmit hooks already there (other people's are kept). As-is: unchanged. */
+export function addPromptHook(settings: Obj, command: string): Obj {
+  const hooks = settings.hooks
+  const ours = isObj(hooks) && Array.isArray(hooks.UserPromptSubmit)
+    ? hooks.UserPromptSubmit.flatMap((group) => (isObj(group) && Array.isArray(group.hooks) ? group.hooks.filter(isOurPrompt) : []))
+    : []
+  if (ours.length === 1 && isObj(ours[0]) && ours[0].command === command && ours[0].timeout === PROMPT_TIMEOUT_SECONDS) {
+    return JSON.parse(JSON.stringify(settings)) as Obj
+  }
+  const next = removePromptHook(settings)
+  if (!isObj(next.hooks)) next.hooks = {}
+  const h = next.hooks as Obj
+  if (!Array.isArray(h.UserPromptSubmit)) h.UserPromptSubmit = []
+  ;(h.UserPromptSubmit as Json[]).push({ hooks: [{ type: 'command', command, timeout: PROMPT_TIMEOUT_SECONDS }] })
+  return next
+}
+
+/** Whether `settings` runs the budget's prompt hook (the panel's "not installed" check). */
+export function hasPromptHook(settings: Obj): boolean {
+  const hooks = settings.hooks
+  return isObj(hooks) && Array.isArray(hooks.UserPromptSubmit) && hooks.UserPromptSubmit.some((g) => isObj(g) && Array.isArray(g.hooks) && g.hooks.some(isOurPrompt))
+}

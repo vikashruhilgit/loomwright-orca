@@ -96,7 +96,11 @@ hooks/claim-guard/uninstall.sh [--dry-run]
   It is appended after the hooks already there, and every other part of the file is left as is.
 - **Re-running install** changes nothing. If the checkout or node path changed, it replaces its
   own entry.
-- **Uninstall** removes only the entry ending in `# loomwright-claim-guard`.
+- **And the budget's prompt gate:** install also adds one `UserPromptSubmit` group,
+  `{"hooks": [{"type": "command", "command": "'<node>' '<checkout>/hooks/claim-guard/lib/hooks/claim-guard/src/budget-prompt.js' # loomwright-budget-prompt", "timeout": 10}]}`,
+  after any prompt hooks already there ([docs/BUDGET.md](../../docs/BUDGET.md#enforcement)).
+- **Uninstall** removes only the entries ending in `# loomwright-claim-guard` and
+  `# loomwright-budget-prompt`.
 - **Other files:** `--settings <file>` targets another settings file (for example
   `claude -p --settings <file>` in tests), and `--node <path>` picks the node.
 

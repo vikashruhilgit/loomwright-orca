@@ -2,7 +2,8 @@
 # Adds the Loomwright claim guard to Claude Code's user settings as a PreToolUse hook on Bash and
 # the file tools, so every Claude Code session on this machine (Orca terminal, Orca chat /
 # structured worker, Orca bot, plain `claude`) refuses writes to a PR someone else has claimed,
-# and agent writes to the plugin's settings store. Idempotent.
+# and agent writes to the plugin's settings store; and the daily usage budget's UserPromptSubmit
+# gate (budget-prompt.js beside main.js; docs/BUDGET.md). Idempotent.
 #
 #   hooks/claim-guard/install.sh --dry-run                # print the exact diff, change nothing
 #   hooks/claim-guard/install.sh                          # apply it (backs the file up first)
@@ -68,7 +69,7 @@ trap 'rm -f "$proposed"' EXIT
 status=0
 "$node" "$lib/settings-cli.js" "$mode" "$settings" "$node" "$script" > "$proposed" || status=$?
 if [ "$status" -eq 10 ]; then
-  echo "$settings: claim guard already $( [ "$mode" = install ] && echo installed || echo absent ); nothing to change."
+  echo "$settings: claim guard and budget prompt gate already $( [ "$mode" = install ] && echo installed || echo absent ); nothing to change."
   exit 0
 elif [ "$status" -ne 0 ]; then
   exit "$status"
@@ -91,4 +92,4 @@ if [ -f "$settings" ]; then
 fi
 # Write in place (cat >) so the file keeps its mode and any symlink stays a symlink.
 cat "$proposed" > "$settings"
-echo "$settings: claim guard ${mode}ed."
+echo "$settings: claim guard and budget prompt gate ${mode}ed."

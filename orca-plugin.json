@@ -5,7 +5,7 @@
   "version": "0.6.0",
   "description": "PR claims shared with Loomwright (take, renew, release, check; agents kept off PRs someone else holds), per-project merge settings set up in the panel, and the merge decision and handoff for a pr-merge bot, who is working what per project, and a guard: only pr-merge merges, no agent push to the base branch, optional ask-before-push, and agents kept out of Claude Code, Orca and plugin settings.",
   "engines": {
-    "orca": ">=1.4.248"
+    "orca": ">=1.4.259"
   },
   "execution": "trusted-worker",
   "pluginApi": 1,
@@ -43,12 +43,15 @@
     ],
     "hooks": [
       { "event": "agent.tool.before" },
-      { "event": "terminal.send" }
+      { "event": "terminal.send" },
+      { "event": "agent.launch.before" },
+      { "event": "agent.prompt.before" }
     ],
     "events": [
       { "on": "workspace.created" },
       { "on": "workspace.removed" },
-      { "on": "workspace.changed" }
+      { "on": "workspace.changed" },
+      { "on": "agent.status.changed" }
     ],
     "settings": [
       {
@@ -183,6 +186,8 @@
   "capabilities": [
     { "kind": "settings:own" },
     { "kind": "storage:own" },
-    { "kind": "workspace:read" }
+    { "kind": "workspace:read" },
+    { "kind": "agent:read" },
+    { "kind": "automation:read" }
   ]
 }

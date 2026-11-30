@@ -460,6 +460,11 @@ const GIT_READS = new Set([
 /** Env variables the guard itself reads: a line that sets or unsets them is getting a nested
  *  session past the guard. */
 const GUARD_ENV = new Set(['LOOMWRIGHT_CLAIM_GUARD', 'LOOMWRIGHT_GUARD_STORE', 'LOOMWRIGHT_CLAIM_OWNERS']);
+/** The daily usage budget's marker: setting it is fine (stricter), removing or emptying it would
+ *  start a session the budget takes for the owner's (docs/BUDGET.md). */
+const BUDGET_MARKER = 'LOOMWRIGHT_UNATTENDED';
+/** The owner's budget kill switch: only the owner sets it, at session start. */
+const BUDGET_SWITCH = 'LOOMWRIGHT_BUDGET';
 const SPECIAL = new Set(['/dev/null', '/dev/stdout', '/dev/stderr', '/dev/tty', '-']);
 function positional(args) {
     const out = [];
@@ -769,6 +774,8 @@ function lineDenial(line, ctx, startCwd, inherited, mentions, depth) {
     const restore = (text) => (subs.length ? text.replace(SUB_REF, (all, name) => subs.find((s) => s.name === name)?.text ?? all) : text);
     const guardEnv = (name) => `Loomwright settings guard: \`${line.slice(0, 200)}\` sets ${name}, which the claim guard reads, so a session it ` +
         'starts would run with the guard changed or off. Only the owner sets it, outside Claude Code (docs/GUARD.md).';
+    const budgetEnv = (name, how) => `Loomwright settings guard: \`${line.slice(0, 200)}\` ${how} ${name}, which the daily usage budget reads, so a ` +
+        'session it starts would run past the budget. Only the owner changes it, outside Claude Code (docs/BUDGET.md).';
     let cwd = startCwd;
     const vars = new Map(inherited);
     // A substitution's output is text the guard cannot see.
@@ -812,6 +819,10 @@ function lineDenial(line, ctx, startCwd, inherited, mentions, depth) {
             if (GUARD_ENV.has(name))
                 return guardEnv(name);
             const value = word.slice(word.indexOf('=') + 1);
+            if (name === BUDGET_SWITCH)
+                return budgetEnv(name, 'sets');
+            if (name === BUDGET_MARKER && !value.replace(/^['"]|['"]$/g, '').trim())
+                return budgetEnv(name, 'empties');
             // The guard does not follow `&&`, `||` or `if`, so a variable given another value may hold
             // either: it stays resolved only while every assignment agrees.
             const before = vars.get(name);
@@ -836,6 +847,8 @@ function lineDenial(line, ctx, startCwd, inherited, mentions, depth) {
                 while (i < words.length && (words[i].startsWith('-') || /^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]))) {
                     if (words[i] === '-u' && GUARD_ENV.has(words[i + 1] ?? ''))
                         return guardEnv(words[i + 1]);
+                    if (words[i] === '-u' && words[i + 1] === BUDGET_MARKER)
+                        return budgetEnv(BUDGET_MARKER, 'unsets');
                     if (/^[A-Za-z_]/.test(words[i])) {
                         const refused = assign(words[i], false);
                         if (refused)
@@ -848,6 +861,8 @@ function lineDenial(line, ctx, startCwd, inherited, mentions, depth) {
                 const hit = words.slice(i + 1).find((a) => GUARD_ENV.has(a));
                 if (hit)
                     return guardEnv(hit);
+                if (words.slice(i + 1).includes(BUDGET_MARKER))
+                    return budgetEnv(BUDGET_MARKER, 'unsets');
                 i = words.length;
             }
             else if (KEYWORDS.has(words[i] ?? '')) {
@@ -862,9 +877,15 @@ function lineDenial(line, ctx, startCwd, inherited, mentions, depth) {
                     i += 1;
             }
             else if (w === 'export' || w === 'declare' || w === 'local' || w === 'readonly') {
+                // `export -n X` / `declare +x X` stop exporting it: for the marker, the same as unsetting.
+                const unexport = words.slice(i + 1).some((a) => a === '-n' || a === '+x');
                 for (const a of words.slice(i + 1)) {
                     if (GUARD_ENV.has(a))
                         return guardEnv(a);
+                    if (a === BUDGET_SWITCH)
+                        return budgetEnv(a, 'exports');
+                    if (a === BUDGET_MARKER && unexport)
+                        return budgetEnv(a, 'unexports');
                     if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(a)) {
                         const refused = assign(a, true);
                         if (refused)

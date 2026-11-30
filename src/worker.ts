@@ -82,6 +82,8 @@ import {
 } from './settings-guard'
 import { resolveStoreOnDisk, storeDirOrThrow } from './store-path'
 import { nodeBudgetFs, PROBE_ARGS, PROBE_TIMEOUT_MS, probeEnv, registerBudget, type BudgetDeps } from './budget-worker'
+import { runBudget } from '../cli/src/budget-core'
+import { nodeBudgetDeps } from '../cli/src/budget-fs'
 import { listOpenPulls } from './work'
 import { registerWork, type WorkDeps } from './work-worker'
 
@@ -409,6 +411,8 @@ export function activateWith(orca: OrcaWorkerApi, deps: WorkerDeps): () => void 
     return undefined
   }
 
+  const budget = deps.budget ? registerBudget(orca, deps.budget) : null
+
   orca.hooks.on('agent.tool.before', (event) => {
     const byId = workspaceOfHookId(event.workspaceId)
     const workspace =
@@ -423,6 +427,12 @@ export function activateWith(orca: OrcaWorkerApi, deps: WorkerDeps): () => void 
     const command =
       input && typeof input === 'object' && !Array.isArray(input) ? input.command : undefined
     if (typeof command !== 'string') return undefined
+    // The daily usage budget: an unattended terminal starting new work over the cap (docs/BUDGET.md).
+    const budgetDeny = budget?.toolDenial(event.terminalId, command)
+    if (budgetDeny) {
+      orca.log('denied (budget): a work-starting command in an unattended terminal')
+      return budgetDeny
+    }
     if (findWrites(command).length > 0) {
       // Which id the hook carries, and whether workspace.list knows it: see docs/CLAIM.md.
       orca.log(
@@ -728,7 +738,6 @@ export function activateWith(orca: OrcaWorkerApi, deps: WorkerDeps): () => void 
 
   if (deps.runs) registerRuns(orca, deps.runs)
   if (deps.work) registerWork(orca, deps.work)
-  const stopBudget = deps.budget ? registerBudget(orca, deps.budget) : null
 
   // --- Start -----------------------------------------------------------------------------------
 
@@ -742,7 +751,7 @@ export function activateWith(orca: OrcaWorkerApi, deps: WorkerDeps): () => void 
   return () => {
     if (timer) clearInterval(timer)
     timer = null
-    stopBudget?.()
+    budget?.stop()
   }
 }
 
@@ -811,6 +820,10 @@ function realBudgetDeps(): BudgetDeps {
     now: () => Date.now(),
     timers: true,
     fs: nodeBudgetFs(),
+    recordWorker: (sessionId) => {
+      const r = runBudget(['record', '--kind', 'worker', '--session', sessionId, '--ok', 'true'], nodeBudgetDeps(process.env))
+      return { ok: r.exit === 0, note: r.exit === 0 ? String(r.stdout?.file ?? '') : r.stderr.trim().split('\n')[0] }
+    },
     runProbe: () =>
       new Promise((resolve, reject) => {
         execFile(claude(), PROBE_ARGS, { cwd: tmpdir(), timeout: PROBE_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024, env: probeEnv(process.env, pathDirs) }, (error, stdout, stderr) => {
