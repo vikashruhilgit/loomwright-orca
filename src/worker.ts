@@ -6,7 +6,7 @@
 // plugin is enabled, which is what keeps the index warm.
 import { execFile } from 'node:child_process'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'
-import { homedir, hostname, platform } from 'node:os'
+import { homedir, hostname, platform, tmpdir } from 'node:os'
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 
 type JsonObject = { [key: string]: JsonValue }
@@ -81,6 +81,7 @@ import {
   type GuardPaths
 } from './settings-guard'
 import { resolveStoreOnDisk, storeDirOrThrow } from './store-path'
+import { nodeBudgetFs, PROBE_ARGS, PROBE_TIMEOUT_MS, probeEnv, registerBudget, type BudgetDeps } from './budget-worker'
 import { listOpenPulls } from './work'
 import { registerWork, type WorkDeps } from './work-worker'
 
@@ -111,6 +112,9 @@ export type WorkerDeps = {
   runs?: RunsDeps
   /** The Work panel's `work.status` (src/work-worker.ts); absent: not registered. */
   work?: WorkDeps
+  /** The daily usage budget: probe timer, settings mirror, `budget.status` (src/budget-worker.ts);
+   *  absent: not registered. */
+  budget?: BudgetDeps
   /** What the settings guard protects (src/settings-guard.ts); absent: the patterns only. */
   guardPaths?: () => GuardPaths
   /** Push approvals (src/policy.ts): where they are consumed, and how the panel's button writes
@@ -724,6 +728,7 @@ export function activateWith(orca: OrcaWorkerApi, deps: WorkerDeps): () => void 
 
   if (deps.runs) registerRuns(orca, deps.runs)
   if (deps.work) registerWork(orca, deps.work)
+  const stopBudget = deps.budget ? registerBudget(orca, deps.budget) : null
 
   // --- Start -----------------------------------------------------------------------------------
 
@@ -737,6 +742,7 @@ export function activateWith(orca: OrcaWorkerApi, deps: WorkerDeps): () => void 
   return () => {
     if (timer) clearInterval(timer)
     timer = null
+    stopBudget?.()
   }
 }
 
@@ -795,6 +801,27 @@ function realWorkDeps(): WorkDeps {
   }
 }
 
+/** The budget's files (atomic writes, an O_EXCL lock) and its probe: one minimal `claude -p`. */
+function realBudgetDeps(): BudgetDeps {
+  const home = homedir()
+  const pathDirs = [...(process.env.PATH ?? '').split(':').filter(Boolean), `${home}/.local/bin`, `${home}/.claude/local`, '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin']
+  const claude = () => pathDirs.map((dir) => `${dir}/claude`).find((path) => existsSync(path)) ?? 'claude'
+  return {
+    storeDir: realStoreDir,
+    now: () => Date.now(),
+    timers: true,
+    fs: nodeBudgetFs(),
+    runProbe: () =>
+      new Promise((resolve, reject) => {
+        execFile(claude(), PROBE_ARGS, { cwd: tmpdir(), timeout: PROBE_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024, env: probeEnv(process.env, pathDirs) }, (error, stdout, stderr) => {
+          // Exit status aside, the stream may still carry the rate_limit_event: parse what came.
+          if (error && !stdout.includes('rate_limit_event')) reject(new Error(`${error.message}${stderr ? `: ${stderr.trim().split('\n')[0]}` : ''}`))
+          else resolve(stdout)
+        })
+      })
+  }
+}
+
 export default function activate(orca: OrcaWorkerApi): void {
   stop = activateWith(orca, {
     backend: realBackend,
@@ -803,6 +830,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     timers: true,
     runs: realRunsDeps({ execFile, readdir: readdirSync, exists: existsSync, home: homedir(), repoOfPath: (path) => repoOfPath(path, gitRunner()) }),
     work: realWorkDeps(),
+    budget: realBudgetDeps(),
     storeDir: realStoreDir,
     guardPaths: realGuardPaths,
     approvals: {
