@@ -19,9 +19,10 @@ Per-project merge settings (merge rule, method, checks, dev bot) are set up in t
 panel and kept in the plugin's own storage, which agents may read but not change:
 [docs/PROJECTS.md](docs/PROJECTS.md).
 
-Planned, not built yet: a daily usage budget (a share of the weekly subscription limit per day, and
-an optional credit cap) that pauses new agent work at the cap:
-[docs/requirements/usage-budget.md](docs/requirements/usage-budget.md).
+A daily usage budget (a share of the weekly subscription limit per day, plus a weekly floor) that
+pauses new unattended agent work at the cap, and the `budget` CLI planners ask before starting work:
+[docs/BUDGET.md](docs/BUDGET.md) (being built in steps; the requirement is
+[docs/requirements/usage-budget.md](docs/requirements/usage-budget.md)).
 
 | File | What it does |
 | --- | --- |
@@ -41,9 +42,10 @@ an optional credit cap) that pauses new agent work at the cap:
 | `src/orca-cli.ts` | The `orca` CLI: `orca bot list --json` from the worker (read-only); the handoff send in `handoff-step`. |
 | `src/work.ts`, `src/work-worker.ts`, `src/work-panel.tsx` | "Work": per set-up project, the dev bot and pr-merge, each open PR's claim (holder, kind, lease left, handed to pr-merge, parked) and its handoff round / last reply, warnings first. Read-only. [docs/WORK.md](docs/WORK.md). |
 | `src/handoff-log.ts` | The append-only handoff log the bot CLIs write to the plugin's store (`handoff-step` and `reply-step`; `merge-step` decisions made with `--apply` or as the claim holder; `claim-step` parked pickups), and its reader. Pure. |
+| `src/budget.ts`, `src/budget-history.ts` | The daily usage budget: the one decision (cache + settings + clock → allow / pause / warn / allow-stale), local midnight per IANA zone, settings bounds and mirror; the usage history, attribution and estimates. Pure. [docs/BUDGET.md](docs/BUDGET.md). |
 | `src/merge.ts` | The merge decision table for the `pr-merge` bot: PR state + project settings → merge / ask-owner / fix / wait / stop. Pure. |
 | `src/handoff.ts` | The dev bot → `pr-merge` handoff body and the replies (`merged`, `fix-needed`, `waiting-owner`). Pure. |
-| `cli/` | `merge-step.js` (decide, and `--apply` to merge as the claim holder), `claim-step.js` (take / renew / release / handover / unpark for bots), `handoff-step.js` (the dev bot hands a ready PR to pr-merge) and `reply-step.js` (pr-merge's reply → the close-out steps), compiled to `cli/lib/`. [docs/HANDOFF.md](docs/HANDOFF.md). |
+| `cli/` | `merge-step.js` (decide, and `--apply` to merge as the claim holder), `claim-step.js` (take / renew / release / handover / unpark for bots), `handoff-step.js` (the dev bot hands a ready PR to pr-merge) and `reply-step.js` (pr-merge's reply → the close-out steps), compiled to `cli/lib/`. [docs/HANDOFF.md](docs/HANDOFF.md). `budget.js` (fit / estimate / status / record / plan): [docs/BUDGET.md](docs/BUDGET.md). |
 | `skills/loomwright-handoff/` | The dev bot's skill (SKILL.md) and `install.sh <bot>`, which writes it into that bot's home. [docs/bots/dev-bot.md](docs/bots/dev-bot.md). |
 | `hooks/claim-guard/` | The same guard as a Claude Code `PreToolUse` hook, for sessions Orca's plugin hooks do not reach (chat / structured workers, bots). [README](hooks/claim-guard/README.md). |
 
@@ -54,7 +56,10 @@ Requests (also callable as `orca plugin dev request . <name> --data '<json>'`):
 `project.remove {repo}`, `project.approvePush {repo, branch?, minutes?}`, `project.bots`, `runs.status {force?}`, `work.status {force?}`.
 
 Settings: `holderId` (default `orca-bot@<hostname>`), `leaseMinutes` (30), `refreshSeconds` (60),
-`ghPath` (gh on PATH, then Homebrew's), `statusRefreshSeconds` (60, at least 30).
+`ghPath` (gh on PATH, then Homebrew's), `statusRefreshSeconds` (60, at least 30); the budget's
+`budgetEnabled`, `budgetDailyPercent`, `budgetWeeklyFloorPercent`, `budgetTimezone`,
+`budgetProbeMinutes`, `budgetStaleMinutes`, `budgetCreditDailyUsd`, `budgetBotCreditDailyUsd`
+([docs/BUDGET.md](docs/BUDGET.md#settings)).
 
 ## Develop
 

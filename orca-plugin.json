@@ -93,6 +93,74 @@
         "description": "Path to the GitHub CLI. Empty: gh on PATH, then /opt/homebrew/bin/gh and /usr/local/bin/gh.",
         "type": "string",
         "default": ""
+      },
+      {
+        "key": "budgetEnabled",
+        "title": "Daily usage budget",
+        "description": "Pause new unattended work (bots, workers, /automate, automations) once today's share of the weekly Claude limit reaches the cap. Off: always allow, no warning. Your own typed prompts are never blocked. docs/BUDGET.md.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "budgetDailyPercent",
+        "title": "Daily budget (% of weekly)",
+        "description": "Today's share of the weekly subscription limit. New unattended work pauses when today's use reaches it, and resumes after local midnight.",
+        "type": "integer",
+        "default": 15,
+        "minimum": 1,
+        "maximum": 100
+      },
+      {
+        "key": "budgetWeeklyFloorPercent",
+        "title": "Weekly floor (%)",
+        "description": "Also pause new unattended work when weekly utilization reaches this, until the week resets. 100 = off.",
+        "type": "integer",
+        "default": 95,
+        "minimum": 50,
+        "maximum": 100
+      },
+      {
+        "key": "budgetTimezone",
+        "title": "Budget time zone",
+        "description": "IANA zone whose midnight starts a new budget day, e.g. Asia/Kolkata. Empty: this Mac's zone. An unknown name falls back to this Mac's zone with a warning.",
+        "type": "string",
+        "default": "",
+        "maxLength": 64,
+        "placeholder": "Asia/Kolkata"
+      },
+      {
+        "key": "budgetProbeMinutes",
+        "title": "Usage probe (minutes)",
+        "description": "How often the plugin worker reads the weekly utilization with one minimal Haiku call (about $0.007 notional each).",
+        "type": "integer",
+        "default": 15,
+        "minimum": 5,
+        "maximum": 60
+      },
+      {
+        "key": "budgetStaleMinutes",
+        "title": "Reading goes stale after (minutes)",
+        "description": "Older readings are not enforced (fail open, with a warning). Raised to at least twice the probe interval.",
+        "type": "integer",
+        "default": 30,
+        "minimum": 10,
+        "maximum": 1440
+      },
+      {
+        "key": "budgetCreditDailyUsd",
+        "title": "Daily API credit cap (USD)",
+        "description": "Daily credit cap across API keys; needs an admin key (later). 0 = no cap.",
+        "type": "number",
+        "default": 0,
+        "minimum": 0
+      },
+      {
+        "key": "budgetBotCreditDailyUsd",
+        "title": "Per-bot daily credit cap (USD)",
+        "description": "Default daily credit cap for bots that run on API credit (later). 0 = no cap.",
+        "type": "number",
+        "default": 0,
+        "minimum": 0
       }
     ]
   },
