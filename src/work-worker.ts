@@ -23,7 +23,7 @@ export type WorkDeps = {
   /** GitHub reads, with the `ghPath` setting. */
   github(settings: { ghPath?: string }): WorkGitHub
   listBots(): Promise<BotRow[]>
-  /** The plugin's store folder (the one holding storage.json). */
+  /** The plugin's store folder (src/store-path.ts); throws when it is ambiguous or absent. */
   storeDir(): string
   /** The file's text, or null when it does not exist. */
   readText(path: string): string | null
@@ -69,7 +69,13 @@ export function registerWork(orca: OrcaWorkerApi, deps: WorkDeps): void {
   }
 
   function readLog(): WorkStatus['log'] & { parsed: ReturnType<typeof parseLog> } {
-    const file = `${deps.storeDir()}/${HANDOFF_LOG_FILE}`
+    let file: string
+    try {
+      file = `${deps.storeDir()}/${HANDOFF_LOG_FILE}`
+    } catch (error) {
+      // No store, or more than one candidate: say so rather than read a stale folder's log.
+      return { file: '', entries: 0, skipped: 0, missing: true, error: errorText(error), parsed: { entries: [], skipped: 0 } }
+    }
     try {
       const text = deps.readText(file)
       if (text === null) return { file, entries: 0, skipped: 0, missing: true, parsed: { entries: [], skipped: 0 } }

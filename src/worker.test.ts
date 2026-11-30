@@ -240,6 +240,17 @@ test('project.save stores a project in plugin storage and lists, gets and remove
   await worker.deactivate()
 })
 
+test('project.list reports an unresolvable store instead of failing or naming a guessed folder', async () => {
+  const { worker } = await start(undefined, {
+    storeDir: () => {
+      throw new Error('Loomwright store: two installs. Not guessing')
+    }
+  })
+  const listed = await worker.request('project.list')
+  assert.deepEqual(listed, { projects: [], storeDir: null, storeError: 'Loomwright store: two installs. Not guessing' })
+  await worker.deactivate()
+})
+
 test('project.save refuses an unknown repo, a missing base branch and a forbidden merge method, with a reason', async () => {
   const { worker, host } = await start()
   const unknown = await worker.request('project.save', { repo: 'acme/nope', baseBranch: 'main', mergeRule: 'ask' })

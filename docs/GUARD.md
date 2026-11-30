@@ -105,13 +105,22 @@ These are read-only to agents in every repo, decided from the tool call alone wi
 | --- | --- |
 | Claude Code settings | `~/.claude/settings.json`, `~/.claude/settings.local.json`, **any** `.claude/settings*.json` (every project's), the managed-settings folder (`/Library/Application Support/ClaudeCode`, `/etc/claude-code`) |
 | Orca's settings | `<Orca data>/profiles/` (holds Orca's live settings: the `settings` document in `profiles/<id>/profile-state.db`, SQLite, plus the pre-migration `orca-data.json`; read on this Mac 2026-11-28), `<Orca data>/orca-profile-index.json(.bak)`, `<Orca data>/plugins-data/plugin-kill-list.json`, `<Orca data>/plugins/plugins.lock.json`, Orca's agent-hook scripts `~/.orca/agent-hooks/` and `<Orca data>/agent-hooks/` (they carry `agent.tool.before` to this plugin) |
-| The plugin's store | `<Orca data>/plugins-data/[<source>.]loomwright-orca/` (projects, push approvals, the handoff log), matched by name under any root |
+| The plugin's store | `<Orca data>/plugins-data/[<source>.]loomwright-orca/` (projects, push approvals, the handoff log), matched by name under any root: every such folder, not only the live one |
 | The installed guard | `<checkout>/hooks/claim-guard/` of every checkout a `# loomwright-claim-guard` entry in `~/.claude/settings.json` runs, plus the hook's own checkout (`update.sh` and its `updates.log` included), git commands that rewrite such a checkout (`git pull/checkout/reset/stash/merge/rebase/…` in it), and running its scripts any way but one. **The one exception:** exactly `bash <checkout>/hooks/claim-guard/update.sh` ([Updating the installed guard](#updating-the-installed-guard)) |
 
 `<Orca data>` is `~/Library/Application Support/orca`. Matching ignores case (APFS and NTFS do), expands
 `~` and `$HOME`, resolves paths relative to the cwd (and to any `cd` earlier in the same line), and
 folds `.` and `..`. In the Claude Code hook it also follows symlinks, so writing through a link to a
 protected file is refused as that file.
+
+**Which store the guard reads policy from.** The hook (and the worker, and the bot CLIs) resolve
+the live store with `src/store-path.ts`: `LOOMWRIGHT_GUARD_STORE` first (explicit beats
+discovered; agents are refused setting or unsetting it, so it stays an owner and test tool), then
+the installed plugin's folder from `<Orca data>/plugins/plugins.lock.json`, then the single
+`[<source>.]loomwright-orca` folder holding `storage.json`, else it fails. On failure (ambiguous,
+or no store) a PR write is refused with the resolver's message and everything else runs; the
+settings-file protection above does not depend on the resolution. The order, the evidence for the
+installed folder name and the limits are in [PROJECTS.md](PROJECTS.md#which-folder).
 
 **Refused, as file tools:** `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, and patch or MCP file tools
 whose target path is protected.

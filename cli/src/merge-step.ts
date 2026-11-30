@@ -4,18 +4,19 @@
 // head is still the SHA it evaluated. Exit 0 with a decision; 1 when --apply was refused; 2 on
 // bad arguments or a GitHub read that failed.
 //
-// Settings are read, read-only, from the plugin's store (`storage.json` in Orca's plugins-data
-// folder, docs/PROJECTS.md). `orca plugin dev request` reaches development plugins only, and
+// Settings are read, read-only, from the plugin's store (`storage.json` in the folder
+// src/store-path.ts resolves, docs/PROJECTS.md); an ambiguous or missing store is reported, never
+// guessed. `orca plugin dev request` reaches development plugins only, and
 // installed plugins have no CLI request path, so the store file is the one source that works for
 // both. `--store <file>` reads another file instead: for tests; the output names the source.
 //
 // A run with --apply, or by the PR's live claim holder, appends its decision to the handoff log
 // beside the store file (cli/src/log-writer.ts; beside the --store file when one is given), which
 // the Work panel reads. A read-only evaluation by anyone else logs nothing.
-import { readFileSync, readdirSync, existsSync } from 'node:fs'
-import { homedir, platform, tmpdir } from 'node:os'
+import { readFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
 import { ghClient, ghRunner, type GhRunner } from '../../src/gh'
-import { pluginsDataDir, settingsStoreDir } from '../../src/settings-guard'
+import { resolveStoreOnDisk } from '../../src/store-path'
 import { mergeStep, parseArgs, type StoreRead } from './merge-step-core'
 import { fileLogWriter, storeLogFile } from './log-writer'
 
@@ -27,15 +28,10 @@ declare const process: {
   exitCode?: number
 }
 
-function storeFile(): string {
-  const dataDir = pluginsDataDir(platform(), homedir(), process.env.APPDATA)
-  let entries: string[] = []
-  try {
-    entries = readdirSync(dataDir)
-  } catch {
-    entries = []
-  }
-  return `${settingsStoreDir(dataDir, entries, (dir) => existsSync(`${dir}/storage.json`))}/storage.json`
+/** storage.json of the store src/store-path.ts resolves, or why there is none to read. */
+function storeFile(): { file: string } | { error: string } {
+  const r = resolveStoreOnDisk(process.env)
+  return r.ok ? { file: r.file } : { error: r.message }
 }
 
 function readStore(file: string, override: boolean): StoreRead {
@@ -63,7 +59,11 @@ async function main(): Promise<void> {
     const result = await mergeStep(args, {
       run,
       github: ghClient(run),
-      readStore: () => (args.store ? readStore(args.store, true) : readStore(storeFile(), false)),
+      readStore: () => {
+        if (args.store) return readStore(args.store, true)
+        const at = storeFile()
+        return 'file' in at ? readStore(at.file, false) : { source: 'plugin store (unresolved)', error: at.error }
+      },
       now: () => Date.now(),
       log: fileLogWriter(storeLogFile(args.store))
     })

@@ -462,6 +462,7 @@ export default function Panel() {
       <SetUpForm />
       {note ? <Callout tone={note.tone}>{note.text}</Callout> : null}
       <NextCard />
+      {list?.storeError ? <Callout tone="warning">{list.storeError}</Callout> : null}
       <Text muted size="xs">
         {`Stored in ${list?.storeDir ?? 'the plugin storage'}/storage.json. Agents are refused writes there.`}
       </Text>

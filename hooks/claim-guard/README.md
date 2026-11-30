@@ -140,7 +140,7 @@ loomwright-orca up as a project, so that its merges go only through `pr-merge`. 
 | `LOOMWRIGHT_CLAIM_GUARD_LOG` | Append one line per PR-write decision (allow/deny + reason) to this file. |
 | `LOOMWRIGHT_CLAIM_CACHE_DIR` | Cache directory (default `<tmpdir>/loomwright-claim-guard`). |
 | `LOOMWRIGHT_CLAIM_GH` | Path to `gh` (default `gh` on PATH, then Homebrew's). |
-| `LOOMWRIGHT_GUARD_STORE` | The plugin store file the project policy is read from (tests; default `storage.json` in Orca's plugins-data folder). A Bash line that sets it is refused. |
+| `LOOMWRIGHT_GUARD_STORE` | The plugin store file the project policy is read from (owner and tests). Unset: the installed plugin's store, else the single dev-load store ([PROJECTS.md](../../docs/PROJECTS.md#which-folder)); ambiguous or none refuses PR writes with the reason. A Bash line that sets it is refused. |
 
 ## Verified
 

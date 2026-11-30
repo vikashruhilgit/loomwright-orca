@@ -227,6 +227,36 @@ test('compiled hook: merges only by pr-merge, no push to the base, on a set-up p
   }
 })
 
+test('compiled hook: the installed store beats a stale local. one; the env override beats both; two candidates refuse a PR write', () => {
+  const t = tempHome(SANDBOX) // SANDBOX set up in local.loomwright-orca only: the stale dev store
+  try {
+    const merge = bashTool('gh pr merge 5 -R vikashruhilgit/studio-sandbox --squash')
+    const dev = { LOOMWRIGHT_CLAIM_HOLDER: 'studio-sandbox-dev' }
+    assert.equal(t.run(merge, dev).decision, 'deny') // no install recorded: the single store is read
+
+    // Orca records an install from GitHub; its folder does not exist yet. The local. store is not read.
+    mkdirSync(`${t.orcaData}/plugins`, { recursive: true })
+    const lock = { version: 1, plugins: { 'vikashruhilgit.loomwright-orca': { pluginKey: 'vikashruhilgit.loomwright-orca', source: { kind: 'git' } } } }
+    writeFileSync(`${t.orcaData}/plugins/plugins.lock.json`, JSON.stringify(lock))
+    assert.equal(t.run(merge, dev).decision, 'allow') // the installed store has no projects yet
+
+    // Explicit beats discovered.
+    assert.equal(t.run(merge, { ...dev, LOOMWRIGHT_GUARD_STORE: `${t.store}/storage.json` }).decision, 'deny')
+
+    // No install recorded and two folders hold storage.json: a PR write is refused, not guessed.
+    rmSync(`${t.orcaData}/plugins/plugins.lock.json`)
+    const other = `${t.orcaData}/plugins-data/someone.loomwright-orca`
+    mkdirSync(other, { recursive: true })
+    writeFileSync(`${other}/storage.json`, '{}')
+    const both = t.run(merge, dev)
+    assert.equal(both.decision, 'deny')
+    assert.match(both.reason, /each hold storage\.json .*Not guessing/)
+    assert.equal(t.run(bashTool('ls /')).decision, 'allow') // anything that is not a PR write still runs
+  } finally {
+    t.done()
+  }
+})
+
 test('compiled hook: ask before push needs a one-shot approval file in the store', () => {
   const t = tempHome({ ...SANDBOX, askBeforePush: true })
   try {

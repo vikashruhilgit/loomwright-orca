@@ -3,7 +3,6 @@ Object.defineProperty(exports, "__esModule", { value: true });
 exports.splitCommands = exports.SETTINGS_DENY = exports.GUARD_TAG = exports.PLUGIN_KEY = void 0;
 exports.pluginsDataDir = pluginsDataDir;
 exports.orcaDataDir = orcaDataDir;
-exports.settingsStoreDir = settingsStoreDir;
 exports.touchesSettingsStore = touchesSettingsStore;
 exports.installedGuardDirs = installedGuardDirs;
 exports.guardPaths = guardPaths;
@@ -52,14 +51,8 @@ function pluginsDataDir(platform, home, appData) {
 function orcaDataDir(platform, home, appData) {
     return pluginsDataDir(platform, home, appData).replace(/[\\/]plugins-data$/, '');
 }
-/** This plugin's folder among `plugins-data`'s entries: the one holding storage.json first,
- *  else any `[<source>.]loomwright-orca`, else the bare key. */
-function settingsStoreDir(dataDir, entries, hasStorage) {
-    const sep = dataDir.includes('\\') && !dataDir.includes('/') ? '\\' : '/';
-    const ours = entries.filter((e) => e === exports.PLUGIN_KEY || e.endsWith(`.${exports.PLUGIN_KEY}`)).sort();
-    const pick = ours.find((e) => hasStorage(`${dataDir}${sep}${e}`)) ?? ours[0] ?? exports.PLUGIN_KEY;
-    return `${dataDir}${sep}${pick}`;
-}
+// Which `[<source>.]loomwright-orca` folder is the live store is src/store-path.ts's question; this
+// guard protects every one of them.
 /** Orca names the folder by the plugin's key: the manifest id, prefixed by where it came from
  *  (`local.loomwright-orca` for a folder or dev load), so any `<source>.` prefix matches too. */
 const STORE_RE = new RegExp(`plugins-data/+(?:[A-Za-z0-9_-]+\\.)*${exports.PLUGIN_KEY}(?![A-Za-z0-9_.-])`, 'i');
@@ -950,7 +943,7 @@ function commandText(input) {
     return null;
 }
 exports.SETTINGS_DENY = 'Loomwright settings guard: that would change the plugin\'s own settings store ' +
-    `(<Orca user data>/plugins-data/[local.]${exports.PLUGIN_KEY}/), which holds each project's merge rule. Agents may ` +
+    `(<Orca user data>/plugins-data/[<source>.]${exports.PLUGIN_KEY}/), which holds each project's merge rule. Agents may ` +
     'read it but not change it; the owner changes project settings in the Loomwright panel ' +
     '(docs/PROJECTS.md in loomwright-orca).';
 /** The deny reason when this tool call would change a protected file, else null. Without a

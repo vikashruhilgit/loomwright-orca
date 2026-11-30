@@ -45,8 +45,10 @@ export type ClaimContext = {
 
 export type ProjectList = {
   projects: ProjectSettings[]
-  /** Where Orca keeps them on this machine (the folder the settings guard protects). */
-  storeDir: string
+  /** Where the bot CLIs and the hook read them on this machine (src/store-path.ts; the folder the
+   *  settings guard protects), or null with `storeError` when that is ambiguous or not there yet. */
+  storeDir: string | null
+  storeError?: string
 }
 
 export type ProjectSaveResult =

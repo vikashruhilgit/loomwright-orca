@@ -58,7 +58,7 @@ import {
   type ProjectSettings,
   type RepoProbe
 } from './project'
-import type { BotList, ClaimList, ClaimRow, ProjectSaveResult } from './protocol'
+import type { BotList, ClaimList, ClaimRow, ProjectList, ProjectSaveResult } from './protocol'
 import { realRunsDeps, registerRuns, type RunsDeps } from './runs-worker'
 import { approvalsDir, fsApprovalStore, writeApproval } from './approvals-fs'
 import {
@@ -76,12 +76,11 @@ import {
 import {
   guardPaths,
   installedGuardDirs,
-  pluginsDataDir,
   settingsLineDenial,
-  settingsStoreDir,
   settingsWriteDenial,
   type GuardPaths
 } from './settings-guard'
+import { resolveStoreOnDisk, storeDirOrThrow } from './store-path'
 import { listOpenPulls } from './work'
 import { registerWork, type WorkDeps } from './work-worker'
 
@@ -654,7 +653,14 @@ export function activateWith(orca: OrcaWorkerApi, deps: WorkerDeps): () => void 
     return repo
   }
 
-  orca.panels.handle('project.list', async () => ({ projects: await readProjects(), storeDir: deps.storeDir() }))
+  orca.panels.handle('project.list', async (): Promise<ProjectList> => {
+    const projects = await readProjects()
+    try {
+      return { projects, storeDir: deps.storeDir() }
+    } catch (error) {
+      return { projects, storeDir: null, storeError: (error as Error).message }
+    }
+  })
 
   orca.panels.handle('project.get', async (input) => {
     const repo = checkRepoInput(input)
@@ -757,21 +763,20 @@ function realGuardPaths(): GuardPaths {
     home: homedir(),
     appData: process.env.APPDATA,
     guardDirs: installedGuardDirs(settings),
-    storeDir: realStoreDir()
+    // Unresolvable store: every [<source>.]loomwright-orca folder is still protected by pattern.
+    storeDir: (() => {
+      const r = resolveStoreOnDisk(process.env)
+      return r.ok ? r.dir : null
+    })()
   })
   pathsCache = { at: now, paths }
   return paths
 }
 
+/** The plugin's store folder (src/store-path.ts); throws with the resolver's message when it is
+ *  ambiguous or there is none, so a caller reports that instead of reading the wrong folder. */
 function realStoreDir(): string {
-  const dataDir = pluginsDataDir(platform(), homedir(), process.env.APPDATA)
-  let entries: string[] = []
-  try {
-    entries = readdirSync(dataDir)
-  } catch {
-    // No plugins-data yet: Orca makes it on the first write.
-  }
-  return settingsStoreDir(dataDir, entries, (dir) => existsSync(`${dir}/storage.json`))
+  return storeDirOrThrow(resolveStoreOnDisk(process.env))
 }
 
 /** The Work panel's reads: gh (REST pulls list and comments), `orca bot list`, the handoff log. */

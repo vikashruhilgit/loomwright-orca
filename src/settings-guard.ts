@@ -38,14 +38,8 @@ export function orcaDataDir(platform: string, home: string, appData?: string): s
   return pluginsDataDir(platform, home, appData).replace(/[\\/]plugins-data$/, '')
 }
 
-/** This plugin's folder among `plugins-data`'s entries: the one holding storage.json first,
- *  else any `[<source>.]loomwright-orca`, else the bare key. */
-export function settingsStoreDir(dataDir: string, entries: readonly string[], hasStorage: (dir: string) => boolean): string {
-  const sep = dataDir.includes('\\') && !dataDir.includes('/') ? '\\' : '/'
-  const ours = entries.filter((e) => e === PLUGIN_KEY || e.endsWith(`.${PLUGIN_KEY}`)).sort()
-  const pick = ours.find((e) => hasStorage(`${dataDir}${sep}${e}`)) ?? ours[0] ?? PLUGIN_KEY
-  return `${dataDir}${sep}${pick}`
-}
+// Which `[<source>.]loomwright-orca` folder is the live store is src/store-path.ts's question; this
+// guard protects every one of them.
 
 /** Orca names the folder by the plugin's key: the manifest id, prefixed by where it came from
  *  (`local.loomwright-orca` for a folder or dev load), so any `<source>.` prefix matches too. */
@@ -865,7 +859,7 @@ function commandText(input: unknown): string | null {
 
 export const SETTINGS_DENY =
   'Loomwright settings guard: that would change the plugin\'s own settings store ' +
-  `(<Orca user data>/plugins-data/[local.]${PLUGIN_KEY}/), which holds each project's merge rule. Agents may ` +
+  `(<Orca user data>/plugins-data/[<source>.]${PLUGIN_KEY}/), which holds each project's merge rule. Agents may ` +
   'read it but not change it; the owner changes project settings in the Loomwright panel ' +
   '(docs/PROJECTS.md in loomwright-orca).'
 

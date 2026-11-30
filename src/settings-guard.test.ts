@@ -8,7 +8,6 @@ import {
   installedGuardDirs,
   parseShell,
   pluginsDataDir,
-  settingsStoreDir,
   settingsWriteDenial,
   touchesSettingsStore,
   type GuardContext
@@ -23,17 +22,11 @@ const ctx = (cwd: string | null = '/w/repo', over: Partial<GuardContext> = {}): 
 const bash = (command: string, cwd: string | null = '/w/repo', over: Partial<GuardContext> = {}) =>
   settingsWriteDenial('Bash', { command }, ctx(cwd, over))
 
-test('the store folder, per platform and key', () => {
+// Which store folder is live: src/store-path.test.ts.
+test('the plugins-data folder, per platform', () => {
   assert.equal(pluginsDataDir('darwin', '/Users/me'), '/Users/me/Library/Application Support/orca/plugins-data')
   assert.equal(pluginsDataDir('linux', '/home/me'), '/home/me/.config/orca/plugins-data')
   assert.equal(pluginsDataDir('win32', 'C:\\Users\\me', 'C:\\Users\\me\\AppData\\Roaming'), 'C:\\Users\\me\\AppData\\Roaming\\orca\\plugins-data')
-  const data = '/d/plugins-data'
-  assert.equal(settingsStoreDir(data, [], () => false), '/d/plugins-data/loomwright-orca')
-  assert.equal(settingsStoreDir(data, ['other', 'local.loomwright-orca'], () => false), '/d/plugins-data/local.loomwright-orca')
-  assert.equal(
-    settingsStoreDir(data, ['catalog.loomwright-orca', 'local.loomwright-orca'], (dir) => dir.endsWith('/local.loomwright-orca')),
-    '/d/plugins-data/local.loomwright-orca'
-  )
 })
 
 test('matches the store however the path is spelled', () => {
