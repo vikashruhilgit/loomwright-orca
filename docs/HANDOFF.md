@@ -410,3 +410,20 @@ the repo's live protection read (`ci` required, no review) and passed with `--st
 - `reply-step` on `merged 11ee3df…`: `verified: true`, steps pull main (run: fast-forwarded to
   `11ee3df`), ask the owner about the worktree (none given), `orca bot item done`. A `merged` with
   another SHA: `verified: false`; a body that is not a reply: exit 2.
+
+### Receiver readiness (2026-12-01, studio-sandbox PR #48)
+
+A throwaway PR (CI `ci` green), a temp store passed with `--store` (the real store untouched), test
+holder `lwo-test-dev`:
+
+- `claim-step receiver --to pr-merge` with no mirror: exit 20, `accepting: false`. With an empty
+  list: exit 11. With `pr-merge` on: exit 0 and its `since`.
+- `take` as `lwo-test-dev`, then `handover --to pr-merge`: refused `not-accepting` with
+  `receiverExit` 20 (no mirror), then 11 (empty list), exit 20 / 11; the PR kept exactly one marker,
+  `lwo-test-dev`'s.
+- The compiled handoff-step core, run in-process with the real `gh`, the temp store's mirror and a
+  stand-in send: `refused: not-accepting`, `holder: lwo-test-dev`, no send, one `handoff` line in the
+  temp store's log with `refused: not-accepting` and the head SHA.
+- `pr-merge` switched on: `handover --to pr-merge` moved the claim (one marker, `pr-merge`). With
+  `pr-merge` switched off again, pr-merge's `handover --to lwo-test-dev` still went through (handing
+  back is never checked). Released, closed, branch deleted: no comments or labels left.

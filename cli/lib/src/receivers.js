@@ -107,17 +107,17 @@ function parseReceiversMirror(text) {
  *  | v1 | no | not accepting | 11 |
  */
 function receiverStatus(receiver, read) {
-    const where = `the owner switches it on in the Projects panel (${exports.RECEIVERS_LABEL})`;
+    const where = `the owner switches it on in the Projects panel, under "${exports.RECEIVERS_LABEL}"`;
     if (read.text === null) {
         return {
-            status: { v: 1, receiver, accepting: false, reason: `unknown: ${read.why}; treat ${receiver} as not accepting (${where})`, since: null },
+            status: { v: 1, receiver, accepting: false, reason: `unknown: ${read.why}. Treat ${receiver} as not accepting; ${where}`, since: null },
             exit: exports.RECEIVER_EXIT.unknown
         };
     }
     const mirror = parseReceiversMirror(read.text);
     if (!mirror.ok) {
         return {
-            status: { v: 1, receiver, accepting: false, reason: `unknown: ${mirror.why} (${read.file}); treat ${receiver} as not accepting`, since: null },
+            status: { v: 1, receiver, accepting: false, reason: `unknown: ${mirror.why} (${read.file}). Treat ${receiver} as not accepting`, since: null },
             exit: exports.RECEIVER_EXIT.unknown
         };
     }

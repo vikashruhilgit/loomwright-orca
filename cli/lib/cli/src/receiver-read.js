@@ -22,7 +22,7 @@ function receiversMirrorRead(storeOverride, env, fs = nodeFs) {
     }
     const file = `${dir}/${receivers_1.RECEIVERS_FILE}`;
     if (!fs.exists(file))
-        return { text: null, why: `no receivers mirror at ${file} (the plugin worker writes it on start: is this plugin version running in Orca?)` };
+        return { text: null, why: `no receivers mirror at ${file} (the plugin worker writes it on start; is this plugin version running in Orca?)` };
     try {
         return { text: fs.read(file), file };
     }

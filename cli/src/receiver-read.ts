@@ -19,7 +19,7 @@ export function receiversMirrorRead(storeOverride: string | null, env: Record<st
     dir = store.dir
   }
   const file = `${dir}/${RECEIVERS_FILE}`
-  if (!fs.exists(file)) return { text: null, why: `no receivers mirror at ${file} (the plugin worker writes it on start: is this plugin version running in Orca?)` }
+  if (!fs.exists(file)) return { text: null, why: `no receivers mirror at ${file} (the plugin worker writes it on start; is this plugin version running in Orca?)` }
   try {
     return { text: fs.read(file), file }
   } catch (error) {
