@@ -6,6 +6,7 @@ import {
   guardPaths,
   guardUpdateCommand,
   installedGuardDirs,
+  extractSubstitutions,
   parseShell,
   pluginsDataDir,
   settingsWriteDenial,
@@ -77,6 +78,16 @@ test('parseShell: redirect targets, fd duplication, heredoc bodies and substitut
   assert.equal(parseShell('echo "`date`"').substitution, true)
   assert.equal(parseShell("echo '$(date)'").substitution, false)
   assert.equal(parseShell('diff <(cat a) b').substitution, true)
+})
+
+test('extractSubstitutions: outermost $(…), backticks and <(…) out, single quotes kept, unclosed is null', () => {
+  const one = extractSubstitutions('s=$(jq -r ".a)" f); echo "`date`" <(cat b) \'$(x)\'')
+  assert.equal(one?.line, "s=${__lwsub0}; echo \"${__lwsub1}\" ${__lwsub2} '$(x)'")
+  assert.deepEqual(one?.subs.map((s) => s.inner), ['jq -r ".a)" f', 'date', 'cat b'])
+  const nested = extractSubstitutions('echo "$(a "$(b)")"')
+  assert.deepEqual(nested?.subs.map((s) => s.inner), ['a "$(b)"'])
+  assert.equal(extractSubstitutions('echo $(a'), null)
+  assert.equal(extractSubstitutions('echo `a'), null)
 })
 
 // --- The decision table ----------------------------------------------------------------------------
@@ -170,8 +181,27 @@ const REFUSED: [string, string, unknown, string | null][] = [
   ['xargs', 'Bash', { command: 'echo ~/.claude/settings.json | xargs rm' }, null],
   ['awk writing', 'Bash', { command: `awk '{print > "/Users/me/.claude/settings.json"}' /tmp/x` }, null],
   ['python in a protected cwd', 'Bash', { command: "python3 -c \"open('settings.json','w')\"" }, `${HOME}/.claude`],
-  // Substitution the guard cannot read, naming a protected path.
-  ['$(…) naming a protected path', 'Bash', { command: 'cat $(echo ~/.claude/settings.json) > /tmp/x' }, null],
+  // Substitutions: their output as a write target, a write inside one, or computed code.
+  ['$(…) as a redirect target', 'Bash', { command: 'cat /tmp/x > "$(echo ~/.claude/settings.json)"' }, null],
+  ['backticks as an mv target', 'Bash', { command: 'mv /tmp/x `echo ~/.claude/settings.json`' }, null],
+  ['$(…) folder joined to a settings name, cp target', 'Bash', { command: 'cp /tmp/x "$(dirname /tmp/a)/.claude/settings.json"' }, null],
+  ['sed -i on a $(…) target', 'Bash', { command: "sed -i '' 's/a/b/' \"$(echo ~/.claude/settings.json)\"" }, null],
+  ['a variable set from $(…), then a redirect into it', 'Bash', { command: 's=$(echo ~/.claude/settings.json); jq . /tmp/a > "$s"' }, null],
+  ['a variable set from $(…), then tee into it', 'Bash', { command: 's=$(ls ~/.claude/settings.json); jq . /tmp/a | tee "$s"' }, null],
+  ['a copy of a $(…) variable, then a redirect', 'Bash', { command: 'x=$(cat ~/.claude/settings.json); y=$x; echo {} > "$y"' }, null],
+  ['a for loop over $(…) of a settings glob, sed -i', 'Bash', { command: "for f in $(ls ~/.claude/settings*.json); do sed -i '' s/a/b/ \"$f\"; done" }, null],
+  ['a for loop over a settings glob, sed -i', 'Bash', { command: "for f in ~/.claude/settings*.json; do sed -i '' s/a/b/ \"$f\"; done" }, null],
+  ['a redirect inside $(…)', 'Bash', { command: 'x=$(echo {} > ~/.claude/settings.json)' }, null],
+  ['tee inside a quoted $(…)', 'Bash', { command: 'echo "$(jq . /tmp/a | tee ~/.claude/settings.json)"' }, null],
+  ['a write in a nested $(…)', 'Bash', { command: 'echo "$(echo "$(echo {} > ~/.claude/settings.json)")"' }, null],
+  ['a write inside backticks', 'Bash', { command: 'echo `rm -f ~/.claude/settings.json`' }, null],
+  ['inside $(…), a variable from the outer line', 'Bash', { command: 'F=~/.claude/settings.json; x=$(echo {} > $F)' }, null],
+  ['inside $(…), after a cd on the outer line', 'Bash', { command: 'cd ~/.claude && x=$(echo {} > settings.json)' }, '/w/repo'],
+  ['>(…) process substitution writing', 'Bash', { command: 'jq . /tmp/a > >(tee ~/.claude/settings.json)' }, null],
+  ['eval of $(…) naming a protected path', 'Bash', { command: 'eval "$(cat ~/.claude/settings.json)"' }, null],
+  ['bash -c of $(…) naming a protected path', 'Bash', { command: 'bash -c "$(echo \'echo {} > ~/.claude/settings.json\')"' }, null],
+  ['source <(…) naming the store', 'Bash', { command: `source <(cat "${MAC}/storage.json")` }, null],
+  ['a $(…) that does not close, naming a protected path', 'Bash', { command: 'echo $(echo ~/.claude/settings.json' }, null],
   // The guard itself.
   ['git checkout in the installed checkout', 'Bash', { command: 'git checkout main' }, CHECKOUT],
   ['git -C pull in the installed checkout', 'Bash', { command: `git -C ${CHECKOUT} pull` }, '/tmp'],
@@ -232,7 +262,19 @@ const ALLOWED: [string, string, unknown, string | null][] = [
   ['an unassigned scratch variable, settings named in an argument', 'Bash', { command: 'printf "%s" "~/.claude/settings.json is protected" > "$TMPDIR/msg.md"' }, null],
   ['cp into a variable folder, settings named on the line', 'Bash', { command: 'cp /tmp/notes.md "$BACKUP/out.md" && echo "not ~/.claude/settings.json"' }, null],
   ['an extension-only tail', 'Bash', { command: 'jq . ~/.claude/settings.json > "$OUT.json"' }, null],
-  ['a hook env file', 'Bash', { command: 'echo "X=1 # not ~/.claude/settings.json" >> "$CLAUDE_ENV_FILE"' }, null]
+  ['a hook env file', 'Bash', { command: 'echo "X=1 # not ~/.claude/settings.json" >> "$CLAUDE_ENV_FILE"' }, null],
+  // Substitutions that only read: the live false positives, and their kin.
+  ['live: a variable set from $(jq … settings.json), echoed', 'Bash', { command: 's=$(jq -r .hooks ~/.claude/settings.json); echo "$s"' }, null],
+  ['live: a loop of $(…) with no protected path', 'Bash', { command: "for i in $(seq 1 3); do x=$(gh api repos/o/r/commits/abc/check-runs -q '.x'); case \"$x\" in *) echo ok;; esac; done" }, null],
+  ['live: the same loop next to a read of settings', 'Bash', { command: "for i in $(seq 1 3); do x=$(gh api repos/o/r/commits/abc/check-runs -q '.x'); case \"$x\" in *) echo ok;; esac; done; cat ~/.claude/settings.json" }, null],
+  ['live: grep of a "$(echo settings path)"', 'Bash', { command: 'grep -c claim-guard "$(echo ~/.claude/settings.json)"' }, null],
+  ['cat $(…) into /tmp', 'Bash', { command: 'cat $(echo ~/.claude/settings.json) > /tmp/x' }, null],
+  ['backticks, read only', 'Bash', { command: 'wc -c `echo ~/.claude/settings.json`' }, null],
+  ['nested $(…), read into /tmp', 'Bash', { command: 'echo "$(echo "$(cat ~/.claude/settings.json)")" > /tmp/y' }, null],
+  ['diff of two <(…)', 'Bash', { command: 'diff <(jq -S . ~/.claude/settings.json) <(jq -S . /tmp/b)' }, null],
+  ['a for loop over $(…) of settings, reading each', 'Bash', { command: 'for f in $(ls ~/.claude/settings*.json); do jq . "$f"; done' }, null],
+  ['a $(…) variable written to /tmp', 'Bash', { command: 'h=$(jq .hooks ~/.claude/settings.json) && printf "%s" "$h" > /tmp/hooks.json' }, null],
+  ['$(…) in single quotes is text', 'Bash', { command: "echo '$(touch ~/.claude/settings.json)'" }, null]
 ]
 
 test('settings guard: every protected location and write form is refused', () => {

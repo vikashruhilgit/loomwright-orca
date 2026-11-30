@@ -170,7 +170,12 @@ test('compiled hook: settings edits are refused against a temp HOME, reads are n
       bashTool('cp /tmp/x "$HOME/.claude/settings.json"'),
       bashTool("P=~/.claude/settings.json; jq '.hooks = {}' /tmp/s > \"$P\""),
       bashTool("F=~/.claude/settings.json; sed -i.bak 's/x/y/' \"$F\""),
-      bashTool('echo {} > "$CLAUDE_CONFIG_DIR/settings.json"')
+      bashTool('echo {} > "$CLAUDE_CONFIG_DIR/settings.json"'),
+      // Substitutions: output as a write target, a write inside one, computed code.
+      bashTool('cat /tmp/x > "$(echo ~/.claude/settings.json)"'),
+      bashTool('s=$(echo ~/.claude/settings.json); jq . /tmp/a | tee "$s"'),
+      bashTool('x=$(echo {} > ~/.claude/settings.json)'),
+      bashTool('eval "$(cat ~/.claude/settings.json)"')
     ]
     for (const payload of refused) {
       const result = t.run(payload)
@@ -186,7 +191,12 @@ test('compiled hook: settings edits are refused against a temp HOME, reads are n
       // The live false positive: a protected path named only in printf's quoted text, written to
       // $S/lw-ans4.md where S is a scratch folder assigned earlier on the line.
       bashTool(`S=${scratch}; printf '%s\\n' "text that mentions ~/.claude/settings.json" > $S/lw-ans4.md; orca orchestration reply --from a --id b --body-file $S/lw-ans4.md`),
-      bashTool('printf "%s" "~/.claude/settings.json is protected" > "$TMPDIR/msg.md"')
+      bashTool('printf "%s" "~/.claude/settings.json is protected" > "$TMPDIR/msg.md"'),
+      // The live substitution false positives: read-only commands holding $(…) or backticks.
+      bashTool('s=$(jq -r .hooks ~/.claude/settings.json); echo "$s"'),
+      bashTool("for i in $(seq 1 3); do x=$(echo '.x'); case \"$x\" in *) echo ok;; esac; done; cat ~/.claude/settings.json"),
+      bashTool('grep -c model "$(echo ~/.claude/settings.json)"'),
+      bashTool('wc -c `echo ~/.claude/settings.json`')
     ]) {
       assert.equal(t.run(payload).decision, 'allow', JSON.stringify(payload))
     }
