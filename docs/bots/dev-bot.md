@@ -54,7 +54,7 @@ prefix every PR write with `LOOMWRIGHT_CLAIM_HOLDER=<bot>`.
 
 | Command | Writes | Exit |
 | --- | --- | --- |
-| `handoff-step.js` | the claim markers (hand over; hand back on failure), the `orca orchestration send`, and one line in the plugin's handoff log ([WORK.md](../WORK.md)) | 0 handed off, 1 refused (the PR is still claimed; `holder` says by whom), 2 bad arguments / GitHub read failed |
+| `handoff-step.js` | the claim markers (hand over; hand back on failure), the `orca orchestration send`, and one line in the plugin's handoff log ([WORK.md](../WORK.md)) | 0 handed off, 1 refused (the PR is still claimed; `holder` says by whom; `not-accepting`: pr-merge is not switched on, the claim never moved), 2 bad arguments / GitHub read failed |
 | `reply-step.js` | nothing on GitHub: it reads the PR and the claim, prints the steps; one line in the plugin's handoff log ([WORK.md](../WORK.md)) | 0 verified, 1 GitHub disagrees (do not close out), 2 not a reply / read failed |
 
 ## Limits, stated plainly

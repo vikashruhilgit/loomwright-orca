@@ -12,6 +12,7 @@ import { handoffStep, isWorkerRefusal, MAX_ROUND, notReady, orcaSender, parseHan
 import { parsePrView } from '../../src/merge'
 import { formatLogEntry, parseLog, type LogEntry } from '../../src/handoff-log'
 import { fileLogWriter, logTargetOf, storeLogFile } from './log-writer'
+import { formatReceiversMirror, type MirrorRead } from '../../src/receivers'
 
 const REPO = 'acme/widgets'
 const SHA = 'a'.repeat(40)
@@ -61,7 +62,9 @@ function watched(gh: FakeGitHub): GitHubClient & { holders: (string | null)[] } 
   }
 }
 
-function setup(over: { view?: Record<string, unknown>; headAfter?: string; send?: (r: SendRequest) => Promise<SendOutcome> } = {}) {
+const ACCEPTING = (): MirrorRead => ({ text: formatReceiversMirror([{ bot: 'pr-merge', since: '2026-11-28T11:00:00.000Z' }], 0), file: '/s/handoff-receivers.json' })
+
+function setup(over: { view?: Record<string, unknown>; headAfter?: string; send?: (r: SendRequest) => Promise<SendOutcome>; receivers?: (() => MirrorRead) | null } = {}) {
   const gh = fakeGitHub()
   const github = watched(gh)
   const sent: SendRequest[] = []
@@ -77,7 +80,8 @@ function setup(over: { view?: Record<string, unknown>; headAfter?: string; send?
     sent.push(r)
     return over.send ? over.send(r) : { ok: true, detail: 'sent to bot:pr-merge' }
   }
-  const deps = { run, github, send, now: () => gh.clock.now }
+  const receivers = over.receivers === null ? undefined : (over.receivers ?? ACCEPTING)
+  const deps = { run, github, send, now: () => gh.clock.now, ...(receivers ? { receivers } : {}) }
   const claim = (holder: string) => gh.seed(REPO, 7, claimCommentBody({ holder, kind: 'orca-bot', leaseUntil: isoSeconds(gh.clock.now + 30 * 60_000) }))
   const args = (a: Partial<HandoffArgs> = {}): HandoffArgs => ({
     repo: REPO, pr: 7, project: 'widgets', devBot: 'widgets-dev', round: 1, to: 'pr-merge', leaseMinutes: 60, allowNoChecks: false, ...a
@@ -403,4 +407,42 @@ test('logTargetOf: makes only a not-yet-created installed store; ambiguous or no
   assert.deepEqual(out, { written: true, file: `${D}/handoff-log.jsonl` })
   assert.deepEqual(made, [D])
   assert.deepEqual(writes, [`${D}/handoff-log.jsonl`])
+})
+
+// --- Receiver readiness (docs/HANDOFF.md, "Receiver readiness"; loomwright#1065) ----------------
+
+test('pr-merge not accepting, or unknown: refused not-accepting before any claim write; the dev bot keeps the claim; nothing sent; logged', async () => {
+  const cases: [string, (() => MirrorRead) | null][] = [
+    ['empty list', () => ({ text: formatReceiversMirror([], 0), file: '/s/handoff-receivers.json' })],
+    ['no mirror', () => ({ text: null, why: 'no receivers mirror at /s/handoff-receivers.json' })],
+    ['no reader', null]
+  ]
+  for (const [name, receivers] of cases) {
+    const entries: LogEntry[] = []
+    const log = (e: LogEntry) => {
+      entries.push(e)
+      return { written: true as const, file: '/store/handoff-log.jsonl' }
+    }
+    const { gh, github, sent, deps, claim, args, markers } = setup({ receivers })
+    claim('widgets-dev')
+    const writesBefore = gh.calls.filter((c) => !c.startsWith('list')).length
+    const result = await handoffStep(args(), { ...deps, log })
+    assert.equal(result.ok, false, name)
+    assert.equal(result.refused, 'not-accepting', name)
+    assert.equal(result.holder, 'widgets-dev', name)
+    assert.equal(result.receiver?.accepting, false, name)
+    assert.match(result.reason, /widgets-dev keeps the claim/, name)
+    assert.equal(sent.length, 0, name)
+    assert.deepEqual(markers(), ['widgets-dev'], name)
+    assert.deepEqual(github.holders, [], `${name}: no claim write`)
+    assert.equal(gh.calls.filter((c) => !c.startsWith('list')).length, writesBefore, name)
+    assert.deepEqual(entries.map((e) => e.event === 'handoff' && [e.ok, e.refused, e.to, e.head]), [[false, 'not-accepting', 'pr-merge', SHA]], name)
+    assert.equal(parseLog(`${formatLogEntry(entries[0])}\n`).entries.length, 1, name)
+  }
+})
+
+test('a not-ready PR is still refused not-ready first (the more useful reason), whatever the receiver says', async () => {
+  const { deps, claim, args } = setup({ view: { isDraft: true }, receivers: () => ({ text: null, why: 'x' }) })
+  claim('widgets-dev')
+  assert.equal((await handoffStep(args(), deps)).refused, 'not-ready')
 })

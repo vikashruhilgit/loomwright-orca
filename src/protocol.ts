@@ -3,6 +3,7 @@
 import type { CheckResult, ClaimKind, ReleaseResult, RenewResult, TakeResult } from './claim'
 import type { PushApproval } from './policy'
 import type { BotRow, NextStep, ProjectDraft, ProjectSettings, RepoProbe } from './project'
+import type { Receiver } from './receivers'
 
 export type ClaimTarget = {
   /** `owner/repo`. */
@@ -65,6 +66,17 @@ export type BotList = {
   error?: string
 }
 
+/** The bots that accept PR handoffs (src/receivers.ts), and whether the CLIs can see the list. */
+export type ReceiverList = {
+  receivers: Receiver[]
+  /** The mirror the CLIs read (`<store>/handoff-receivers.json`), or null with `mirrorError`
+   *  when it could not be written: the CLIs then answer "unknown" and refuse every handover. */
+  mirror: string | null
+  mirrorError?: string
+  /** Stored entries that were dropped as invalid. */
+  problems: string[]
+}
+
 declare module 'orca' {
   interface PluginRequests {
     /** Takes the claim, or refuses naming the live holder; taking your own claim renews it. */
@@ -102,11 +114,18 @@ declare module 'orca' {
     }
     /** `orca bot list`, with which repos each bot serves. */
     'project.bots': { output: BotList }
+    /** The bots the owner has switched on to accept PR handoffs. */
+    'receivers.list': { output: ReceiverList }
+    /** The owner switches one receiver on (keeping its `since` when it is already on) or off;
+     *  the mirror is rewritten at once. */
+    'receivers.set': { input: { bot: string; accepting: boolean }; output: ReceiverList }
   }
   interface PluginPanelEvents {
     /** Posted after a take, renew or release through this worker, and after a background refresh. */
     'claim.changed': { repo: string }
     /** Posted after a project is saved or removed. */
     'project.changed': { repo: string }
+    /** Posted after the receivers list changed. */
+    'receivers.changed': Record<string, never>
   }
 }

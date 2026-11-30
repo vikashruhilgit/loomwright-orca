@@ -14,6 +14,7 @@ and what it answers. The pieces:
 
 ```sh
 node <checkout>/cli/lib/cli/src/claim-step.js <check|take|renew|release|handover|unpark> --repo o/r --pr N [--to <holder>] [--lease-minutes M] [--store <file>]
+node <checkout>/cli/lib/cli/src/claim-step.js receiver --to <bot> [--store <file>]
 node <checkout>/cli/lib/cli/src/merge-step.js --repo o/r --pr N [--expect-sha <sha>] [--fix-rounds N] [--apply] [--store <file>]
 node <checkout>/cli/lib/cli/src/handoff-step.js --repo o/r --pr N --project P --dev-bot BOT [--round R]
 node <checkout>/cli/lib/cli/src/reply-step.js --body-file <file|-> --repo o/r --pr N --dev-bot BOT [--round R] [--item N] [--worktree SEL] [--checkout PATH]
@@ -72,8 +73,10 @@ steps are spelled out so another tool (Loomwright, §5) can follow the same cont
 3. **Stop writing to the PR.** From step 1 on, the claim guard refuses the dev bot's pushes and
    PR writes there.
 
-If step 1 is refused, the dev bot does not send the handoff: `not-held` (its lease ran out: take
-the claim again first), `held` (someone else has it: tell the owner), `lost-race` (retry once).
+If step 1 is refused, the dev bot does not send the handoff: `not-accepting` (pr-merge is not
+switched on: keep the claim, tell the owner; [Receiver readiness](#receiver-readiness)), `not-held`
+(its lease ran out: take the claim again first), `held` (someone else has it: tell the owner),
+`lost-race` (retry once).
 
 ### handoff-step: the three steps, and the way back
 
@@ -85,6 +88,10 @@ LOOMWRIGHT_CLAIM_HOLDER=<dev-bot> node …/handoff-step.js --repo o/r --pr N --p
    the PR reports passed (none still running). A PR with no checks at all is refused unless
    `--allow-no-checks`. Refused here, nothing is written (`refused: not-ready`). pr-merge still
    decides everything else (reviews, protection, the owner's rule).
+   **Then the receiver** ([Receiver readiness](#receiver-readiness)): `--to` must be switched on.
+   Not accepting, or unknown: `refused: not-accepting`, before any claim write, so the dev bot
+   keeps the claim and nothing is sent; the result carries `receiver` (the answer below) and a
+   reason telling the dev bot to tell the owner. Logged like any other refusal.
 2. **Hand over** with `handoverClaim` (`refused: claim` with the holder when the dev bot does not
    hold it; `already handed over` when pr-merge does).
 3. **Re-read the head**: still the SHA judged ready, else hand back (`refused: head-moved`).
@@ -105,11 +112,12 @@ between hand-over and send leaves pr-merge's marker with nothing sent; it expire
 If Orca reports a failure for a send that was in fact delivered, pr-merge finds the dev bot holding
 the claim and answers `fix-needed hand the claim over before the handoff`.
 
-Every attempt that gets past step 1 is appended to the plugin's handoff log (round, outcome, head;
+Every attempt that gets past the readiness check (a `not-accepting` refusal included) is appended to the plugin's handoff log (round, outcome, head;
 [WORK.md](WORK.md)), which the **Work** panel reads; the result's `log` says whether it was written.
 
 `--round` above `3` (`MAX_FIX_ROUNDS + 1`) is refused: pr-merge has sent its last fix round, the
-owner decides. Exit codes: 0 handed off, 1 refused, 2 bad arguments or a failed GitHub read.
+owner decides. Exit codes: 0 handed off, 1 refused (`not-accepting` included: read `refused`), 2 bad
+arguments or a failed GitHub read.
 `LOOMWRIGHT_ORCA_BIN` replaces the `orca` binary for the send (tests).
 
 ### Why this order: no gap, never two holders
@@ -129,6 +137,80 @@ refuse `lost-race`. Taking as `pr-merge` and then releasing as the dev bot would
 take is refused while the dev bot holds the PR, and releasing first opens a gap.
 
 `pr-merge` never acts on the message alone: it checks the claim names it before every step.
+
+## Receiver readiness
+
+Why ([loomwright#1065](https://github.com/vikashruhilgit/loomwright/issues/1065)): on
+loomwright#1061 and #1063, Loomwright parked by handing its claim to `pr-merge` while `pr-merge`
+was read-only (its owner had not lifted its gate). The claims sat with `pr-merge`, nobody acted on
+them, Loomwright's drain had stood down, and the owner released them by hand. So a handover to a
+receiver now asks first whether it is taking work, and fails closed.
+
+**The setting.** *Bots that accept PR handoffs*, in the **Projects** panel: one switch per bot
+(`pr-merge` is always shown), plus a field to switch on another bot by name. Default: empty, so
+every handover to `pr-merge` is refused until the owner switches it on. Only the owner changes it:
+the panel's requests are not agent tool calls, and the file the bots read sits in the plugin store,
+which the settings guard protects ([GUARD.md](GUARD.md)). It is kept in the plugin's own storage
+(key `handoff:acceptingReceivers`, `{ receivers: [{ bot, since }] }`), not in Orca → Settings,
+because a manifest setting cannot hold a list (`orca plugin validate`: type must be string, number,
+integer or boolean). `since` is when the owner switched that bot on; switching it on again keeps it.
+
+**The mirror.** The plugin worker writes `<store>/handoff-receivers.json` on start and on every
+change, atomically, the same way as `usage-budget-settings.json` ([BUDGET.md](BUDGET.md#settings)):
+
+```json
+{ "v": 1, "writtenAt": "2026-12-01T10:00:00.000Z", "receivers": [{ "bot": "pr-merge", "since": "2026-12-01T10:00:00.000Z" }] }
+```
+
+Readers re-validate it: an entry without a valid bot name and an ISO `since` does not count.
+`<store>` is the folder `src/store-path.ts` resolves ([PROJECTS.md](PROJECTS.md#which-folder)),
+or the folder of `--store <storage.json>` (tests). Under `orca plugin check` nothing is written.
+
+**The question** (read-only: it reads that one file, starts no process, writes nothing):
+
+```sh
+node …/claim-step.js receiver --to pr-merge [--store <storage.json>]
+```
+
+```json
+{ "v": 1, "receiver": "pr-merge", "accepting": true, "reason": "pr-merge accepts PR handoffs (switched on by the owner)", "since": "2026-12-01T10:00:00.000Z" }
+```
+
+| Mirror | `--to` in it | `accepting` | `since` | Exit |
+| --- | --- | --- | --- | --- |
+| v1 | yes | `true` | when switched on | **0** |
+| v1 | no (the default empty list included) | `false` | `null` | **11** |
+| no store, no file, not JSON, not v1 | — | `false` | `null` | **20** (unknown) |
+| — (`--to` missing or not a bot name, any other flag) | | nothing printed | | **2** |
+
+Names match exactly (case included). `src/receivers.ts` `receiverStatus` is the table;
+`src/receivers.test.ts` tests every row.
+
+**The handover check.** `claim-step.js handover --to pr-merge` asks the same question **before any
+GitHub call**. Not accepting: it refuses and the caller keeps its claim:
+
+```json
+{ "ok": false, "reason": "not-accepting", "receiver": { "v": 1, "receiver": "pr-merge", "accepting": false, "reason": "…", "since": null }, "receiverExit": 11, "holder": "<caller>" }
+```
+
+exit **11**; with an unknown mirror the same refusal with `receiverExit: 20`, exit **20** (fail closed:
+a claim stranded with a receiver that is not taking work is worse than the fallback below). Only a
+handover to `pr-merge` is checked: handing a claim back to a dev bot (pr-merge's `fix`,
+handoff-step's give-back) never is. handoff-step asks for its `--to` before step 2 (§1).
+
+**The fallback for callers** (Loomwright's park, §5, or any tool handing a PR to pr-merge): on exit
+11 or 20 from `handover` (or ask `receiver` first):
+
+1. `claim-step.js release` its own claim;
+2. add `loomwright:parked` (after the release, so a reader that sees the label finds the PR free);
+3. send the v1 handoff body (§1) as **`--type status`** to the stand-in: whoever covers merges while
+   pr-merge is off (for a dispatched drain, the bot that started it), so the PR is not forgotten.
+
+When the owner later switches pr-merge on, parked PRs are picked up on pr-merge's existing fallback
+path (free with the label: `claim-step.js take`, which removes the label; §2).
+
+**pr-merge does not change.** Its SOUL ([bots/pr-merge.md](bots/pr-merge.md)) and skill are the
+same: the check runs on the sender's side, before a claim moves.
 
 ## 2. What pr-merge does
 
@@ -264,9 +346,10 @@ instead of merging (agreed with lw-dev, 2026-11-28; the Loomwright side is desig
    dispatched worker, so Orca refuses `--type handoff` from it, §1), with `dev-bot:` the project's
    dev bot if Loomwright knows it, else `dev-bot: none`, plus `holder:` and `reason:` lines.
 
-**Fallback**, when the handover or the send cannot be done (no pr-merge bot, Orca not reachable):
+**Fallback**, when the handover or the send cannot be done (no pr-merge bot, Orca not reachable,
+or `handover` refused `not-accepting`, exit 11 or 20: [Receiver readiness](#receiver-readiness)):
 release its claim, then add `loomwright:parked` (release first, so a reader that sees the label
-finds the PR free).
+finds the PR free), then send the handoff body as `--type status` to the stand-in.
 
 pr-merge removes the label once it holds the claim: `claim-step.js unpark` after a handover (it
 refuses unless the caller is the live holder), or `claim-step.js take` on the fallback path (a
@@ -327,3 +410,20 @@ the repo's live protection read (`ci` required, no review) and passed with `--st
 - `reply-step` on `merged 11ee3df…`: `verified: true`, steps pull main (run: fast-forwarded to
   `11ee3df`), ask the owner about the worktree (none given), `orca bot item done`. A `merged` with
   another SHA: `verified: false`; a body that is not a reply: exit 2.
+
+### Receiver readiness (2026-12-01, studio-sandbox PR #48)
+
+A throwaway PR (CI `ci` green), a temp store passed with `--store` (the real store untouched), test
+holder `lwo-test-dev`:
+
+- `claim-step receiver --to pr-merge` with no mirror: exit 20, `accepting: false`. With an empty
+  list: exit 11. With `pr-merge` on: exit 0 and its `since`.
+- `take` as `lwo-test-dev`, then `handover --to pr-merge`: refused `not-accepting` with
+  `receiverExit` 20 (no mirror), then 11 (empty list), exit 20 / 11; the PR kept exactly one marker,
+  `lwo-test-dev`'s.
+- The compiled handoff-step core, run in-process with the real `gh`, the temp store's mirror and a
+  stand-in send: `refused: not-accepting`, `holder: lwo-test-dev`, no send, one `handoff` line in the
+  temp store's log with `refused: not-accepting` and the head SHA.
+- `pr-merge` switched on: `handover --to pr-merge` moved the claim (one marker, `pr-merge`). With
+  `pr-merge` switched off again, pr-merge's `handover --to lwo-test-dev` still went through (handing
+  back is never checked). Released, closed, branch deleted: no comments or labels left.

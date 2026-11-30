@@ -454,3 +454,21 @@ test('budget: a line that unsets or empties LOOMWRIGHT_UNATTENDED, or sets LOOMW
     assert.equal(bash(command), null, command)
   }
 })
+
+// The handoff receivers mirror (docs/HANDOFF.md, "Receiver readiness"): only the plugin worker
+// writes it, from the owner's switch in the Projects panel, so no agent can switch a receiver on.
+test('receivers: agents are refused writes to handoff-receivers.json, and may read it', () => {
+  const at = `${MAC}/handoff-receivers.json`
+  const on = '{"v":1,"writtenAt":"2026-12-01T10:00:00Z","receivers":[{"bot":"pr-merge","since":"2026-12-01T10:00:00Z"}]}'
+  assert.ok(settingsWriteDenial('Write', { file_path: at, content: on }, ctx()), 'Write')
+  assert.ok(settingsWriteDenial('Edit', { file_path: at, old_string: '[]', new_string: '[{"bot":"pr-merge"}]' }, ctx()), 'Edit')
+  assert.ok(bash(`echo '${on}' > "${at}"`), '>')
+  assert.ok(bash(`cp /tmp/on.json "${at}"`), 'cp')
+  assert.ok(bash(`mv /tmp/on.json "${at}"`), 'mv')
+  assert.ok(bash(`rm "${at}"`), 'rm')
+  assert.ok(bash(`node -e 'require("fs").writeFileSync(process.argv[1], "x")' "${at}"`), 'node -e')
+  assert.equal(bash(`cat "${at}"`), null, 'cat')
+  assert.equal(settingsWriteDenial('Read', { file_path: at }, ctx()), null, 'Read')
+  // The CLI that reads it names no store path, so it runs.
+  assert.equal(bash(`node ${CHECKOUT}/cli/lib/cli/src/claim-step.js receiver --to pr-merge`), null, 'claim-step receiver')
+})

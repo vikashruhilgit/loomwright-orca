@@ -24,6 +24,22 @@ One entry per repo, key `project:<owner>/<repo>` (lower-cased), in Orca's storag
 | `protection` | What was read from GitHub at save (below). | |
 | `savedAt` | When it was saved. | |
 
+## Bots that accept PR handoffs (global)
+
+One setting for the whole plugin, not per project: which bots accept PR handoffs. The **Projects**
+panel shows a switch per bot (*`pr-merge` accepts PR handoffs*, always listed) and a field to
+switch on another bot by name. Default: none, so every handover to `pr-merge` is refused and the
+sender keeps its claim until the owner switches pr-merge on (once its owner has lifted its gate).
+
+| Where | What |
+| --- | --- |
+| plugin storage, key `handoff:acceptingReceivers` | `{ receivers: [{ bot, since }] }`; `since` is when it was switched on |
+| `<store>/handoff-receivers.json` | the mirror the CLIs read, written by the worker on start and on every change |
+
+Only the owner switches a receiver on: agents are refused writes to the store folder (the guard
+below), and Orca → Settings cannot hold a list, so the panel is the one place to change it. The
+contract, exit codes and the fallback for callers: [HANDOFF.md](HANDOFF.md#receiver-readiness).
+
 ## Where it is on disk
 
 `cli/lib/cli/src/merge-step.js` reads the settings from the `storage.json` described here, read-only
@@ -151,7 +167,8 @@ no review (`auto-when-green` allowed).
 ## Requests
 
 `project.list`, `project.get {repo}`, `project.probe {repo, baseBranch?}`, `project.save <draft>`,
-`project.remove {repo}`, `project.approvePush {repo, branch?, minutes?}` ([GUARD.md](GUARD.md#ask-before-push-the-approval-token)), `project.bots` (typed in `src/protocol.ts`). Malformed input is
+`project.remove {repo}`, `project.approvePush {repo, branch?, minutes?}` ([GUARD.md](GUARD.md#ask-before-push-the-approval-token)), `project.bots`,
+`receivers.list`, `receivers.set {bot, accepting}` (typed in `src/protocol.ts`). Malformed input is
 `invalid_params`; an unknown repo, a missing base branch or a forbidden merge method is
 `{ ok: false, reason }` from `project.save`.
 

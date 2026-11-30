@@ -2,7 +2,7 @@
 // adopt the serving bot, save, the next steps as text to send, and the typed bot name when bots are unreadable.
 import { assert, mockHost, mount, test } from 'orca/testing'
 import { parseProtection, settle, type ProjectDraft, type ProjectSettings, type RepoProbe } from './project'
-import type { BotList, ProjectSaveResult } from './protocol'
+import type { BotList, ProjectSaveResult, ReceiverList } from './protocol'
 import * as panel from './projects-panel'
 
 const LW = 'vikashruhilgit/loomwright'
@@ -34,8 +34,17 @@ function lwProbe(): RepoProbe {
 function host(bots: BotList | (() => BotList)) {
   let stored: ProjectSettings[] = []
   const saves: ProjectDraft[] = []
+  let receivers: ReceiverList = { receivers: [], mirror: '/data/plugins-data/local.loomwright-orca/handoff-receivers.json', problems: [] }
+  const switched: { bot: string; accepting: boolean }[] = []
   const h = mockHost({
     requests: {
+      'receivers.list': () => receivers,
+      'receivers.set': (input: { bot: string; accepting: boolean }) => {
+        switched.push(input)
+        const rest = receivers.receivers.filter((r) => r.bot !== input.bot)
+        receivers = { ...receivers, receivers: input.accepting ? [...rest, { bot: input.bot, since: '2026-12-01T10:00:00.000Z' }] : rest }
+        return receivers
+      },
       'claim.context': { repo: LW, branch: 'main', holder: 'orca-bot@test', guard: { repos: [], claims: 0, refreshedAt: null } },
       'project.list': () => ({ projects: stored, storeDir: '/data/plugins-data/local.loomwright-orca' }),
       'project.bots': typeof bots === 'function' ? bots : () => bots,
@@ -54,7 +63,7 @@ function host(bots: BotList | (() => BotList)) {
       }
     }
   })
-  return { h, saves }
+  return { h, saves, switched }
 }
 
 test('set up a protected repo: shows what was read, forces ask, adopts the serving bot, saves', async () => {
@@ -115,4 +124,36 @@ test('an unreadable bot list says so and takes a typed dev bot name', async () =
   assert.equal(saves.at(-1)?.devBot, 'typed-dev')
   assert.deepEqual(view.errors, [])
   await view.unmount()
+})
+
+test('Bots that accept PR handoffs: pr-merge shown off by default; the owner switches it on and off, and adds another bot', async () => {
+  const { h, switched } = host(BOTS)
+  const view = await mount(panel, { host: h })
+  assert.ok(view.find({ type: 'Card', label: 'Bots that accept PR handoffs' }))
+  assert.equal(view.valueOf({ label: 'pr-merge accepts PR handoffs' }), false)
+  assert.ok(view.find({ text: 'Off: handovers to it are refused' }))
+  await view.toggle({ label: 'pr-merge accepts PR handoffs' })
+  assert.deepEqual(switched, [{ bot: 'pr-merge', accepting: true }])
+  assert.equal(view.valueOf({ label: 'pr-merge accepts PR handoffs' }), true)
+  assert.ok(view.find({ text: 'On since 2026-12-01T10:00:00.000Z' }))
+  await view.toggle({ label: 'pr-merge accepts PR handoffs' })
+  assert.deepEqual(switched[1], { bot: 'pr-merge', accepting: false })
+  assert.equal(view.valueOf({ label: 'pr-merge accepts PR handoffs' }), false)
+  await view.type({ label: 'Another bot that accepts PR handoffs' }, 'merge-two')
+  await view.press({ text: 'Switch on' })
+  assert.deepEqual(switched[2], { bot: 'merge-two', accepting: true })
+  assert.equal(view.valueOf({ label: 'merge-two accepts PR handoffs' }), true)
+})
+
+test('Bots that accept PR handoffs: a list the bots cannot see is shown as a warning', async () => {
+  const h = mockHost({
+    requests: {
+      'claim.context': { repo: LW, branch: 'main', holder: 'orca-bot@test', guard: { repos: [], claims: 0, refreshedAt: null } },
+      'project.list': () => ({ projects: [], storeDir: null, storeError: 'no store' }),
+      'project.bots': () => BOTS,
+      'receivers.list': (): ReceiverList => ({ receivers: [], mirror: null, mirrorError: 'two installs', problems: [] })
+    }
+  })
+  const view = await mount(panel, { host: h })
+  assert.ok(view.find({ text: /The bots cannot see this list \(two installs\), so every handover is refused/ }))
 })

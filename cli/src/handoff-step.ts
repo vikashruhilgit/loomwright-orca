@@ -2,7 +2,9 @@
 //    [--to pr-merge] [--lease-minutes 60] [--allow-no-checks]`
 // The dev bot's side of the handoff (docs/HANDOFF.md §1, handoff-step-core.ts): checks the PR is
 // ready, hands the claim to pr-merge, sends the handoff, and hands the claim back if the send
-// fails. Prints JSON. Exit 0 when handed off; 1 when refused (nothing sent; the result's `holder`
+// fails. A merge bot that does not accept PR handoffs (src/receivers.ts) is refused
+// `not-accepting` before any claim write: the dev bot keeps the claim. Prints JSON.
+// Exit 0 when handed off; 1 when refused (nothing sent; the result's `holder`
 // says who holds the PR); 2 on bad arguments or a GitHub read that failed.
 //
 // LOOMWRIGHT_ORCA_BIN replaces the `orca` binary used for the send (tests); LOOMWRIGHT_CLAIM_GH
@@ -13,6 +15,7 @@ import { orcaCli } from '../../src/orca-cli'
 import { tmpdir } from 'node:os'
 import { handoffStep, orcaSender, parseHandoffArgs } from './handoff-step-core'
 import { fileLogWriter, storeLogFile } from './log-writer'
+import { receiversMirrorRead } from './receiver-read'
 
 declare const process: {
   argv: string[]
@@ -39,7 +42,8 @@ async function main(): Promise<void> {
       github: ghClient(run),
       send: orcaSender(orcaCli(process.env.LOOMWRIGHT_ORCA_BIN || undefined)),
       now: () => Date.now(),
-      log: fileLogWriter(storeLogFile())
+      log: fileLogWriter(storeLogFile()),
+      receivers: () => receiversMirrorRead(null, process.env)
     })
     process.stdout.write(`${JSON.stringify(result, null, 2)}\n`)
     if (!result.ok) process.exitCode = 1
