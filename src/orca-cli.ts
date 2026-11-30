@@ -5,6 +5,7 @@
 // candidates (handoff-step's LOOMWRIGHT_ORCA_BIN, for tests).
 import { execFile } from 'node:child_process'
 import { parseBotList, type BotRow } from './project'
+import { hostChildEnv } from './child-env'
 
 const CANDIDATES = ['orca', '/Applications/Orca.app/Contents/Resources/bin/orca', '/usr/local/bin/orca', '/usr/bin/orca']
 
@@ -15,7 +16,7 @@ export function orcaCli(configured?: string): OrcaCli {
   let resolved: string | null = null
   const runWith = (bin: string, args: string[]) =>
     new Promise<string>((resolve, reject) => {
-      execFile(bin, args, { timeout: 20_000, maxBuffer: 4 * 1024 * 1024 }, (error, stdout, stderr) => {
+      execFile(bin, args, { timeout: 20_000, maxBuffer: 4 * 1024 * 1024, env: hostChildEnv() }, (error, stdout, stderr) => {
         if (error) {
           const wrapped = new Error(`orca ${args.slice(0, 2).join(' ')} failed: ${String(stderr || error.message).trim()}`) as Error & {
             enoent?: boolean

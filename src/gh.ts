@@ -3,6 +3,7 @@
 // in the keychain or ~/.config/gh, which `gh` reads with HOME alone.
 import { execFile } from 'node:child_process'
 import type { GitHubClient, IssueComment } from './claim'
+import { hostChildEnv } from './child-env'
 
 export type GhRunner = (args: string[], options?: { cwd?: string }) => Promise<string>
 
@@ -17,7 +18,7 @@ export function ghRunner(configured?: string): GhRunner {
       execFile(
         bin,
         args,
-        { cwd, timeout: 30_000, maxBuffer: 16 * 1024 * 1024 },
+        { cwd, timeout: 30_000, maxBuffer: 16 * 1024 * 1024, env: hostChildEnv() },
         (error, stdout, stderr) => {
           if (error) {
             const code = (error as { code?: unknown }).code
@@ -190,7 +191,7 @@ export function parseGitHubRemote(url: string): string | null {
 export function gitRunner(): GhRunner {
   return (args, options) =>
     new Promise((resolve, reject) => {
-      execFile('git', args, { cwd: options?.cwd, timeout: 10_000 }, (error, stdout) =>
+      execFile('git', args, { cwd: options?.cwd, timeout: 10_000, env: hostChildEnv() }, (error, stdout) =>
         error ? reject(error) : resolve(String(stdout))
       )
     })

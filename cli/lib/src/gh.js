@@ -15,13 +15,14 @@ exports.branchRules = branchRules;
 // inherit GITHUB_TOKEN-style variables, so this relies on `gh auth login` having stored a login
 // in the keychain or ~/.config/gh, which `gh` reads with HOME alone.
 const node_child_process_1 = require("node:child_process");
+const child_env_1 = require("./child-env");
 /** Orca's launch PATH can miss Homebrew's bin on macOS, so try the usual places after `gh`. */
 const FALLBACK_GH = ['/opt/homebrew/bin/gh', '/usr/local/bin/gh', '/usr/bin/gh'];
 function ghRunner(configured) {
     const candidates = configured ? [configured] : ['gh', ...FALLBACK_GH];
     let resolved = null;
     const runWith = (bin, args, cwd) => new Promise((resolve, reject) => {
-        (0, node_child_process_1.execFile)(bin, args, { cwd, timeout: 30_000, maxBuffer: 16 * 1024 * 1024 }, (error, stdout, stderr) => {
+        (0, node_child_process_1.execFile)(bin, args, { cwd, timeout: 30_000, maxBuffer: 16 * 1024 * 1024, env: (0, child_env_1.hostChildEnv)() }, (error, stdout, stderr) => {
             if (error) {
                 const code = error.code;
                 const wrapped = new Error(`gh ${args.slice(0, 3).join(' ')} failed: ${String(stderr || error.message).trim()}`);
@@ -177,7 +178,7 @@ function parseGitHubRemote(url) {
 }
 function gitRunner() {
     return (args, options) => new Promise((resolve, reject) => {
-        (0, node_child_process_1.execFile)('git', args, { cwd: options?.cwd, timeout: 10_000 }, (error, stdout) => error ? reject(error) : resolve(String(stdout)));
+        (0, node_child_process_1.execFile)('git', args, { cwd: options?.cwd, timeout: 10_000, env: (0, child_env_1.hostChildEnv)() }, (error, stdout) => error ? reject(error) : resolve(String(stdout)));
     });
 }
 /** The repo, or null when GitHub says it does not exist (or this login cannot see it). */

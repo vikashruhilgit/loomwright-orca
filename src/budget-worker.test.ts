@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { BUDGET_SETTINGS_FILE, BUDGET_STATE_FILE, parseBudgetState, parseSettingsMirror } from './budget'
+import { AUTH_HINT } from './budget-probe'
 import { harnessBudgetDeps, isPluginHarness, LOCK_FILE, LOCK_STALE_MS, nodeBudgetFs, PROBE_ARGS, probeEnv, probeFailureText, probeOnce, registerBudget, type BudgetDeps } from './budget-worker'
 
 declare const process: { cwd(): string }
@@ -131,11 +132,16 @@ test('S2: a lock left by a probe that died is taken over once it is older than t
 
 test('S2: the probe is the minimal call, attended and exempt from the budget gate', () => {
   assert.deepEqual([...PROBE_ARGS], ['-p', 'Reply with the single word: ok', '--model', 'haiku', '--output-format', 'stream-json', '--verbose', '--max-turns', '1', '--no-session-persistence'])
-  const env = probeEnv({ HOME: '/h', LOOMWRIGHT_UNATTENDED: 'bot', PATH: '/x' }, ['/x', '/opt/homebrew/bin'])
+  const env = probeEnv({ HOME: '/h', LOOMWRIGHT_UNATTENDED: 'bot', PATH: '/x', ELECTRON_RUN_AS_NODE: '1', NODE_CHANNEL_FD: '3' }, ['/x', '/opt/homebrew/bin'], 'me')
   assert.equal(env.LOOMWRIGHT_UNATTENDED, undefined)
   assert.equal(env.LOOMWRIGHT_BUDGET, 'off')
   assert.equal(env.PATH, '/x:/opt/homebrew/bin')
   assert.equal(env.HOME, '/h')
+  // Orca's plugin host has no USER: without it `claude -p` says "Not logged in" (src/child-env.ts).
+  assert.deepEqual([env.USER, env.LOGNAME], ['me', 'me'])
+  assert.equal('ELECTRON_RUN_AS_NODE' in env, false)
+  assert.equal('NODE_CHANNEL_FD' in env, false)
+  assert.equal(probeEnv({ USER: 'alice' }, [], 'me').USER, 'alice')
 })
 
 test('S2: only the worker\'s timer runs the probe: nothing else in src/, cli/ or the hook calls it', () => {
@@ -472,7 +478,12 @@ test('orca plugin check mounts the real activate(): under it the budget writes n
 test('S2: a failed probe call says why: exit code or signal, the result line, else the stderr or stdout tail', () => {
   const failed = Object.assign(new Error('Command failed: claude -p …'), { code: 1 })
   const result = '{"type":"system","subtype":"init"}\n{"type":"result","subtype":"success","is_error":true,"result":"Not logged in · Please run /login"}\n'
-  assert.equal(probeFailureText(failed, result, ''), 'claude exit 1; result success (error): Not logged in · Please run /login')
+  assert.equal(probeFailureText(failed, result, ''), `claude exit 1; auth error: Not logged in · Please run /login (${AUTH_HINT})`)
+  // The real stream from Orca's plugin host env (no USER), 2026-11-30.
+  const live = readFileSync(`${process.cwd()}/src/fixtures/budget/probe-live-2026-11-30-not-logged-in.jsonl`, 'utf8')
+  assert.match(probeFailureText(failed, live, ''), /^claude exit 1; auth error: Not logged in · Please run \/login \(hint: .*\$USER/)
+  const other = '{"type":"result","subtype":"error_max_turns","is_error":true,"result":"boom"}\n'
+  assert.equal(probeFailureText(failed, other, ''), 'claude exit 1; result error_max_turns (error): boom')
   assert.equal(probeFailureText(failed, '', 'Warning: no stdin data received in 3s, proceeding without it.\nError: Invalid API key\n'), 'claude exit 1; stderr: Error: Invalid API key')
   assert.equal(probeFailureText(Object.assign(new Error('x'), { killed: true, signal: 'SIGTERM' }), 'partial', ''), 'claude killed (SIGTERM); stdout: partial')
 })

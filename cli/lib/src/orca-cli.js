@@ -9,12 +9,13 @@ exports.listBots = listBots;
 // candidates (handoff-step's LOOMWRIGHT_ORCA_BIN, for tests).
 const node_child_process_1 = require("node:child_process");
 const project_1 = require("./project");
+const child_env_1 = require("./child-env");
 const CANDIDATES = ['orca', '/Applications/Orca.app/Contents/Resources/bin/orca', '/usr/local/bin/orca', '/usr/bin/orca'];
 function orcaCli(configured) {
     const candidates = configured ? [configured] : CANDIDATES;
     let resolved = null;
     const runWith = (bin, args) => new Promise((resolve, reject) => {
-        (0, node_child_process_1.execFile)(bin, args, { timeout: 20_000, maxBuffer: 4 * 1024 * 1024 }, (error, stdout, stderr) => {
+        (0, node_child_process_1.execFile)(bin, args, { timeout: 20_000, maxBuffer: 4 * 1024 * 1024, env: (0, child_env_1.hostChildEnv)() }, (error, stdout, stderr) => {
             if (error) {
                 const wrapped = new Error(`orca ${args.slice(0, 2).join(' ')} failed: ${String(stderr || error.message).trim()}`);
                 const code = error.code;
