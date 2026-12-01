@@ -3,6 +3,8 @@
 Each GitHub repo the bots work on is set up once in the **Projects** panel. The settings say how
 the merge bot (`pr-merge`, [HANDOFF.md](HANDOFF.md)) may merge that repo's PRs. They are kept in the plugin's
 own storage, never in the repo, so an agent working the repo cannot rewrite its own merge rule.
+A bot can also propose a setup for the owner to approve from the phone; the worker then saves it
+through the same path as the panel's Save ([PHONE-APPROVAL.md](PHONE-APPROVAL.md)).
 
 ## What is stored
 
@@ -168,7 +170,9 @@ no review (`auto-when-green` allowed).
 
 `project.list`, `project.get {repo}`, `project.probe {repo, baseBranch?}`, `project.save <draft>`,
 `project.remove {repo}`, `project.approvePush {repo, branch?, minutes?}` ([GUARD.md](GUARD.md#ask-before-push-the-approval-token)), `project.bots`,
-`receivers.list`, `receivers.set {bot, accepting}` (typed in `src/protocol.ts`). Malformed input is
+`receivers.list`, `receivers.set {bot, accepting}`, and phone approval's `proposals.list {refresh?}`,
+`proposals.decide {hash, approve}`, `proposals.pin {device, pinned}`
+([PHONE-APPROVAL.md](PHONE-APPROVAL.md)) (typed in `src/protocol.ts`). Malformed input is
 `invalid_params`; an unknown repo, a missing base branch or a forbidden merge method is
 `{ ok: false, reason }` from `project.save`.
 

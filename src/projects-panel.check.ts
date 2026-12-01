@@ -22,6 +22,15 @@ export default defineCheck({
       'handoff:acceptingReceivers': { receivers: [{ bot: 'pr-merge', since: '2026-12-01T10:00:00.000Z' }] }
     }
   },
+  // Phone approval (docs/PHONE-APPROVAL.md): two owner devices seen in item history, none pinned,
+  // so the panel says no phone answer is applied and offers each device to pin.
+  'owner devices seen, none pinned': {
+    storage: {
+      'phone:seenDevices': {
+        devices: { 'b3d08790-0000-4000-8000-000000000000': 1796000000000, '4766fc77-d82c-4723-bb05-55f8812e3f2e': 1796095285032 }
+      }
+    }
+  },
   'one project set up': {
     storage: {
       'project:vikashruhilgit/loomwright': {

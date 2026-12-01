@@ -33,7 +33,7 @@ function errorText(error: unknown): string {
   return String(error instanceof Error ? error.message : error).split('\n')[0]
 }
 
-export function registerReceivers(orca: OrcaWorkerApi, deps: ReceiversDeps): { ready: Promise<void> } {
+export function registerReceivers(orca: OrcaWorkerApi, deps: ReceiversDeps): { ready: Promise<void>; set(bot: string, accepting: boolean): Promise<void> } {
   let mirror: string | null = null
   let mirrorError: string | null = null
 
@@ -63,19 +63,21 @@ export function registerReceivers(orca: OrcaWorkerApi, deps: ReceiversDeps): { r
 
   orca.panels.handle('receivers.list', async () => listOf(await load()))
 
-  orca.panels.handle('receivers.set', async (input) => {
-    const bot = typeof input?.bot === 'string' ? input.bot.trim() : input?.bot
+  /** The one switch: the panel's `receivers.set`, and an approved phone proposal. */
+  async function set(bot: unknown, accepting: unknown, by: string): Promise<ReceiverList> {
     if (!isReceiverName(bot)) throw invalid('bot must be a bot name: letters, digits, . _ : @ / + - (not "none")')
-    if (typeof input.accepting !== 'boolean') throw invalid('accepting must be true or false')
+    if (typeof accepting !== 'boolean') throw invalid('accepting must be true or false')
     if (!hasStorage()) throw Object.assign(new Error('storage:own is not granted'), { code: 'capability_denied' })
     const current = await load()
-    const next = setAccepting(current.receivers, bot, input.accepting, deps.now())
+    const next = setAccepting(current.receivers, bot, accepting, deps.now())
     await orca.storage.set(RECEIVERS_STORAGE_KEY, { receivers: next.map((r) => ({ bot: r.bot, since: r.since })) })
     writeMirror(next)
-    orca.log(`handoff receiver ${bot} switched ${input.accepting ? 'on' : 'off'} by the owner`)
+    orca.log(`handoff receiver ${bot} switched ${accepting ? 'on' : 'off'} by ${by}`)
     orca.panels.post('receivers.changed', {})
     return listOf({ receivers: next, problems: [] })
-  })
+  }
+
+  orca.panels.handle('receivers.set', (input) => set(typeof input?.bot === 'string' ? input.bot.trim() : input?.bot, input?.accepting, 'the owner'))
 
   // On start: the mirror always says what storage says (an empty list on a new install).
   const ready = load()
@@ -88,5 +90,5 @@ export function registerReceivers(orca: OrcaWorkerApi, deps: ReceiversDeps): { r
       orca.log(`handoff receivers unreadable, mirror written empty: ${errorText(error)}`)
       writeMirror([])
     })
-  return { ready }
+  return { ready, set: (bot: string, accepting: boolean) => set(bot, accepting, "the owner's approved proposal").then(() => undefined) }
 }

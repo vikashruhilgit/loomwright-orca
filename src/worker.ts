@@ -5,7 +5,7 @@
 // every take / renew / release it makes. Orca keeps a worker that lists hooks running while the
 // plugin is enabled, which is what keeps the index warm.
 import { execFile } from 'node:child_process'
-import { existsSync, readdirSync, readFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { homedir, hostname, platform, tmpdir } from 'node:os'
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 
@@ -89,6 +89,10 @@ import { listOpenPulls } from './work'
 import { hostChildEnv, loginName } from './child-env'
 import { registerWork, type WorkDeps } from './work-worker'
 import { registerReceivers, type ReceiversDeps } from './receivers-worker'
+import { parseItemList, parseItemShow, registerProposals, type ProposalsDeps } from './proposals-worker'
+
+/** How often the worker reads the bots' items for phone-approval answers. */
+const PROPOSALS_REFRESH_MS = 60_000
 
 /** What the worker reaches outside Orca; tests pass a fake. */
 export type Backend = {
@@ -122,6 +126,9 @@ export type WorkerDeps = {
   budget?: BudgetDeps
   /** The handoff receivers list and its mirror (src/receivers-worker.ts); absent: not registered. */
   receivers?: ReceiversDeps
+  /** Phone approval: the item reads and the audit log (src/proposals-worker.ts); absent: not
+   *  registered. */
+  proposals?: ProposalsDeps
   /** What the settings guard protects (src/settings-guard.ts); absent: the patterns only. */
   guardPaths?: () => GuardPaths
   /** Push approvals (src/policy.ts): where they are consumed, and how the panel's button writes
@@ -698,9 +705,17 @@ export function activateWith(orca: OrcaWorkerApi, deps: WorkerDeps): () => void 
   orca.panels.handle('project.save', async (input): Promise<ProjectSaveResult> => {
     const problems = draftProblems(input)
     if (problems.length) throw invalid(problems.join('; '))
+    return saveProject(input as ProjectDraft)
+  })
+
+  /** The one save path: the panel's Save, and an approved phone proposal (src/proposals-worker.ts).
+   *  Reads GitHub (repo, base branch, merge methods, protection → effectiveRule) and writes
+   *  nothing when that refuses. */
+  async function saveProject(draft: ProjectDraft): Promise<ProjectSaveResult> {
+    const problems = draftProblems(draft)
+    if (problems.length) return { ok: false, reason: problems.join('; ') }
     if (!hasStorage()) throw Object.assign(new Error('storage:own is not granted'), { code: 'capability_denied' })
     await loadSettings()
-    const draft = input as ProjectDraft
     const found = await probe(draft.repo, draft.baseBranch)
     const settled = settle({ ...draft, repo: found.repo }, found, deps.now())
     if (!settled.ok) return settled
@@ -709,7 +724,7 @@ export function activateWith(orca: OrcaWorkerApi, deps: WorkerDeps): () => void 
     const bots = await readBots()
     orca.panels.post('project.changed', { repo: settled.project.repo })
     return { ...settled, next: nextSteps(settled.project, bots.error ? null : bots.bots.map((b) => b.name)) }
-  })
+  }
 
   orca.panels.handle('project.remove', async (input) => {
     const repo = checkRepoInput(input)
@@ -743,7 +758,16 @@ export function activateWith(orca: OrcaWorkerApi, deps: WorkerDeps): () => void 
 
   if (deps.runs) registerRuns(orca, deps.runs)
   if (deps.work) registerWork(orca, deps.work)
-  if (deps.receivers) registerReceivers(orca, deps.receivers)
+  const receivers = deps.receivers ? registerReceivers(orca, deps.receivers) : null
+  const proposals = deps.proposals
+    ? registerProposals(orca, deps.proposals, {
+        saveProject,
+        setReceiver: async (bot, accepting) => {
+          if (!receivers) throw new Error('handoff receivers are not available in this worker')
+          await receivers.set(bot, accepting)
+        }
+      })
+    : null
 
   // --- Start -----------------------------------------------------------------------------------
 
@@ -758,6 +782,7 @@ export function activateWith(orca: OrcaWorkerApi, deps: WorkerDeps): () => void 
     if (timer) clearInterval(timer)
     timer = null
     budget?.stop()
+    proposals?.stop()
   }
 }
 
@@ -874,6 +899,28 @@ function realBudgetDeps(): BudgetDeps {
   }
 }
 
+function harnessStoreDir(): string {
+  throw new Error('orca plugin check: the worker runs on a mock host, so no store is written')
+}
+
+/** Phone approval's reads: `orca bot list`, `orca bot item list|show --json` (read-only), and the
+ *  audit log appended in the store. */
+function realProposalsDeps(): ProposalsDeps {
+  const cli = orcaCli()
+  return {
+    listBots: async () => (await listBots(cli)).map((b) => b.name),
+    listItems: async (bot, opts) =>
+      parseItemList(await cli(['bot', 'item', 'list', '--bot', bot, '--all', '--limit', String(opts.limit), ...(opts.cursor ? ['--cursor', opts.cursor] : []), '--json'])),
+    showItem: async (n) => parseItemShow(await cli(['bot', 'item', 'show', String(n), '--json'])),
+    storeDir: realStoreDir,
+    appendText: (path, text) => writeFileSync(path, text, { flag: 'a', mode: 0o600 }),
+    readText: (path) => (existsSync(path) ? readFileSync(path, 'utf8') : null),
+    now: () => Date.now(),
+    timers: true,
+    refreshMs: PROPOSALS_REFRESH_MS
+  }
+}
+
 export default function activate(orca: OrcaWorkerApi): void {
   stop = activateWith(orca, {
     backend: realBackend,
@@ -894,6 +941,9 @@ export default function activate(orca: OrcaWorkerApi): void {
       writeAtomic: (path, text) => nodeBudgetFs().writeAtomic(path, text),
       now: () => Date.now()
     },
+    // Under `orca plugin check` the worker runs on a mock host: no item reads (they would read the
+    // owner's real items) and no store.
+    proposals: isPluginHarness(process.env) ? { ...realProposalsDeps(), timers: false, listBots: async () => [], storeDir: harnessStoreDir } : realProposalsDeps(),
     storeDir: realStoreDir,
     guardPaths: realGuardPaths,
     approvals: {

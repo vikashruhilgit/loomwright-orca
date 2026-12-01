@@ -148,7 +148,9 @@ receiver now asks first whether it is taking work, and fails closed.
 
 **The setting.** *Bots that accept PR handoffs*, in the **Projects** panel: one switch per bot
 (`pr-merge` is always shown), plus a field to switch on another bot by name. Default: empty, so
-every handover to `pr-merge` is refused until the owner switches it on. Only the owner changes it:
+every handover to `pr-merge` is refused until the owner switches it on. A bot may also propose the
+switch (`acceptingReceivers`) for the owner to approve from the phone
+([PHONE-APPROVAL.md](PHONE-APPROVAL.md)); the worker then flips it, never the bot. Only the owner changes it:
 the panel's requests are not agent tool calls, and the file the bots read sits in the plugin store,
 which the settings guard protects ([GUARD.md](GUARD.md)). It is kept in the plugin's own storage
 (key `handoff:acceptingReceivers`, `{ receivers: [{ bot, since }] }`), not in Orca → Settings,

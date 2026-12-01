@@ -2,8 +2,8 @@
   "manifestVersion": 2,
   "id": "loomwright-orca",
   "name": "Loomwright",
-  "version": "0.6.0",
-  "description": "PR claims shared with Loomwright (take, renew, release, check; agents kept off PRs someone else holds), per-project merge settings set up in the panel, and the merge decision and handoff for a pr-merge bot, who is working what per project, and a guard: only pr-merge merges, no agent push to the base branch, optional ask-before-push, and agents kept out of Claude Code, Orca and plugin settings.",
+  "version": "0.7.0",
+  "description": "PR claims shared with Loomwright (take, renew, release, check; agents kept off PRs someone else holds), per-project merge settings set up in the panel or proposed by a bot and approved by the owner from the phone, and the merge decision and handoff for a pr-merge bot, who is working what per project, and a guard: only pr-merge merges, no agent push to the base branch, optional ask-before-push, and agents kept out of Claude Code, Orca and plugin settings.",
   "engines": {
     "orca": ">=1.4.259"
   },

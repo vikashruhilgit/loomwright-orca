@@ -77,6 +77,37 @@ export type ReceiverList = {
   problems: string[]
 }
 
+/** A pending phone-approval proposal (src/proposal.ts), as the Projects panel shows it. */
+export type PendingProposal = {
+  repo: string
+  hash: string
+  item: number
+  bot: string | null
+  expiresAt: string
+  newProject: boolean
+  /** The stored settings changed since it was proposed: approving it does nothing. */
+  stale: boolean
+  changes: { field: string; from: string; to: string }[]
+}
+
+/** An owner device seen in item history, and whether answers from it are trusted. */
+export type DeviceRow = { device: string; lastSeen: string | null; pinned: boolean; pinnedAt: string | null }
+
+export type ProposalsView = {
+  pending: PendingProposal[]
+  devices: DeviceRow[]
+  /** Set while no device is pinned: no phone answer is applied (fail closed). */
+  notice: string | null
+  /** The last lines of `<store>/proposals.log`, newest last (parsed; unparsable lines dropped). */
+  log: Record<string, unknown>[]
+  logFile: string | null
+  /** When the items were last read, and why not when the read failed. */
+  readAt: string | null
+  readError?: string
+}
+
+export type ProposalDecision = { ok: true; outcome: 'applied' | 'rejected'; view: ProposalsView } | { ok: false; reason: string; view: ProposalsView }
+
 declare module 'orca' {
   interface PluginRequests {
     /** Takes the claim, or refuses naming the live holder; taking your own claim renews it. */
@@ -119,6 +150,14 @@ declare module 'orca' {
     /** The owner switches one receiver on (keeping its `since` when it is already on) or off;
      *  the mirror is rewritten at once. */
     'receivers.set': { input: { bot: string; accepting: boolean }; output: ReceiverList }
+    /** Pending proposals, owner devices (pinned or seen) and the audit log's tail. */
+    'proposals.list': { input: { refresh?: boolean }; output: ProposalsView }
+    /** The desk path (option B): the owner approves or rejects a pending proposal by hash.
+     *  Agents are refused this request (docs/GUARD.md). */
+    'proposals.decide': { input: { hash: string; approve: boolean }; output: ProposalDecision }
+    /** The owner pins or unpins a device: only answers from pinned devices are applied. Agents
+     *  are refused this request. */
+    'proposals.pin': { input: { device: string; pinned: boolean }; output: ProposalsView }
   }
   interface PluginPanelEvents {
     /** Posted after a take, renew or release through this worker, and after a background refresh. */
@@ -127,5 +166,7 @@ declare module 'orca' {
     'project.changed': { repo: string }
     /** Posted after the receivers list changed. */
     'receivers.changed': Record<string, never>
+    /** Posted after proposals were read, decided or a device was pinned. */
+    'proposals.changed': Record<string, never>
   }
 }
