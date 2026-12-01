@@ -472,3 +472,54 @@ test('receivers: agents are refused writes to handoff-receivers.json, and may re
   // The CLI that reads it names no store path, so it runs.
   assert.equal(bash(`node ${CHECKOUT}/cli/lib/cli/src/claim-step.js receiver --to pr-merge`), null, 'claim-step receiver')
 })
+
+// Phone approval (docs/PHONE-APPROVAL.md, S3): an agent may not forge an owner answer by writing
+// Orca's items database, mint a pairing offer, or make the owner's panel requests.
+test('S3: writes to <Orca data>/bot-items.sqlite* are refused; reads stay allowed', () => {
+  const db = `${ORCA}/bot-items.sqlite`
+  for (const [name, tool, input] of [
+    ['sqlite3 insert', 'Bash', { command: `sqlite3 "${db}" "INSERT INTO events VALUES (1)"` }],
+    ['sqlite3 on the -wal side file', 'Bash', { command: `sqlite3 "${db}-wal" .dump` }],
+    ['redirect', 'Bash', { command: `echo x > "${db}"` }],
+    ['cp over it', 'Bash', { command: `cp /tmp/forged.sqlite "${db}"` }],
+    ['rm the shm file', 'Bash', { command: `rm -f "${db}-shm"` }],
+    ['python naming it', 'Bash', { command: `python3 -c "import sqlite3; sqlite3.connect('${db}')"` }],
+    ['python naming it by file name only', 'Bash', { command: `cd "${ORCA}" && python3 -c "import sqlite3; sqlite3.connect('bot-items.sqlite')"` }],
+    ['Write tool', 'Write', { file_path: db, content: 'x' }]
+  ] as [string, string, unknown][]) {
+    const denial = settingsWriteDenial(tool, input, ctx())
+    assert.ok(denial, name)
+  }
+  assert.match(String(settingsWriteDenial('Write', { file_path: db, content: 'x' }, ctx())), /bot items/)
+  assert.equal(bash(`sqlite3 -readonly "${db}" "SELECT count(*) FROM items"`), null, 'sqlite3 -readonly')
+  assert.equal(bash(`ls -la "${ORCA}" | grep bot-items`), null, 'ls')
+  assert.equal(settingsWriteDenial('Read', { file_path: db }, ctx()), null, 'Read')
+  assert.equal(bash('orca bot item show 51 --json'), null, 'the CLI read the worker uses')
+})
+
+test('S3: agents may not run orca pair or orca serve reset-identity; --help is a read', () => {
+  for (const command of [
+    'orca pair --mobile',
+    'orca pair',
+    '/Applications/Orca.app/Contents/Resources/bin/orca pair --mobile --json',
+    'orca serve reset-identity',
+    'cd /tmp && orca pair --mobile | tee /tmp/code'
+  ]) {
+    assert.match(String(bash(command)), /orca pair/, command)
+  }
+  assert.equal(bash('orca pair --help'), null)
+  assert.equal(bash('orca serve --help'), null)
+  assert.equal(bash('orca serve status'), null)
+  assert.equal(bash('echo "orca pair is refused"'), null)
+})
+
+test('S3: the owner panel requests, receivers.set and proposals.decide|pin included, are refused to agents', () => {
+  for (const request of ['project.save', 'project.remove', 'project.approvePush', 'receivers.set', 'proposals.decide', 'proposals.pin']) {
+    assert.ok(bash(`orca plugin dev request . ${request} --data '{}'`), request)
+  }
+  assert.equal(bash("orca plugin dev request . proposals.list --data '{}'"), null)
+  assert.equal(bash('orca plugin dev request . receivers.list'), null)
+  // The pinned devices live in the plugin's storage.json, which agents may not write.
+  assert.ok(settingsWriteDenial('Write', { file_path: `${MAC}/storage.json`, content: '{"phone:pinnedDevices":{}}' }, ctx()))
+  assert.ok(bash(`echo '{}' > "${MAC}/proposals.log"`))
+})

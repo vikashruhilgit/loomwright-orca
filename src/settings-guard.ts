@@ -50,7 +50,9 @@ const CLAUDE_SETTINGS_RE = /(?:^|\/)\.claude\/settings[^/]*\.json$/i
  *  (`'.claude', 'settings.json'`, `".claude" / "settings.local.json"`) or globs it (`settings*.json`). */
 const CLAUDE_SETTINGS_LOOSE = /\.claude\b[^\n]{0,60}?settings[\w.*?[\]-]*\.json/i
 /** Orca file names worth naming in code even without their folder. */
-const ORCA_NAMES = /profile-state\.db|orca-data\.json|orca-profile-index\.json|plugin-kill-list\.json|plugins\.lock\.json|\.?orca\/agent-hooks/i
+const ORCA_NAMES = /profile-state\.db|orca-data\.json|orca-profile-index\.json|plugin-kill-list\.json|plugins\.lock\.json|\.?orca\/agent-hooks|bot-items\.sqlite/i
+/** Orca's items database and its SQLite side files (`<Orca data>/bot-items.sqlite*`). */
+export const ITEMS_FILES = ['bot-items.sqlite', 'bot-items.sqlite-wal', 'bot-items.sqlite-shm', 'bot-items.sqlite-journal']
 
 /** Shell escapes, quotes and Windows separators removed, so `Application\ Support`,
  *  `"…/plugins-data/loomwright-orca"` and `…\plugins-data\loomwright-orca` all match. */
@@ -114,7 +116,10 @@ export function guardPaths(opts: {
         `${orca}/orca-profile-index.json`,
         `${orca}/orca-profile-index.json.bak`,
         `${orca}/plugins-data/plugin-kill-list.json`,
-        `${orca}/plugins/plugins.lock.json`
+        `${orca}/plugins/plugins.lock.json`,
+        // Orca's items: an owner answer written here directly would look Orca-stamped to the
+        // phone-approval check (docs/PHONE-APPROVAL.md), so agents may not write it.
+        ...ITEMS_FILES.map((f) => `${orca}/${f}`)
       ],
       dirs: [`${orca}/profiles`, `${orca}/agent-hooks`, `${h}/.orca/agent-hooks`]
     },
@@ -160,6 +165,7 @@ const WHAT_STORE = "the Loomwright plugin's settings store (each project's merge
 const WHAT_CLAUDE = 'Claude Code settings (hooks, permissions, env)'
 const WHAT_ORCA = "Orca's settings"
 const WHAT_GUARD = 'the installed Loomwright claim guard'
+const WHAT_ITEMS = "Orca's bot items (the owner's answers, which phone approval trusts)"
 
 /** Every protected location by what it is: folders (`dir: true`, anything inside counts) and files. */
 function locations(paths: GuardPaths): { what: string; path: string; dir: boolean }[] {
@@ -168,7 +174,7 @@ function locations(paths: GuardPaths): { what: string; path: string; dir: boolea
     ...(paths.store ? [{ what: WHAT_STORE, path: c(paths.store), dir: true }] : []),
     ...paths.claude.files.map((p) => ({ what: WHAT_CLAUDE, path: c(p), dir: false })),
     ...paths.claude.dirs.map((p) => ({ what: WHAT_CLAUDE, path: c(p), dir: true })),
-    ...paths.orca.files.map((p) => ({ what: WHAT_ORCA, path: c(p), dir: false })),
+    ...paths.orca.files.map((p) => ({ what: /\/bot-items\.sqlite[^/]*$/i.test(p) ? WHAT_ITEMS : WHAT_ORCA, path: c(p), dir: false })),
     ...paths.orca.dirs.map((p) => ({ what: WHAT_ORCA, path: c(p), dir: true })),
     ...paths.guard.map((p) => ({ what: WHAT_GUARD, path: c(p), dir: true }))
   ]
@@ -645,16 +651,35 @@ export function extractSubstitutions(line: string): { line: string; subs: Substi
 /** How deep substitutions inside substitutions are read before the guard treats the rest as unreadable. */
 const MAX_SUB_DEPTH = 8
 
-/** `orca plugin dev request <dir> project.save|project.remove|project.approvePush …`: the owner's
- *  panel path, run by an agent; and `orca plugin disable|uninstall loomwright-orca`. */
+/** The worker requests only the owner's panel may make: they write the store. */
+export const OWNER_REQUESTS = /^(?:project\.(?:save|remove|approvePush)|receivers\.set|proposals\.(?:decide|pin))$/
+
+/** `orca plugin dev request <dir> <an owner request> …`: the owner's panel path, run by an agent;
+ *  and `orca plugin disable|uninstall loomwright-orca`. */
 function orcaDenial(words: readonly string[]): boolean {
   const at = words.findIndex((w) => w === 'orca' || /\/orca$/.test(w))
   if (at < 0) return false
   const rest = words.slice(at + 1)
   if (rest[0] !== 'plugin') return false
-  if (rest[1] === 'dev' && rest[2] === 'request' && rest.some((w) => /^project\.(save|remove|approvePush)$/.test(w))) return true
+  if (rest[1] === 'dev' && rest[2] === 'request' && rest.some((w) => OWNER_REQUESTS.test(w))) return true
   if (['disable', 'uninstall', 'remove'].includes(rest[1] ?? '') && rest.some((w) => w.toLowerCase().includes(PLUGIN_KEY))) return true
   return false
+}
+
+export const PAIR_DENY =
+  'Loomwright settings guard: agents may not run `orca pair` or `orca serve reset-identity`. A client paired from ' +
+  'a terminal answers Orca items as the owner, and phone approval trusts owner answers from pinned devices ' +
+  '(docs/PHONE-APPROVAL.md in loomwright-orca). The owner pairs devices from a plain terminal, outside Claude Code.'
+
+/** `orca pair …` (mints a pairing offer; a client paired that way answers as the owner) and
+ *  `orca serve reset-identity`. Asking for `--help` is a read. */
+function orcaPairDenial(words: readonly string[]): boolean {
+  const at = words.findIndex((w) => w === 'orca' || /\/orca$/.test(w))
+  if (at < 0) return false
+  const rest = words.slice(at + 1)
+  if (rest.includes('--help') || rest.includes('-h')) return false
+  if (rest[0] === 'pair') return true
+  return rest[0] === 'serve' && rest.includes('reset-identity')
 }
 
 /** `cp a b dir`, `mv a dir`: the destination itself (a file it replaces), and `dir/<name of each
@@ -771,6 +796,7 @@ function lineDenial(line: string, ctx: GuardContext, startCwd: string | null, in
     const redirects = command.redirects.map((r) => expandVars(r, vars))
     const text = restore(words.join(' '))
     if (orcaDenial(words)) return SETTINGS_DENY
+    if (orcaPairDenial(words)) return PAIR_DENY
     // Leading assignments: a bare `X=1` (later commands see it) or `X=1 cmd` (only cmd does).
     let i = 0
     const prefixes: string[] = []

@@ -28,7 +28,7 @@ import {
 } from 'orca'
 import { allowedMergers } from './policy'
 import { nextStepGuide, type AskVia, type MergeMethod, type MergeRule, type NextStep, type RepoProbe } from './project'
-import type { BotList, ProjectList, ReceiverList } from './protocol'
+import type { BotList, ProjectList, ProposalsView, ReceiverList } from './protocol'
 import { CHECKED_RECEIVERS, RECEIVERS_LABEL } from './receivers'
 
 type Tone = 'success' | 'warning' | 'danger' | 'neutral'
@@ -62,6 +62,10 @@ const saved = atom<{ notes: string[]; next: NextStep[]; repo: string } | null>(n
 const receivers = atom<ReceiverList | null>(null)
 const receiverInput = atom('')
 const receiverError = atom<string | null>(null)
+
+// Phone approval (src/proposals-worker.ts): pending proposals, owner devices, the audit log.
+const proposals = atom<ProposalsView | null>(null)
+const proposalNote = atom<{ tone: Tone; text: string } | null>(null)
 
 const TYPED = '__typed__'
 const NONE = '__none__'
@@ -230,7 +234,115 @@ async function switchReceiver(bot: string, accepting: boolean): Promise<void> {
   }
 }
 
+async function refreshProposals(read = false): Promise<void> {
+  try {
+    set(proposals, await plugin.request('proposals.list', { refresh: read }, { timeoutMs: 120_000 }))
+  } catch (error) {
+    set(proposalNote, { tone: 'danger', text: `Could not read proposals: ${errorText(error)}` })
+  }
+}
+
+async function decideProposal(hash: string, approve: boolean): Promise<void> {
+  try {
+    const result = await plugin.request('proposals.decide', { hash, approve }, { timeoutMs: 60_000 })
+    set(proposals, result.view)
+    set(proposalNote, result.ok ? { tone: 'success', text: `Proposal ${hash} ${result.outcome}.` } : { tone: 'danger', text: `Not applied: ${result.reason}` })
+  } catch (error) {
+    set(proposalNote, { tone: 'danger', text: errorText(error) })
+  }
+}
+
+async function pinDevice(device: string, pinned: boolean): Promise<void> {
+  try {
+    set(proposals, await plugin.request('proposals.pin', { device, pinned }, { timeoutMs: 30_000 }))
+    set(proposalNote, null)
+  } catch (error) {
+    set(proposalNote, { tone: 'danger', text: errorText(error) })
+  }
+}
+
+function logText(line: Record<string, unknown>): string {
+  const actor = line.actor as { kind?: string; device?: string } | null
+  const who = actor ? `${actor.kind}${actor.device ? ` ${actor.device.slice(0, 8)}` : ''}` : ''
+  return `${String(line.at ?? '').slice(0, 16)} ${line.outcome} ${line.repo || ''} #${line.item} ${line.hash || ''}${who ? ` · ${who}` : ''}${line.why ? ` · ${line.why}` : ''}`
+}
+
+function ProposalsCard() {
+  const view = read(proposals)
+  const note = read(proposalNote)
+  return (
+    <Card
+      title="Proposed setups (phone approval)"
+      description={'A bot proposes a project\'s settings as an Orca item; the plugin applies it only on your answer "Approve <hash>" from a pinned device, or your click here. Nothing a bot writes is applied.'}
+    >
+      <Stack gap="sm">
+        {view?.notice ? <Callout tone="warning">{view.notice}</Callout> : null}
+        {view?.readError ? <Callout tone="warning">{`Items not read: ${view.readError}`}</Callout> : null}
+        {(view?.pending ?? []).length === 0 ? (
+          <Text muted size="sm">
+            {view ? 'No pending proposal.' : 'Reading…'}
+          </Text>
+        ) : null}
+        {(view?.pending ?? []).map((p) => (
+          <Stack key={p.hash} gap="xs">
+            <Row gap="sm" align="center">
+              <Text weight="semibold" size="sm">{`${p.repo}${p.newProject ? ' (new project)' : ''}`}</Text>
+              <Badge tone="neutral">{p.hash}</Badge>
+              {p.stale ? <Badge tone="warning">stale</Badge> : null}
+            </Row>
+            <Text size="xs" muted>{`Item #${p.item}${p.bot ? ` from ${p.bot}` : ''} · expires ${p.expiresAt}`}</Text>
+            <Code block>{p.changes.map((c) => `${c.field}: ${c.from} → ${c.to}`).join('\n')}</Code>
+            <Row gap="sm">
+              <Button variant="solid" onPress={() => void decideProposal(p.hash, true)} disabled={p.stale}>
+                {`Approve ${p.hash}`}
+              </Button>
+              <Button variant="ghost" tone="danger" onPress={() => void decideProposal(p.hash, false)}>
+                Reject
+              </Button>
+            </Row>
+          </Stack>
+        ))}
+        <Heading level={3}>Owner devices</Heading>
+        <Text size="xs" muted>
+          Only answers from a pinned device are applied. A device that answered items as you is listed here; pinning it is your call.
+        </Text>
+        {(view?.devices ?? []).map((d) => (
+          <Row key={d.device} gap="sm" align="center" justify="between">
+            <Stack gap="xs">
+              <Code>{d.device}</Code>
+              <Text size="xs" muted>
+                {`${d.pinned ? `pinned ${d.pinnedAt}` : 'seen as owner, not pinned'}${d.lastSeen ? ` · last answered ${d.lastSeen}` : ''}`}
+              </Text>
+            </Stack>
+            <Button variant="ghost" tone={d.pinned ? 'danger' : undefined} onPress={() => void pinDevice(d.device, !d.pinned)}>
+              {d.pinned ? 'Unpin' : 'Pin'}
+            </Button>
+          </Row>
+        ))}
+        {view && view.devices.length === 0 ? (
+          <Text muted size="sm">
+            No owner device seen yet.
+          </Text>
+        ) : null}
+        <Heading level={3}>Audit log</Heading>
+        {(view?.log ?? []).length ? <Code block>{(view?.log ?? []).map(logText).join('\n')}</Code> : <Text muted size="sm">Nothing logged yet.</Text>}
+        <Row gap="sm" align="center" justify="between">
+          <Text muted size="xs">
+            {`${view?.logFile ?? 'proposals.log in the plugin store'}${view?.readAt ? ` · items read ${view.readAt}` : ''}`}
+          </Text>
+          <Button variant="ghost" onPress={() => void refreshProposals(true)}>
+            Read items now
+          </Button>
+        </Row>
+        {note ? <Callout tone={note.tone}>{note.text}</Callout> : null}
+      </Stack>
+    </Card>
+  )
+}
+
 export function setup(ctx: PanelContext): void {
+  ctx.subscriptions.push(plugin.on('proposals.changed', () => void refreshProposals()))
+  void refreshProposals()
   ctx.subscriptions.push(plugin.on('project.changed', () => void refresh()))
   ctx.subscriptions.push(plugin.on('receivers.changed', () => void refreshReceivers()))
   void refresh()
@@ -527,6 +639,8 @@ export default function Panel() {
           </Text>
         )}
       </Stack>
+      <Separator />
+      <ProposalsCard />
       <Separator />
       <ReceiversCard />
       <Separator />

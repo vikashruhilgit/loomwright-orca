@@ -1,6 +1,13 @@
 # Requirement: phone-approvable project setup
 
-Status: **requirement only**. No code yet. Written 2026-12-01 with Loomwright's `/product-owner`
+Status: **built** (options C and B; the contract is [PHONE-APPROVAL.md](../PHONE-APPROVAL.md)). The
+open questions were answered by the owner through Tony on 2026-12-01: no budget overrides; any bot
+or Tony may propose; **no device is pinned until the owner pins one** (the seen devices are offered
+in the panel); 24 h expiry. What Orca would need to add is tracked in
+[loomwright-orca#28](https://github.com/vikashruhilgit/loomwright-orca/issues/28). S5 (studio-sandbox)
+is a live step after merge.
+
+Written 2026-12-01 with Loomwright's `/product-owner`
 (run as a dispatched worker, so the owner was not asked: the decisions it needs are under
 [Open questions](#open-questions)). Investigation was read-only: Orca 1.4.277's plugin typings
 (`orca plugin types`, into a scratch folder), `orca bot item --help`, `orca pair --help`,
@@ -59,7 +66,7 @@ text, so it is best-effort ([GUARD.md](../GUARD.md#limits-stated-plainly)). C na
   agents (S3);
 - a client paired that way has a device id the owner never pinned, so the worker refuses its answers.
 
-**What Orca would need to add** (filed as Orca issues, out of scope here):
+**What Orca would need to add** (tracked in [loomwright-orca#28](https://github.com/vikashruhilgit/loomwright-orca/issues/28), not yet filed with Orca; out of scope here):
 1. a plugin host read of items or approvals, plus an event like `item.answered` that delivers the
    Orca-authenticated actor straight to the worker;
 2. a plugin-owned approval card that shows on Orca Mobile, whose answer only the owner can give;
