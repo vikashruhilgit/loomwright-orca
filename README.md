@@ -17,7 +17,9 @@ settings files (Claude Code's, Orca's, this plugin's, the guard's own): [docs/GU
 
 Per-project merge settings (merge rule, method, checks, dev bot) are set up in the **Projects**
 panel and kept in the plugin's own storage, which agents may read but not change:
-[docs/PROJECTS.md](docs/PROJECTS.md).
+[docs/PROJECTS.md](docs/PROJECTS.md). Approving a bot-proposed project setup from the phone (the
+owner's Orca item answer, read by the worker itself) is specified, not built:
+[docs/requirements/phone-approval.md](docs/requirements/phone-approval.md).
 
 A daily usage budget (a share of the weekly subscription limit per day, plus a weekly floor) that
 pauses new unattended agent work at the cap, and the `budget` CLI planners ask before starting work:
