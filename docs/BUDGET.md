@@ -4,7 +4,7 @@ A share of the weekly Claude subscription limit per day. Once today's share is u
 reaches its floor, **new unattended work** (bots, workers, `/automate` items, Launch Pad,
 automations) stops starting; work already running finishes and pushes; everything starts again
 when the next budget day starts (or at the week's reset). The owner's own typed prompts are never
-blocked. The requirement, with the owner's decisions D1-D12, is
+blocked. The requirement, with the owner's decisions D1-D13, is
 [docs/requirements/usage-budget.md](requirements/usage-budget.md).
 
 What is built so far:
@@ -16,6 +16,7 @@ What is built so far:
 | The probe on the plugin worker's timer, the cache, the settings mirror, `budget.status`, fail-open warnings | built (this doc) |
 | Enforcement (Claude Code `UserPromptSubmit` / `PreToolUse`, Orca `agent.launch.before` / `agent.prompt.before` / `agent.tool.before`), `worker` history lines | built (this doc); the prompt gate needs `install.sh` re-run by the owner |
 | The Work panel strip, start-what-fits plan lines in `budget.status`, migration from `~/.local/share/usage-budget` | built (this doc) |
+| Billing source per bot (D13): bot chats on an API key, an enforced credit cap, the bill from an admin key | planned ([below](#planned-billing-source-per-bot-d13); S13, S6) |
 
 Enforcement reads the cache only: no gate calls `claude` or the API, and no gate stops work that
 is already running.
@@ -49,7 +50,7 @@ imports nothing from Node or Orca, and is compiled into `cli/lib` (and, with enf
 | no cache, unreadable cache, no store, no good reading yet, or the last good reading older than `budgetStaleMinutes` | `allow-stale`, `warning` set (fail open) |
 | `u ≥ f` | unattended new work `pause`, `binding: weekly-floor`, `resumeAt` = the week's reset |
 | `u - d ≥ c` | unattended new work `pause`, `binding: daily`, `resumeAt` = the end of today's budget day |
-| a credit cap set, a credit reading for today, and spend ≥ cap | unattended new work `pause`, `binding: credit`, `resumeAt` = next local midnight (credit is billed by calendar day; no credit source exists yet: Later) |
+| a credit cap set, a credit reading for today, and spend ≥ cap | unattended new work `pause`, `binding: credit`, `resumeAt` = next local midnight (credit is billed by calendar day; no credit source exists yet: [planned](#planned-billing-source-per-bot-d13)) |
 | any of the three, attended | `warn` with the same reason (D3: the owner is never blocked) |
 | any of the three, `kind: 'tool'` | `allow` (running steps finish) |
 | `kind: 'status'` | what unattended new work would get (the panel and `budget status`) |
@@ -307,9 +308,9 @@ the defaults, with a warning. The mirror is written atomically and re-validated 
 | `budgetTimezone` | string | `""` | IANA name | How times are shown; the day boundary only when the week's reset is unknown (D10). Empty: the Mac's zone. |
 | `budgetProbeMinutes` | integer | `15` | 5..60 | Probe interval. |
 | `budgetStaleMinutes` | integer | `30` | 10..1440, ≥ 2 × probe | Older readings fail open. |
-| `budgetCreditDailyUsd` | number | `0` | ≥ 0 | Daily credit cap across keys; 0 = no cap (the panel shows the D12 suggestion; enforcing it is Later: needs an admin key). |
+| `budgetCreditDailyUsd` | number | `0` | ≥ 0 | Daily credit cap across keys; 0 = no cap (the panel shows the D12 suggestion). Planned (D13): it applies to credit bots, and the suggestion enforces when it is unset (owner to confirm). |
 | `budgetCreditMonthlyLimitUsd` | number | `0` | ≥ 0 | Your monthly credit limit, for the suggested daily cap; 0 = unknown ($5/day suggested). |
-| `budgetBotCreditDailyUsd` | number | `0` | ≥ 0 | Per-bot credit cap for credit bots; 0 = no cap (Later). |
+| `budgetBotCreditDailyUsd` | number | `0` | ≥ 0 | Per-bot credit cap for credit bots; 0 = no cap (planned, D13). |
 
 Out-of-bounds values are clamped (`budgetSettingsFrom`) and the clamp is reported. Keys never go
 in settings, the cache or logs.
@@ -448,6 +449,33 @@ document: it is why every estimate carries a confidence.
 ### `budget plan --run <id> --queued <item>... --reason <text>`
 
 A planner says what it queued: `{"v":1,"event":"plan","at":"…","runId":"…","queued":["…"],"reason":"…"}`.
+
+## Planned: billing source per bot (D13)
+
+Not built. Requirement: S13 and S6 in
+[usage-budget.md](requirements/usage-budget.md#s13-billing-source-per-bot-applied-and-capped-next-d13).
+
+- **Who pays.** Bot chats (cwd `~/.orca/bots/<bot>`, their automations included) run on an API key;
+  work (workers, project workspaces, the owner's own sessions) runs on the subscription. Settings:
+  `billingBotChat` (`api-key` by default) and `billingBotsOnSubscription` (the per-bot override).
+  With no key in the Keychain (service `anthropic-api-key`), everything runs on the subscription.
+- **How it is applied.** The plugin worker writes `"apiKeyHelper": "/usr/bin/security
+  find-generic-password -s anthropic-api-key -w"` into each credit bot's
+  `.claude/settings.local.json`, merged with what is there, and removes its own value from the
+  others. Every write is logged to `<plugin store>/billing-writes.jsonl`. It never writes
+  `~/.claude/settings.json` and never reads the key. Agents stay refused editing these files.
+- **What Claude Code does with it.** The helper wins over the subscription login but loses to an
+  `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` anywhere in the session's env (the panel warns). It
+  is re-run every 5 min (the 2.1.333 default; `CLAUDE_CODE_API_KEY_HELPER_TTL_MS` changes it) and on
+  a 401. If it fails, the bot's requests fail: there is no fallback to the subscription.
+- **Caps.** A credit bot's spend today is its transcripts' tokens × the price table, or the Admin
+  API's bill when an admin key is present and the bill is higher. At the credit cap, credit bots'
+  new prompts are blocked and running turns finish. The subscription caps stay as they are. A credit
+  session does not move the weekly reading, but subscription bots and the owner's own sessions
+  still count toward it.
+- **Panel.** Per bot: its source, today's credit spend vs the cap, and its share of subscription use.
+- **Proof in the build PR.** A bot-home session's init event shows `apiKeySource: "apiKeyHelper"`;
+  a worker's shows `"none"`.
 
 ## Planning within the budget (S11)
 
