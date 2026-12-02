@@ -882,6 +882,16 @@ no tokens). If a switched bot's helper test later fails, the worker removes that
 a bot failing. This replaces S13's "the worker never runs `security … -w`": the worker runs it only
 inside the helper test, and the key never leaves that test.
 
+**Owner decision (same day, later): the Keychain item is a setting.** Not a new `anthropic-api-key`
+entry: `billingKeychainService` / `billingKeychainAccount`, defaulting to the existing login-keychain
+entry `loomwright-studio-api-key` / `api-key`. The helper is `/usr/bin/security find-generic-password
+-s <service> -a <account> -w`. That entry was made by another app, so its access list may not include
+`/usr/bin/security` and macOS may show an allow dialog: the helper test runs unattended with a short
+hard timeout (the child killed; macOS has no `timeout(1)`), and a timeout, a non-zero exit, empty
+output or a malformed key is **failed**: the bot stays on (or reverts to) the subscription, the
+failure is logged in `billing-writes.jsonl`, and the panel says *Keychain access needs Always Allow
+once*. This supersedes Q6 and the Owner steps' `add-generic-password` line.
+
 One verification step remains, written as an AC: S13's live `apiKeySource` check.
 
 **D1, verified 2026-11-30 17:11Z** (after the weekly reset at 17:00Z): the probe's

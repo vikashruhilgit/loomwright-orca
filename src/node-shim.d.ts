@@ -4,7 +4,7 @@ declare module 'node:child_process' {
   export function execFile(
     file: string,
     args: readonly string[],
-    options: { cwd?: string; timeout?: number; maxBuffer?: number; env?: Record<string, string | undefined> },
+    options: { cwd?: string; timeout?: number; killSignal?: string; maxBuffer?: number; env?: Record<string, string | undefined> },
     callback: (error: (Error & { code?: unknown }) | null, stdout: string, stderr: string) => void
   ): unknown
 }

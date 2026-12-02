@@ -8,14 +8,16 @@
 // an error text (every `why` below is a fixed sentence plus a status code or exit code).
 import { execFile } from 'node:child_process'
 import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
-import { HELPER_COMMAND, isApiKeyShape, KEYCHAIN_SERVICE, type HelperTest } from './billing'
+import { ALWAYS_ALLOW, helperArgs, isApiKeyShape, type HelperTest, type KeychainItem } from './billing'
 import type { BillingFs } from './billing-worker'
 import { nodeBudgetFs } from './budget-worker'
 
 declare const fetch: (url: string, init: { method: string; headers: Record<string, string>; signal?: unknown }) => Promise<{ status: number }>
 declare const AbortSignal: { timeout(ms: number): unknown }
 
-export const HELPER_TIMEOUT_MS = 10_000
+/** A hard limit on the helper: `security` waits forever on an allow dialog nobody answers, so the
+ *  child is killed (SIGKILL) after this and the test fails closed. */
+export const HELPER_TIMEOUT_MS = 5_000
 export const API_TIMEOUT_MS = 15_000
 /** The tiny call: lists one model. Authenticated, free, no tokens. */
 export const AUTH_CHECK_URL = 'https://api.anthropic.com/v1/models?limit=1'
@@ -46,7 +48,7 @@ type Run = (file: string, args: readonly string[], timeoutMs: number) => Promise
 export function runWith(env: Record<string, string | undefined>): Run {
   return (file, args, timeoutMs) =>
     new Promise((resolve) => {
-      const child = execFile(file, args, { timeout: timeoutMs, maxBuffer: 64 * 1024, env }, (error, stdout) => {
+      const child = execFile(file, args, { timeout: timeoutMs, killSignal: 'SIGKILL', maxBuffer: 64 * 1024, env }, (error, stdout) => {
         const code = error ? (typeof error.code === 'number' ? error.code : null) : 0
         resolve({ code, stdout: typeof stdout === 'string' ? stdout : '' })
       }) as { stdin?: { end(): void } | null }
@@ -54,30 +56,37 @@ export function runWith(env: Record<string, string | undefined>): Run {
     })
 }
 
-/** Whether the Keychain has the item: `security find-generic-password -s <service>` WITHOUT `-w`
- *  (exit 0 found, 44 not found); its attribute listing is discarded unread. */
-export async function keyPresentWith(run: Run): Promise<boolean> {
-  const r = await run('/usr/bin/security', ['find-generic-password', '-s', KEYCHAIN_SERVICE], HELPER_TIMEOUT_MS)
+/** Whether the Keychain has the item: `security find-generic-password -s <service> -a <account>`
+ *  WITHOUT `-w` (exit 0 found, 44 not found). It reads only attributes, so macOS shows no dialog;
+ *  the listing is discarded unread. */
+export async function keyPresentWith(run: Run, k: KeychainItem): Promise<boolean> {
+  const r = await run('/usr/bin/security', ['find-generic-password', '-s', k.service, '-a', k.account], HELPER_TIMEOUT_MS)
   return r.code === 0
 }
 
-/** The helper test. `run` runs the helper through `/bin/sh -c` as Claude Code does; `call` makes
- *  the authenticated request and returns its HTTP status (it throws on a network failure). */
-export async function testHelperWith(run: Run, call: (key: string) => Promise<number>): Promise<Omit<HelperTest, 'at'>> {
-  const r = await run('/bin/sh', ['-c', HELPER_COMMAND], HELPER_TIMEOUT_MS)
-  if (r.code !== 0) return { result: 'failed', why: r.code === null ? `the helper did not finish in ${HELPER_TIMEOUT_MS / 1000} s` : `the helper exited ${r.code} (is the Keychain item readable by /usr/bin/security?)` }
+/** The helper test, unattended and failing closed. `run` runs the helper's exact argv
+ *  (`/usr/bin/security find-generic-password -s … -a … -w`) directly, so the hard timeout kills
+ *  `security` itself, not a shell around it. A timeout (an allow dialog), a non-zero exit, empty
+ *  output or a malformed key FAIL. `call` makes the authenticated request and returns its HTTP
+ *  status (it throws on a network failure). */
+export async function testHelperWith(run: Run, call: (key: string) => Promise<number>, k: KeychainItem): Promise<Omit<HelperTest, 'at'>> {
+  const item = `${k.service}/${k.account}`
+  const r = await run('/usr/bin/security', helperArgs(k), HELPER_TIMEOUT_MS)
+  if (r.code === null) return { result: 'failed', item, why: `the helper did not finish in ${HELPER_TIMEOUT_MS / 1000} s (macOS is likely asking whether /usr/bin/security may read ${item}): ${ALWAYS_ALLOW}` }
+  if (r.code === 44) return { result: 'failed', item, why: `the Keychain item ${item} was not found` }
+  if (r.code !== 0) return { result: 'failed', item, why: `the helper exited ${r.code} reading ${item}: ${ALWAYS_ALLOW} (or the item is not readable)` }
   const key = r.stdout.trim()
-  if (!key) return { result: 'failed', why: 'the helper printed nothing' }
-  if (!isApiKeyShape(key)) return { result: 'failed', why: 'the helper printed something that is not an API key (expected sk-ant-api…)' }
+  if (!key) return { result: 'failed', item, why: 'the helper printed nothing' }
+  if (!isApiKeyShape(key)) return { result: 'failed', item, why: 'the helper printed something that is not an API key (expected sk-ant-api…)' }
   let status: number
   try {
     status = await call(key)
   } catch {
-    return { result: 'inconclusive', why: 'the key has the right shape, but the API could not be reached to check it' }
+    return { result: 'inconclusive', item, why: 'the key has the right shape, but the API could not be reached to check it' }
   }
-  if (status >= 200 && status < 300) return { result: 'passed', why: `the helper printed a key the API accepted (HTTP ${status})` }
-  if (status === 401 || status === 403) return { result: 'failed', why: `the API refused the key (HTTP ${status})` }
-  return { result: 'inconclusive', why: `the key has the right shape; the API check answered HTTP ${status}` }
+  if (status >= 200 && status < 300) return { result: 'passed', item, why: `the helper printed a key the API accepted (HTTP ${status})` }
+  if (status === 401 || status === 403) return { result: 'failed', item, why: `the API refused the key (HTTP ${status})` }
+  return { result: 'inconclusive', item, why: `the key has the right shape; the API check answered HTTP ${status}` }
 }
 
 /** The real authenticated call (no body, no tokens). */

@@ -19,7 +19,7 @@ export function billingStatus(over: Partial<NonNullable<BillingStatus['state']>>
       reverts: [],
       ...over
     },
-    settings: { botChat: 'api-key', botsOnSubscription: ['tony'] },
+    settings: { botChat: 'api-key', botsOnSubscription: ['tony'], keychain: { service: 'loomwright-studio-api-key', account: 'api-key' } },
     writes: [],
     error: null,
     refreshedAt: NOW

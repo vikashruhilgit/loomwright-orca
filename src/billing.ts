@@ -7,11 +7,30 @@
 // worker's helper test (src/billing-node.ts) checks only its shape and that the API accepts it, and
 // keeps neither. `redactKeys` scrubs any text that is shown or logged, as a second line of defence.
 
-/** The Keychain service the owner stores the key under (Q6). */
-export const KEYCHAIN_SERVICE = 'anthropic-api-key'
-/** The exact `apiKeyHelper` value the plugin writes, and the only one it ever removes. Absolute
- *  path: no PATH lookup; `-w` prints only the password. */
-export const HELPER_COMMAND = `/usr/bin/security find-generic-password -s ${KEYCHAIN_SERVICE} -w`
+/** The Keychain item holding the key: settings (`billingKeychainService`, `billingKeychainAccount`),
+ *  by default the existing login-keychain entry another app created (owner decision 2026-12-02,
+ *  replacing Q6's new `anthropic-api-key` item). */
+export const DEFAULT_KEYCHAIN = { service: 'loomwright-studio-api-key', account: 'api-key' } as const
+export type KeychainItem = { service: string; account: string }
+/** A service or account name the helper may name: no spaces or shell characters, since Claude
+ *  Code runs the helper through a shell. */
+const KEYCHAIN_NAME = /^[A-Za-z0-9._@+-]{1,100}$/
+
+/** `security`'s arguments that print the key (`-w`: the password only). */
+export function helperArgs(k: KeychainItem): string[] {
+  return ['find-generic-password', '-s', k.service, '-a', k.account, '-w']
+}
+/** The exact `apiKeyHelper` value the plugin writes. Absolute path: no PATH lookup. */
+export function helperCommand(k: KeychainItem): string {
+  return `/usr/bin/security ${helperArgs(k).join(' ')}`
+}
+/** The helper for the default item (tests, docs). */
+export const HELPER_COMMAND = helperCommand(DEFAULT_KEYCHAIN)
+/** A helper value the plugin wrote, for this or an earlier item: the only kind it ever replaces
+ *  or removes. */
+export function isPluginHelper(value: unknown): boolean {
+  return typeof value === 'string' && /^\/usr\/bin\/security find-generic-password -s [A-Za-z0-9._@+-]{1,100}(?: -a [A-Za-z0-9._@+-]{1,100})? -w$/.test(value)
+}
 /** The unattended marker every bot's settings `env` gets (Q1), so the budget's prompt gate knows
  *  bot sessions (docs/BUDGET.md "Enforcement"). */
 export const MARKER_NAME = 'LOOMWRIGHT_UNATTENDED'
@@ -32,9 +51,16 @@ export type BillingSettings = {
   botChat: BotChatSource
   /** Bots that stay on the subscription (`billingBotsOnSubscription`), folder names. */
   botsOnSubscription: string[]
+  /** The Keychain item with the key (`billingKeychainService`, `billingKeychainAccount`). */
+  keychain: KeychainItem
 }
-export const DEFAULT_BILLING_SETTINGS: BillingSettings = { botChat: 'api-key', botsOnSubscription: [] }
-export const BILLING_SETTING_KEYS = { botChat: 'billingBotChat', botsOnSubscription: 'billingBotsOnSubscription' } as const
+export const DEFAULT_BILLING_SETTINGS: BillingSettings = { botChat: 'api-key', botsOnSubscription: [], keychain: { ...DEFAULT_KEYCHAIN } }
+export const BILLING_SETTING_KEYS = {
+  botChat: 'billingBotChat',
+  botsOnSubscription: 'billingBotsOnSubscription',
+  keychainService: 'billingKeychainService',
+  keychainAccount: 'billingKeychainAccount'
+} as const
 
 const BOT_NAME = /^[A-Za-z0-9._-]+$/
 
@@ -55,7 +81,15 @@ export function billingSettingsFrom(raw: Record<string, unknown> | null | undefi
       } else problems.push(`${BILLING_SETTING_KEYS.botsOnSubscription}: "${part.slice(0, 40)}" is not a bot folder name; ignored`)
     }
   }
-  return { settings: { botChat, botsOnSubscription }, problems }
+  const name = (key: string, fallback: string): string => {
+    const v = r[key]
+    if (v === undefined || v === null || v === '') return fallback
+    if (typeof v === 'string' && KEYCHAIN_NAME.test(v.trim())) return v.trim()
+    problems.push(`${key}: "${String(v).slice(0, 40)}" is not a plain Keychain name (letters, digits and . _ @ + -); using ${fallback}`)
+    return fallback
+  }
+  const keychain = { service: name(BILLING_SETTING_KEYS.keychainService, DEFAULT_KEYCHAIN.service), account: name(BILLING_SETTING_KEYS.keychainAccount, DEFAULT_KEYCHAIN.account) }
+  return { settings: { botChat, botsOnSubscription, keychain }, problems }
 }
 
 /** How a bot is billed, and why (the panel's label). */
@@ -70,7 +104,10 @@ export type BotSource = { source: BotChatSource; label: SourceLabel }
 
 /** The helper test's last outcome (src/billing-node.ts). `inconclusive`: the key's shape was right
  *  but the API could not be reached, so a bot already on the key keeps it and none is switched. */
-export type HelperTest = { at: string; result: 'passed' | 'failed' | 'inconclusive'; why: string }
+export type HelperTest = { at: string; result: 'passed' | 'failed' | 'inconclusive'; why: string; item?: string }
+
+/** The panel's words when the helper could not read the item unattended (owner decision). */
+export const ALWAYS_ALLOW = 'Keychain access needs Always Allow once'
 
 /** A bot's effective source (S13): subscription while there is no Keychain item, when listed in
  *  the override, or when the owner chose subscription; else api-key, but only once the helper test
@@ -107,11 +144,11 @@ export type SettingsPlan =
     }
   | { ok: false; why: string }
 
-/** The file text after applying the bot's source (S13, Q1): `want: 'api-key'` sets our helper,
- *  `subscription` removes it when it is ours; both add `env.LOOMWRIGHT_UNATTENDED = "bot"` when the
+/** The file text after applying the bot's source (S13, Q1): `want: 'api-key'` sets `helper` (also
+ *  over a helper the plugin wrote for another item), `subscription` removes the plugin's helper; both add `env.LOOMWRIGHT_UNATTENDED = "bot"` when the
  *  name is absent. Every other key keeps its value. Unparseable JSON, or a top level or `env` that
  *  is not an object, is left untouched (`ok: false`). `text: null` means no file yet. */
-export function planSettings(text: string | null, want: BotChatSource): SettingsPlan {
+export function planSettings(text: string | null, want: BotChatSource, helperValue: string = HELPER_COMMAND): SettingsPlan {
   let obj: Record<string, unknown>
   if (text === null || !text.trim()) obj = {}
   else {
@@ -130,11 +167,11 @@ export function planSettings(text: string | null, want: BotChatSource): Settings
   const changes: ('set' | 'remove' | 'marker')[] = []
   const next: Record<string, unknown> = { ...obj }
   const current = obj.apiKeyHelper
-  const isOurs = current === HELPER_COMMAND
+  const isOurs = isPluginHelper(current)
   const foreign = current !== undefined && !isOurs ? redactKeys(typeof current === 'string' ? current : JSON.stringify(current)).slice(0, 200) : null
   let helper: HelperState = current === undefined ? null : isOurs ? 'ours' : 'foreign'
-  if (want === 'api-key' && current === undefined) {
-    next.apiKeyHelper = HELPER_COMMAND
+  if (want === 'api-key' && (current === undefined || (isOurs && current !== helperValue))) {
+    next.apiKeyHelper = helperValue
     changes.push('set')
     helper = 'ours'
   } else if (want === 'subscription' && isOurs) {
@@ -165,7 +202,7 @@ export function currentHelper(text: string | null): HelperState {
   try {
     const obj = JSON.parse(text) as { apiKeyHelper?: unknown } | null
     if (!obj || typeof obj !== 'object' || obj.apiKeyHelper === undefined) return null
-    return obj.apiKeyHelper === HELPER_COMMAND ? 'ours' : 'foreign'
+    return isPluginHelper(obj.apiKeyHelper) ? 'ours' : 'foreign'
   } catch {
     return null
   }

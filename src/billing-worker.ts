@@ -21,6 +21,7 @@ import {
   BILLING_WRITES_FILE,
   billingSettingsFrom,
   botSource,
+  helperCommand,
   currentHelper,
   OVERRIDING_ENV,
   parseBillingState,
@@ -32,6 +33,7 @@ import {
   type BillingState,
   type BotRow,
   type HelperTest,
+  type KeychainItem,
   type WriteLine
 } from './billing'
 import type { BillingStatus } from './billing-protocol'
@@ -60,10 +62,10 @@ export type BillingDeps = {
   botsDir: string
   storeDir(): string
   fs: BillingFs
-  /** Whether the Keychain has the item (`security find-generic-password -s …`, no `-w`). */
-  keyPresent(): Promise<boolean>
+  /** Whether the Keychain has the item (`security find-generic-password -s … -a …`, no `-w`). */
+  keyPresent(k: KeychainItem): Promise<boolean>
   /** Runs the helper test (src/billing-node.ts): never returns or logs the key. */
-  testHelper(): Promise<Omit<HelperTest, 'at'>>
+  testHelper(k: KeychainItem): Promise<Omit<HelperTest, 'at'>>
   now(): number
   timers: boolean
   /** Env NAMES of Orca's own process (the plugin host inherits it): an overriding key there wins
@@ -116,7 +118,10 @@ export async function reconcileOnce(deps: BillingDeps, input: ReconcileInput): P
   const now = deps.now()
   const at = new Date(now).toISOString()
   const store = deps.storeDir()
-  const keyPresent = await deps.keyPresent()
+  const item = input.settings.keychain
+  const itemName = `${item.service}/${item.account}`
+  const helperValue = helperCommand(item)
+  const keyPresent = await deps.keyPresent(item)
   const bots = listBots(deps)
   const file = (bot: string) => `${deps.botsDir}/${bot}/.claude/settings.local.json`
   const texts = new Map(bots.map((bot) => [bot, deps.fs.readText(file(bot))]))
@@ -124,13 +129,20 @@ export async function reconcileOnce(deps: BillingDeps, input: ReconcileInput): P
 
   // The helper test runs only when some bot would be on the key (no key, no test; no call).
   const wantsKey = keyPresent && input.settings.botChat === 'api-key' && bots.some((b) => !input.settings.botsOnSubscription.includes(b))
-  let test = keyPresent ? input.test : null
+  // A test of another item (the owner changed the setting) does not count.
+  const prevTest = input.test
+  let test = keyPresent && input.test && (input.test.item ?? itemName) === itemName ? input.test : null
   if (wantsKey && (input.forceTest || !test || now - (Date.parse(test.at) || 0) >= RETEST_EVERY_MS)) {
     try {
-      const t = await deps.testHelper()
-      test = { at, result: t.result, why: redactKeys(t.why) }
+      const t = await deps.testHelper(item)
+      test = { at, result: t.result, why: redactKeys(t.why), item: itemName }
     } catch (error) {
-      test = { at, result: 'failed', why: `helper test crashed: ${errorText(error)}` }
+      test = { at, result: 'failed', why: `helper test crashed: ${errorText(error)}`, item: itemName }
+    }
+    // A failed test is logged even when it writes nothing (no bot was switched yet), once per
+    // distinct failure (owner decision: the failure is in billing-writes.jsonl).
+    if (test.result === 'failed' && (prevTest?.result !== 'failed' || prevTest.why !== test.why)) {
+      deps.fs.appendText(`${store}/${BILLING_WRITES_FILE}`, `${JSON.stringify({ v: 1, at, event: 'helper-test', result: test.result, item: itemName, why: test.why })}\n`)
     }
   }
 
@@ -141,7 +153,7 @@ export async function reconcileOnce(deps: BillingDeps, input: ReconcileInput): P
   for (const bot of bots) {
     const text = texts.get(bot) ?? null
     const source = botSource(bot, { keyPresent, settings: input.settings, test, switched: switched(bot) })
-    const plan = planSettings(text, source.source)
+    const plan = planSettings(text, source.source, helperValue)
     const warnings: string[] = []
     if (!plan.ok) {
       rows.push({ name: bot, source: 'subscription', label: source.label, helper: null, warnings: [`.claude/settings.local.json ${plan.why}`] })

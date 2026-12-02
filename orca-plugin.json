@@ -184,7 +184,7 @@
       {
         "key": "billingBotChat",
         "title": "Bot chats billed to",
-        "description": "api-key: bot chats (sessions whose folder is ~/.orca/bots/<bot>) run on the API key in the macOS Keychain (service anthropic-api-key), through an apiKeyHelper the plugin writes into each bot's own Claude settings, but only after a helper test passes; work stays on the subscription. With no Keychain item every bot stays on the subscription. subscription: every bot stays on the subscription.",
+        "description": "api-key: bot chats (sessions whose folder is ~/.orca/bots/<bot>) run on the API key in the macOS Keychain item below, through an apiKeyHelper the plugin writes into each bot's own Claude settings, but only after a helper test passes; work stays on the subscription. With no Keychain item every bot stays on the subscription. subscription: every bot stays on the subscription.",
         "type": "string",
         "default": "api-key",
         "enum": ["api-key", "subscription"]
@@ -197,6 +197,22 @@
         "default": "",
         "maxLength": 500,
         "placeholder": "tony, sys-keeper"
+      },
+      {
+        "key": "billingKeychainService",
+        "title": "Keychain service with the API key",
+        "description": "The login-keychain item's service name. The helper bots run is /usr/bin/security find-generic-password -s <service> -a <account> -w. Letters, digits and . _ @ + - only.",
+        "type": "string",
+        "default": "loomwright-studio-api-key",
+        "maxLength": 100
+      },
+      {
+        "key": "billingKeychainAccount",
+        "title": "Keychain account with the API key",
+        "description": "The login-keychain item's account name. Letters, digits and . _ @ + - only.",
+        "type": "string",
+        "default": "api-key",
+        "maxLength": 100
       }
     ]
   },

@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs'
 import { assert, test } from 'orca/testing'
 import {
   billingSettingsFrom,
+  DEFAULT_BILLING_SETTINGS,
   botOfCwd,
   botSource,
   currentHelper,
@@ -30,9 +31,9 @@ test('S13: billing.ts imports nothing from Node or Orca (the hook and CLI can co
 })
 
 test('S13: settings: defaults, the override list, bad values reported', () => {
-  assert.deepEqual(billingSettingsFrom({}).settings, { botChat: 'api-key', botsOnSubscription: [] })
+  assert.deepEqual(billingSettingsFrom({}).settings, { botChat: 'api-key', botsOnSubscription: [], keychain: { service: 'loomwright-studio-api-key', account: 'api-key' } })
   const s = billingSettingsFrom({ billingBotChat: 'subscription', billingBotsOnSubscription: ' tony, sys-keeper ,tony,../x' })
-  assert.deepEqual(s.settings, { botChat: 'subscription', botsOnSubscription: ['tony', 'sys-keeper'] })
+  assert.deepEqual(s.settings, { botChat: 'subscription', botsOnSubscription: ['tony', 'sys-keeper'], keychain: { service: 'loomwright-studio-api-key', account: 'api-key' } })
   assert.equal(s.problems.length, 1)
   assert.equal(billingSettingsFrom({ billingBotChat: 'bogus' }).settings.botChat, 'api-key')
   assert.equal(billingSettingsFrom({ billingBotChat: 'bogus' }).problems.length, 1)
@@ -46,7 +47,7 @@ test('S13 + owner addition: a bot is on the key only with the item, not overridd
   const src = (bot: string, keyPresent: boolean, test: HelperTest | null, switched = false, s = settings) => botSource(bot, { keyPresent, settings: s, test, switched })
   assert.deepEqual(src('lw-dev', false, passed), { source: 'subscription', label: 'subscription (no key)' })
   assert.deepEqual(src('tony', true, passed), { source: 'subscription', label: 'subscription (override)' })
-  assert.deepEqual(src('lw-dev', true, passed, false, { botChat: 'subscription', botsOnSubscription: [] }), { source: 'subscription', label: 'subscription' })
+  assert.deepEqual(src('lw-dev', true, passed, false, { ...DEFAULT_BILLING_SETTINGS, botChat: 'subscription' }), { source: 'subscription', label: 'subscription' })
   assert.deepEqual(src('lw-dev', true, null), { source: 'subscription', label: 'subscription (helper not tested yet)' })
   assert.deepEqual(src('lw-dev', true, passed), { source: 'api-key', label: 'api-key' })
   assert.deepEqual(src('lw-dev', true, failed, true), { source: 'subscription', label: 'subscription (helper test failed)' })
@@ -63,7 +64,7 @@ test('S13 + Q1: the merge sets exactly the helper and the marker, keeping every 
   const next = JSON.parse(plan.next!) as Record<string, unknown>
   assert.deepEqual(next, {
     env: { OTEL_RESOURCE_ATTRIBUTES: 'service.name=fixture-bot,team=fixture', [MARKER_NAME]: 'bot' },
-    apiKeyHelper: '/usr/bin/security find-generic-password -s anthropic-api-key -w'
+    apiKeyHelper: '/usr/bin/security find-generic-password -s loomwright-studio-api-key -a api-key -w'
   })
   // Applied again: nothing changes.
   const again = planSettings(plan.next!, 'api-key')

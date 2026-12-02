@@ -462,25 +462,34 @@ with the owner's answers Q1-Q8 and the safe-by-default addition. Code: `src/bill
   automations, verified Q8) runs on the API key; everything else (workers, project workspaces, the
   owner's own sessions, a bot working in a project workspace) on the subscription. Settings:
   `billingBotChat` (`api-key` by default, or `subscription`) and `billingBotsOnSubscription` (bot
-  folder names that stay on the subscription; unknown names are reported).
-- **A bot's source**, in order: `subscription (no key)` while the Keychain has no
-  `anthropic-api-key` item (checked with `security find-generic-password -s anthropic-api-key`,
-  no `-w`); `subscription (override)` when listed; `subscription` when `billingBotChat` says so;
+  folder names that stay on the subscription; unknown names are reported), `billingKeychainService`
+  and `billingKeychainAccount` (the login-keychain item with the key; by default the existing
+  `loomwright-studio-api-key` / `api-key` entry, owner decision 2026-12-02).
+- **A bot's source**, in order: `subscription (no key)` while the Keychain has no such item
+  (checked with `security find-generic-password -s <service> -a <account>`, no `-w`: attributes
+  only, no dialog); `subscription (override)` when listed; `subscription` when `billingBotChat` says so;
   else `api-key`, but **only once the helper test passed** (`subscription (helper not tested yet)` /
   `(helper test failed)` otherwise).
-- **The helper test** (owner addition: safe by default). The worker runs the exact helper command
-  through `/bin/sh -c`, checks that it printed a standard key (`sk-ant-api…`; an admin key fails),
-  then makes one authenticated `GET https://api.anthropic.com/v1/models?limit=1` (no tokens, no
-  charge). `passed` (2xx) switches bots; `failed` (non-zero exit, empty or wrong output, HTTP
-  401/403) switches none and **moves every switched bot back** (auto-revert); `inconclusive` (the
-  API could not be reached, another status) switches none and keeps bots already switched. It runs
+- **The helper test** (owner addition: safe by default; unattended, failing closed). The worker
+  runs the helper's exact argv, `/usr/bin/security find-generic-password -s <service> -a <account>
+  -w`, directly (no shell, so the kill reaches `security`) with a **5 s hard timeout** (SIGKILL;
+  macOS has no `timeout(1)`), checks that it printed a standard key (`sk-ant-api…`; an admin key
+  fails), then makes one authenticated `GET https://api.anthropic.com/v1/models?limit=1` (no
+  tokens, no charge). `passed` (2xx) switches bots. `failed`: a **timeout** (the item was made by
+  another app, so macOS shows an *allow* dialog nobody answers), a non-zero exit, empty output, a
+  malformed key, or HTTP 401/403; it switches none and **moves every switched bot back**
+  (auto-revert), is logged in `billing-writes.jsonl` (`event: helper-test`, once per distinct
+  failure, even when nothing is written), and for a timeout or a denied read the panel says
+  *Keychain access needs Always Allow once* with the command to run once from a plain Terminal.
+  `inconclusive` (the API could not be reached, another status) switches none and keeps bots
+  already switched. It runs
   when the key appears, then at most every 15 min while some bot would be on the key; never without
   a Keychain item. The key exists only in that test's local variable: it is never returned, logged,
   written or shown, and every text the worker shows or logs is also scrubbed of `sk-ant-…`.
 - **The write** (the one sanctioned path; [GUARD.md](GUARD.md#settings-files-rule-3) still refuses
   agents). For each folder in `~/.orca/bots` with a `bot.json`, its `.claude/settings.local.json`
-  gets: `"apiKeyHelper": "/usr/bin/security find-generic-password -s anthropic-api-key -w"` for a
-  credit bot (only when no helper is there); that exact value removed for a subscription bot (a
+  gets: `"apiKeyHelper": "/usr/bin/security find-generic-password -s <service> -a <account> -w"` for
+  a credit bot (when no helper is there, or the plugin's own for another item); that exact value removed for a subscription bot (a
   different helper is never set over or removed, only reported); and `env.LOOMWRIGHT_UNATTENDED =
   "bot"` for **every** bot when the name is absent (Q1: so the subscription prompt gate reaches
   bots; another value is left alone and reported). Every other key keeps its value. Unparseable
@@ -505,11 +514,13 @@ with the owner's answers Q1-Q8 and the safe-by-default addition. Code: `src/bill
 - **Panel.** The Work panel, under the budget strip: an alert for each auto-revert in the last 24 h
   and each warning, and a collapsible *Billing per bot: N of M on the API key* with one row per bot
   (its source label and helper). With no key, the owner step below as a note.
-- **Owner step.** Add the key once from a plain terminal (it prompts for the value):
-  `security add-generic-password -a "$USER" -s anthropic-api-key -T /usr/bin/security -w`
-  (`-T /usr/bin/security`: the helper reads it without an *allow* dialog no bot could answer).
-  Remove it with `security delete-generic-password -s anthropic-api-key`; within 5 min every bot is
-  back on the subscription.
+- **Owner step.** The default item already exists (`loomwright-studio-api-key`, account `api-key`,
+  login keychain). It was made by another app, so its access list may not include
+  `/usr/bin/security`: if the panel says *Keychain access needs Always Allow once*, run
+  `/usr/bin/security find-generic-password -s loomwright-studio-api-key -a api-key -w >/dev/null`
+  once from a plain Terminal and click **Always Allow**; the next reconcile (within 5 min, or a
+  settings change) re-tests. Another item is chosen in Settings. Deleting the item moves every bot
+  back to the subscription within 5 min.
 - **Credit cap.** Next PR: today's spend per credit bot from its transcripts × the price table, one
   enforced total cap (`budgetCreditDailyUsd`, else $5/day or the monthly limit ÷ days, Q2-Q3), the
   owner's typed prompts warned, never blocked (Q4).

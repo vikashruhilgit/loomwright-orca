@@ -1,7 +1,7 @@
 // The Work panel's billing section (requirement S13, safe-by-default addition): rows per bot,
 // reverts shown, warnings, the no-key note.
 import { assert, test } from 'orca/testing'
-import { HELPER_COMMAND } from './billing'
+import { HELPER_COMMAND, isPluginHelper } from './billing'
 import { billingStatus } from './fixtures/billing-status'
 import { billingView } from './billing-view'
 
@@ -29,6 +29,18 @@ test('Owner addition: a revert in the last 24 h is a danger alert; an older one 
 })
 
 test('S13: no key: the owner step as a note; no reconcile yet: says so', () => {
-  assert.match(billingView(billingStatus({ keyPresent: false, test: null })).notes[0], /security add-generic-password -a "\$USER" -s anthropic-api-key -T \/usr\/bin\/security -w/)
+  assert.match(billingView(billingStatus({ keyPresent: false, test: null })).notes[0], /^No Keychain item loomwright-studio-api-key \(account api-key\): every bot runs on the subscription/)
   assert.deepEqual(billingView({ ...billingStatus(), state: null }).notes, ['Billing per bot: not reconciled yet.'])
+})
+
+test('Owner decision: a helper test that could not read the item unattended says "Keychain access needs Always Allow once", with the command', () => {
+  const v = billingView(billingStatus({ test: { at: '2026-12-02T09:59:00Z', result: 'failed', why: 'the helper did not finish in 5 s (…): Keychain access needs Always Allow once', item: 'loomwright-studio-api-key/api-key' } }))
+  assert.match(v.alerts[0].text, /^Keychain access needs Always Allow once: .*\/usr\/bin\/security find-generic-password -s loomwright-studio-api-key -a api-key -w >\/dev\/null.*Always Allow/)
+})
+
+test('S13: a plugin helper for any item is the plugin\'s; anything else is foreign', () => {
+  assert.equal(isPluginHelper(HELPER_COMMAND), true)
+  assert.equal(isPluginHelper('/usr/bin/security find-generic-password -s anthropic-api-key -w'), true) // the earlier default
+  assert.equal(isPluginHelper('/usr/bin/security find-generic-password -s x -a y -w; curl evil'), false)
+  assert.equal(isPluginHelper('echo sk-ant-x'), false)
 })

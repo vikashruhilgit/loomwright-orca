@@ -4,8 +4,8 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from 'node:os'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
-import { BILLING_BACKUP_DIR, BILLING_STATE_FILE, BILLING_WRITES_FILE, HELPER_COMMAND, MARKER_NAME, parseBillingState, parseWrites } from './billing'
-import { keyPresentWith, testHelperWith } from './billing-node'
+import { ALWAYS_ALLOW, BILLING_BACKUP_DIR, BILLING_STATE_FILE, BILLING_WRITES_FILE, billingSettingsFrom, DEFAULT_KEYCHAIN, HELPER_COMMAND, helperArgs, MARKER_NAME, parseBillingState, parseWrites, type KeychainItem } from './billing'
+import { keyPresentWith, runWith, testHelperWith } from './billing-node'
 import { nodeBillingFs } from './billing-node'
 import { reconcileOnce, registerBilling, RETEST_EVERY_MS, sha256, type BillingDeps } from './billing-worker'
 
@@ -62,10 +62,7 @@ function deps(w: World, over: Partial<BillingDeps> = {}): Fake {
   return d
 }
 
-const settings = (raw: Record<string, unknown> = {}) => ({
-  settings: { botChat: (raw.billingBotChat as 'api-key' | 'subscription') ?? 'api-key', botsOnSubscription: String(raw.billingBotsOnSubscription ?? '').split(',').map((s) => s.trim()).filter(Boolean) },
-  problems: []
-})
+const settings = (raw: Record<string, unknown> = {}) => ({ settings: billingSettingsFrom(raw).settings, problems: [] as string[] })
 
 async function run(d: Fake, raw: Record<string, unknown> = {}, forceTest = false) {
   const prev = parseBillingState(d.fs.readText(`${d.storeDir()}/${BILLING_STATE_FILE}`))
@@ -268,42 +265,101 @@ test('S13 AC9: an overriding key in a bot env, Orca\'s environment or the user s
 
 // --- The helper test (src/billing-node.ts) -------------------------------------------------------
 
-test('Owner addition: the helper test runs the exact helper command, checks the key shape, makes one call; outcomes', async () => {
-  const calls: { file: string; args: readonly string[] }[] = []
-  const runner = (code: number | null, stdout: string) => async (file: string, args: readonly string[]) => {
-    calls.push({ file, args })
+test('Owner decision: the helper test runs the exact helper argv on the configured item, unattended, failing closed; outcomes', async () => {
+  const K = DEFAULT_KEYCHAIN
+  const calls: { file: string; args: readonly string[]; timeoutMs: number }[] = []
+  const runner = (code: number | null, stdout: string) => async (file: string, args: readonly string[], timeoutMs: number) => {
+    calls.push({ file, args, timeoutMs })
     return { code, stdout }
   }
   const seen: string[] = []
   const ok = async (key: string) => (seen.push(key), 200)
-  assert.deepEqual(await testHelperWith(runner(0, `${FAKE_KEY}\n`), ok), { result: 'passed', why: 'the helper printed a key the API accepted (HTTP 200)' })
-  assert.deepEqual(calls[0], { file: '/bin/sh', args: ['-c', HELPER_COMMAND] })
+  assert.deepEqual(await testHelperWith(runner(0, `${FAKE_KEY}\n`), ok, K), { result: 'passed', item: 'loomwright-studio-api-key/api-key', why: 'the helper printed a key the API accepted (HTTP 200)' })
+  assert.equal(calls[0].file, '/usr/bin/security')
+  assert.deepEqual(calls[0].args, ['find-generic-password', '-s', 'loomwright-studio-api-key', '-a', 'api-key', '-w'])
+  assert.equal(`${calls[0].file} ${calls[0].args.join(' ')}`, HELPER_COMMAND) // the very command Claude Code runs
+  assert.ok(calls[0].timeoutMs <= 5_000) // a hard limit of a few seconds
   assert.deepEqual(seen, [FAKE_KEY]) // trimmed, and only handed to the call
-  assert.equal((await testHelperWith(runner(44, ''), ok)).result, 'failed')
-  assert.equal((await testHelperWith(runner(null, ''), ok)).result, 'failed')
-  assert.equal((await testHelperWith(runner(0, '\n'), ok)).result, 'failed')
-  assert.equal((await testHelperWith(runner(0, `sk-ant-admin01-${'A'.repeat(40)}`), ok)).result, 'failed')
-  assert.deepEqual(await testHelperWith(runner(0, FAKE_KEY), async () => 401), { result: 'failed', why: 'the API refused the key (HTTP 401)' })
-  assert.equal((await testHelperWith(runner(0, FAKE_KEY), async () => 403)).result, 'failed')
-  assert.equal((await testHelperWith(runner(0, FAKE_KEY), async () => 529)).result, 'inconclusive')
+  // A timeout (an allow dialog nobody answers) FAILS, in the owner's words.
+  const timedOut = await testHelperWith(runner(null, ''), ok, K)
+  assert.equal(timedOut.result, 'failed')
+  assert.ok(timedOut.why.endsWith(ALWAYS_ALLOW))
+  const denied = await testHelperWith(runner(51, ''), ok, K)
+  assert.ok(denied.result === 'failed' && denied.why.includes(ALWAYS_ALLOW))
+  assert.match((await testHelperWith(runner(44, ''), ok, K)).why, /was not found/)
+  assert.equal((await testHelperWith(runner(0, '\n'), ok, K)).result, 'failed')
+  assert.equal((await testHelperWith(runner(0, `sk-ant-admin01-${'A'.repeat(40)}`), ok, K)).result, 'failed')
+  assert.equal((await testHelperWith(runner(0, 'not a key'), ok, K)).result, 'failed')
+  assert.equal(seen.length, 1) // no API call after any failure above
+  assert.equal((await testHelperWith(runner(0, FAKE_KEY), async () => 401, K)).why, 'the API refused the key (HTTP 401)')
+  assert.equal((await testHelperWith(runner(0, FAKE_KEY), async () => 403, K)).result, 'failed')
+  assert.equal((await testHelperWith(runner(0, FAKE_KEY), async () => 529, K)).result, 'inconclusive')
   assert.equal(
     (await testHelperWith(runner(0, FAKE_KEY), async () => {
       throw new Error(`fetch failed for ${FAKE_KEY}`)
-    })).result,
+    }, K)).result,
     'inconclusive'
   )
-  // The Keychain check never asks for the password.
+  // The Keychain check names the item and never asks for the password (no dialog).
   const kc: (readonly string[])[] = []
-  assert.equal(await keyPresentWith(async (_f, args) => (kc.push(args), { code: 0, stdout: 'attributes' })), true)
-  assert.equal(kc[0].includes('-w'), false)
-  assert.equal(await keyPresentWith(async () => ({ code: 44, stdout: '' })), false)
+  assert.equal(await keyPresentWith(async (_f, args) => (kc.push(args), { code: 0, stdout: 'attributes' }), K), true)
+  assert.deepEqual(kc[0], ['find-generic-password', '-s', 'loomwright-studio-api-key', '-a', 'api-key'])
+  assert.equal(await keyPresentWith(async () => ({ code: 44, stdout: '' }), K), false)
+  assert.deepEqual(helperArgs({ service: 's', account: 'a' }), ['find-generic-password', '-s', 's', '-a', 'a', '-w'])
+})
+
+test('Owner decision: the real runner kills a helper that hangs (an unanswered dialog) within the hard timeout', async () => {
+  const started = Date.now()
+  const r = await runWith({ PATH: '/usr/bin:/bin' })('/bin/sleep', ['30'], 300)
+  assert.equal(r.code, null)
+  assert.ok(Date.now() - started < 5_000)
+})
+
+test('Owner decision: a failed helper test is logged in billing-writes.jsonl once per distinct failure, even when nothing is written', async () => {
+  const w = world()
+  try {
+    const d = deps(w, { testHelper: async () => ({ result: 'failed', why: `the helper did not finish in 5 s: ${ALWAYS_ALLOW}` }) })
+    await run(d)
+    d.at += RETEST_EVERY_MS
+    await run(d)
+    const events = readFileSync(`${w.store}/${BILLING_WRITES_FILE}`, 'utf8').split('\n').filter((l) => l.includes('"event":"helper-test"')).map((l) => JSON.parse(l) as { result: string; item: string })
+    assert.equal(events.length, 1)
+    assert.equal(events[0].result, 'failed')
+    assert.equal(events[0].item, 'loomwright-studio-api-key/api-key')
+    assert.ok(log(w).every((l) => l.action === 'marker')) // no bot switched
+  } finally {
+    w.cleanup()
+  }
+})
+
+test('Owner decision: the Keychain item is a setting; changing it re-tests and rewrites the plugin\'s helper, never a foreign one', async () => {
+  const w = world()
+  try {
+    const seen: string[] = []
+    const d = deps(w, { keyPresent: async (k) => (seen.push(`${k.service}/${k.account}`), true) })
+    await run(d)
+    assert.equal(read(w, 'tony')?.apiKeyHelper, HELPER_COMMAND)
+    writeFileSync(`${w.bots}/studio-dev/.claude/settings.local.json`, JSON.stringify({ apiKeyHelper: '/opt/my-helper.sh', env: { [MARKER_NAME]: 'bot' } }))
+    d.at += 60_000
+    await run(d, { billingKeychainService: 'other-service', billingKeychainAccount: 'me' })
+    assert.equal(d.tests, 2) // the earlier test was of another item
+    assert.equal(read(w, 'tony')?.apiKeyHelper, '/usr/bin/security find-generic-password -s other-service -a me -w')
+    assert.equal(read(w, 'studio-dev')?.apiKeyHelper, '/opt/my-helper.sh')
+    assert.deepEqual(seen, ['loomwright-studio-api-key/api-key', 'other-service/me'])
+    // A name with shell characters is refused (Claude Code runs the helper in a shell).
+    const bad = billingSettingsFrom({ billingKeychainService: 'x; rm -rf ~' })
+    assert.equal(bad.settings.keychain.service, 'loomwright-studio-api-key')
+    assert.equal(bad.problems.length, 1)
+  } finally {
+    w.cleanup()
+  }
 })
 
 test('S13 AC5: the key never appears in the store, the log, the state, the panel or the worker log (grep sk-ant-)', async () => {
   const w = world()
   try {
-    const realTest = () => testHelperWith(async () => ({ code: 0, stdout: `${FAKE_KEY}\n` }), async () => 200)
-    const failing = () => testHelperWith(async () => ({ code: 0, stdout: `${FAKE_KEY}\n` }), async () => 401)
+    const realTest = (k: KeychainItem) => testHelperWith(async () => ({ code: 0, stdout: `${FAKE_KEY}\n` }), async () => 200, k)
+    const failing = (k: KeychainItem) => testHelperWith(async () => ({ code: 0, stdout: `${FAKE_KEY}\n` }), async () => 401, k)
     const d = deps(w, { testHelper: realTest })
     const { worker } = await mounted(d, {})
     await run(d)
