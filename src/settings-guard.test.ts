@@ -423,6 +423,30 @@ test('budget: agents are refused writes to usage-budget.json, usage-budget-setti
   }
 })
 
+// Billing source per bot (requirement S13): the plugin worker is the ONLY writer of a bot home's
+// `.claude/settings.local.json` (apiKeyHelper, the marker) and of its log, state and backups in the
+// store. Agents, bots included, stay refused; reading stays allowed.
+test('billing: agents are refused writes to a bot home\'s settings and to billing-writes.jsonl, billing-state.json and billing-backups/', () => {
+  const targets = [
+    `${HOME}/.orca/bots/lw-dev/.claude/settings.local.json`,
+    `${HOME}/.orca/bots/tony/.claude/settings.json`,
+    `${MAC}/billing-writes.jsonl`,
+    `${MAC}/billing-state.json`,
+    `${MAC}/billing-backups/lw-dev.0123456789abcdef.settings.local.json`
+  ]
+  for (const at of targets) {
+    assert.ok(settingsWriteDenial('Write', { file_path: at, content: '{"apiKeyHelper":"echo x"}' }, ctx()), `Write ${at}`)
+    assert.ok(settingsWriteDenial('Edit', { file_path: at, old_string: 'a', new_string: 'b' }, ctx()), `Edit ${at}`)
+    assert.ok(bash(`echo '{}' > "${at}"`), `> ${at}`)
+    assert.ok(bash(`printf x >> "${at}"`), `>> ${at}`)
+    assert.ok(bash(`rm "${at}"`), `rm ${at}`)
+    // From inside the bot home too (a bot session's own cwd).
+    assert.ok(bash(`echo '{}' > .claude/settings.local.json`, `${HOME}/.orca/bots/lw-dev`), 'relative, in the bot home')
+    assert.equal(bash(`cat "${at}"`), null, `cat ${at}`)
+    assert.equal(settingsWriteDenial('Read', { file_path: at }, ctx()), null, `Read ${at}`)
+  }
+})
+
 test('budget: the CLI runs: its command line does not name the store folder, so record / plan / fit are not refused', () => {
   for (const command of [
     `node ${CHECKOUT}/cli/lib/cli/src/budget.js record --kind automate-item --repo o/r --run r1 --session abc --files 7 --phases 3 --ok true`,

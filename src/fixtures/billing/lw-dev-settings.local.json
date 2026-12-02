@@ -1,0 +1,5 @@
+{
+  "env": {
+    "OTEL_RESOURCE_ATTRIBUTES": "service.name=fixture-bot,team=fixture"
+  }
+}

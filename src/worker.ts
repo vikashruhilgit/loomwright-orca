@@ -90,6 +90,8 @@ import { hostChildEnv, loginName } from './child-env'
 import { registerWork, type WorkDeps } from './work-worker'
 import { registerReceivers, type ReceiversDeps } from './receivers-worker'
 import { parseItemList, parseItemShow, registerProposals, type ProposalsDeps } from './proposals-worker'
+import { registerBilling, type BillingDeps } from './billing-worker'
+import { callModels, keyPresentWith, nodeBillingFs, readUserSettings, runWith, testHelperWith } from './billing-node'
 
 /** How often the worker reads the bots' items for phone-approval answers. */
 const PROPOSALS_REFRESH_MS = 60_000
@@ -124,6 +126,9 @@ export type WorkerDeps = {
   /** The daily usage budget: probe timer, settings mirror, `budget.status` (src/budget-worker.ts);
    *  absent: not registered. */
   budget?: BudgetDeps
+  /** Billing source per bot: the sanctioned bot-home writer (src/billing-worker.ts, S13). Absent
+   *  under `orca plugin check` (never the real bot homes or store) and in tests that do not ask. */
+  billing?: BillingDeps
   /** The handoff receivers list and its mirror (src/receivers-worker.ts); absent: not registered. */
   receivers?: ReceiversDeps
   /** Phone approval: the item reads and the audit log (src/proposals-worker.ts); absent: not
@@ -424,6 +429,7 @@ export function activateWith(orca: OrcaWorkerApi, deps: WorkerDeps): () => void 
   }
 
   const budget = deps.budget ? registerBudget(orca, deps.budget) : null
+  const billing = deps.billing ? registerBilling(orca, deps.billing) : null
 
   orca.hooks.on('agent.tool.before', (event) => {
     const byId = workspaceOfHookId(event.workspaceId)
@@ -782,6 +788,7 @@ export function activateWith(orca: OrcaWorkerApi, deps: WorkerDeps): () => void 
     if (timer) clearInterval(timer)
     timer = null
     budget?.stop()
+    billing?.stop()
     proposals?.stop()
   }
 }
@@ -899,6 +906,24 @@ function realBudgetDeps(): BudgetDeps {
   }
 }
 
+/** The billing writer's real reaches: the bot homes, the Keychain item's existence, the helper
+ *  test (src/billing-node.ts). The children get the host's child env (USER set, IPC vars dropped). */
+function realBillingDeps(): BillingDeps {
+  const home = homedir()
+  const run = runWith(hostChildEnv())
+  return {
+    botsDir: `${home}/.orca/bots`,
+    storeDir: realStoreDir,
+    fs: nodeBillingFs(),
+    keyPresent: () => keyPresentWith(run),
+    testHelper: () => testHelperWith(run, callModels),
+    now: () => Date.now(),
+    timers: true,
+    hostEnvNames: Object.keys(process.env),
+    userSettingsText: () => readUserSettings(home)
+  }
+}
+
 function harnessStoreDir(): string {
   throw new Error('orca plugin check: the worker runs on a mock host, so no store is written')
 }
@@ -931,6 +956,8 @@ export default function activate(orca: OrcaWorkerApi): void {
     work: realWorkDeps(),
     // Never the real store under `orca plugin check` (src/budget-worker.ts isPluginHarness).
     budget: isPluginHarness(process.env) ? harnessBudgetDeps() : realBudgetDeps(),
+    // Never under `orca plugin check`: it would write the real bot homes and store.
+    billing: isPluginHarness(process.env) ? undefined : realBillingDeps(),
     receivers: {
       // Never the real store under `orca plugin check`: the mirror is then not written.
       storeDir: isPluginHarness(process.env)

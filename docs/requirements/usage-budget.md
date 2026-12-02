@@ -1,6 +1,7 @@
 # Requirement: daily usage budget
 
-Status: the MVP is built ([BUDGET.md](../BUDGET.md)); **S13 and S6 are next, requirement only**.
+Status: the MVP is built ([BUDGET.md](../BUDGET.md)); **S13 is in build** (the owner answered Q1-Q8,
+[below](#owner-answers-to-q1-q8-2026-12-02-via-tony-binding)); S6 waits for an admin key (Q5).
 Written 2026-11-30 with Loomwright's `/product-owner`;
 revised the same day with the owner's answers (decisions D1-D9) and new stories S9-S13, and again
 with D10-D12 (budget days at the weekly reset's time, an adaptive cap, a suggested credit cap).
@@ -742,8 +743,8 @@ environment, an unparseable settings file, an unknown override name.
   theirs; a helper with a different value is never removed and is reported.
 - [ ] Every write appends one `billing-writes.jsonl` line; `~/.claude/settings.json`,
   `~/.claude/settings.local.json` and every workspace's settings are unchanged (sha256 before/after).
-- [ ] The worker never runs `security … -w`; the key never appears in the store, logs, panel or a
-  reason (test greps for `sk-ant-`).
+- [ ] The worker runs `security … -w` only inside the helper test (owner addition); the key never
+  appears in the store, logs, panel or a reason (test greps for `sk-ant-`).
 - [ ] Agents are still refused editing a bot's `.claude/settings.local.json` and the log; no request
   handler or CLI command triggers the write (tests pin both).
 - [ ] Given a credit bot transcript fixture with known usage, the estimate equals tokens × price per
@@ -757,7 +758,6 @@ environment, an unparseable settings file, an unknown override name.
 #### Non-goals
 - Work on an API key (no worker, workspace or `~/.claude/settings.json` change).
 - Reading, storing or rotating the key; adding it to the Keychain (the owner does).
-- Writing the `LOOMWRIGHT_UNATTENDED` marker (Q1).
 - Changing Orca (no per-bot auth field exists; issue #3 still open).
 
 #### Owner decisions
@@ -861,20 +861,26 @@ MVP status: built ([BUDGET.md](../BUDGET.md)).
    `"apiKeySource": "apiKeyHelper"`, an orchestration worker's shows `"none"`; both lines in the
    build PR.
 
-## Open questions
+## Owner answers to Q1-Q8 (2026-12-02, via Tony; binding)
 
-For the owner (via Tony), raised by D13; the build does not guess these:
-
-| # | Question | Why it matters |
+| # | Question | Answer |
 | --- | --- | --- |
-| Q1 | Should the same sanctioned write also add `"LOOMWRIGHT_UNATTENDED": "bot"` to each bot's `env`? | No bot home has it today, so S3's **subscription** gate does not reach bots (the panel says so). S13's credit gate does not need it (it reads `cwd`). |
-| Q2 | With no `budgetCreditDailyUsd` set, does D12's suggestion ($5/day, or monthly limit ÷ days) **enforce**? | This doc reads "the credit cap is enforced" that way (D12, S13); the alternative is no credit cap until set. |
-| Q3 | One total cap across credit bots (plus the optional per-bot cap), or per bot only? | Decides who pauses when one busy bot spends the day's credit. |
-| Q4 | Over the credit cap, are the owner's own messages to a credit bot paused too? | S3 counts every bot prompt as new work; D3 says the owner is never blocked. A bot chat is both. |
-| Q5 | Will a Console admin key be provisioned, and should the bill be read per key or for the org? | S6 needs it; the Admin API's per-key split and lag are unverified. |
-| Q6 | Is the key added with `security add-generic-password` (as in Owner steps)? | An item made in Keychain Access may make `security` show an *allow* dialog that no unattended bot can answer; the helper then fails and the bot stops (no subscription fallback). |
-| Q7 | A bot working in a project workspace (cwd outside its home) counts as **work** (subscription). Right? | D13 defines bot chat by cwd; such sessions get no helper. |
-| Q8 | Is a bot automation's session always in the bot home? | D13 includes automations; Orca's automation rows carry `bot.runsIn: new \| chat` and a folder workspace id, so the cwd is checked live at build (`lsof`). |
+| Q1 | Should the same sanctioned write also add `"LOOMWRIGHT_UNATTENDED": "bot"` to each bot's `env`? | **Yes**, merged, for **every** bot (credit or subscription), so S3's subscription gate reaches bots. |
+| Q2 | With no `budgetCreditDailyUsd` set, does D12's suggestion **enforce**? | **Yes**: $5/day, or the monthly limit ÷ days in the month. |
+| Q3 | One total cap across credit bots, or per bot only? | **One total** daily credit cap across credit bots (the optional per-bot cap stays). |
+| Q4 | Over the credit cap, are the owner's own messages to a credit bot paused too? | **No**: never block the owner's typed prompts to a credit bot; warn only. |
+| Q5 | Admin key? | **Not for now**: the transcript estimate is the source; the Admin API path (S6) only "if a key appears". |
+| Q6 | How is the key added? | `security add-generic-password -a "$USER" -s anthropic-api-key -T /usr/bin/security -w` (the owner). |
+| Q7 | A bot working in a project workspace counts as work? | **Yes**: the session's folder decides (bot home = credit, project workspace = subscription). |
+| Q8 | Is a bot automation's session always in the bot home? | Verified at build (2026-12-02): `Hourly sweep` run 84 (bot tony, `runsIn: new`) has `cwd` `~/.orca/bots/tony` on all 147 transcript lines, `entrypoint: orca`; live bot sessions (`lsof -d cwd`) sit in their bot homes. |
+
+**Owner addition (same day): switching is safe by default.** A bot is switched to the key only after
+a **helper test** passes: the worker runs the exact helper command, checks the printed key's shape
+(`sk-ant-api…`, never logged or kept) and makes one tiny authenticated API call (`GET /v1/models?limit=1`,
+no tokens). If a switched bot's helper test later fails, the worker removes that bot's `apiKeyHelper`
+(back to the subscription), logs it in `billing-writes.jsonl` and shows it in the panel. Never leave
+a bot failing. This replaces S13's "the worker never runs `security … -w`": the worker runs it only
+inside the helper test, and the key never leaves that test.
 
 One verification step remains, written as an AC: S13's live `apiKeySource` check.
 

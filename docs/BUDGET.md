@@ -16,7 +16,8 @@ What is built so far:
 | The probe on the plugin worker's timer, the cache, the settings mirror, `budget.status`, fail-open warnings | built (this doc) |
 | Enforcement (Claude Code `UserPromptSubmit` / `PreToolUse`, Orca `agent.launch.before` / `agent.prompt.before` / `agent.tool.before`), `worker` history lines | built (this doc); the prompt gate needs `install.sh` re-run by the owner |
 | The Work panel strip, start-what-fits plan lines in `budget.status`, migration from `~/.local/share/usage-budget` | built (this doc) |
-| Billing source per bot (D13): bot chats on an API key, an enforced credit cap, the bill from an admin key | planned ([below](#planned-billing-source-per-bot-d13); S13, S6) |
+| Billing source per bot (D13): the sanctioned bot-home writer, helper test and auto-revert, the panel rows | built ([below](#billing-source-per-bot-d13); S13) |
+| The enforced credit cap (S13), the bill from an admin key (S6) | next PR; S6 only if an admin key appears (Q5) |
 
 Enforcement reads the cache only: no gate calls `claude` or the API, and no gate stops work that
 is already running.
@@ -50,7 +51,7 @@ imports nothing from Node or Orca, and is compiled into `cli/lib` (and, with enf
 | no cache, unreadable cache, no store, no good reading yet, or the last good reading older than `budgetStaleMinutes` | `allow-stale`, `warning` set (fail open) |
 | `u ≥ f` | unattended new work `pause`, `binding: weekly-floor`, `resumeAt` = the week's reset |
 | `u - d ≥ c` | unattended new work `pause`, `binding: daily`, `resumeAt` = the end of today's budget day |
-| a credit cap set, a credit reading for today, and spend ≥ cap | unattended new work `pause`, `binding: credit`, `resumeAt` = next local midnight (credit is billed by calendar day; no credit source exists yet: [planned](#planned-billing-source-per-bot-d13)) |
+| a credit cap set, a credit reading for today, and spend ≥ cap | unattended new work `pause`, `binding: credit`, `resumeAt` = next local midnight (credit is billed by calendar day; no credit source exists yet: [planned](#billing-source-per-bot-d13)) |
 | any of the three, attended | `warn` with the same reason (D3: the owner is never blocked) |
 | any of the three, `kind: 'tool'` | `allow` (running steps finish) |
 | `kind: 'status'` | what unattended new work would get (the panel and `budget status`) |
@@ -450,32 +451,70 @@ document: it is why every estimate carries a confidence.
 
 A planner says what it queued: `{"v":1,"event":"plan","at":"…","runId":"…","queued":["…"],"reason":"…"}`.
 
-## Planned: billing source per bot (D13)
+## Billing source per bot (D13)
 
-Not built. Requirement: S13 and S6 in
-[usage-budget.md](requirements/usage-budget.md#s13-billing-source-per-bot-applied-and-capped-next-d13).
+Requirement: S13 in [usage-budget.md](requirements/usage-budget.md#s13-billing-source-per-bot-applied-and-capped-next-d13),
+with the owner's answers Q1-Q8 and the safe-by-default addition. Code: `src/billing.ts` (pure rules),
+`src/billing-worker.ts` (the writer), `src/billing-node.ts` (Keychain check, helper test),
+`src/billing-view.ts` (the panel).
 
-- **Who pays.** Bot chats (cwd `~/.orca/bots/<bot>`, their automations included) run on an API key;
-  work (workers, project workspaces, the owner's own sessions) runs on the subscription. Settings:
-  `billingBotChat` (`api-key` by default) and `billingBotsOnSubscription` (the per-bot override).
-  With no key in the Keychain (service `anthropic-api-key`), everything runs on the subscription.
-- **How it is applied.** The plugin worker writes `"apiKeyHelper": "/usr/bin/security
-  find-generic-password -s anthropic-api-key -w"` into each credit bot's
-  `.claude/settings.local.json`, merged with what is there, and removes its own value from the
-  others. Every write is logged to `<plugin store>/billing-writes.jsonl`. It never writes
-  `~/.claude/settings.json` and never reads the key. Agents stay refused editing these files.
+- **Who pays.** A session's folder decides (Q7): a bot home `~/.orca/bots/<bot>` (its chats and
+  automations, verified Q8) runs on the API key; everything else (workers, project workspaces, the
+  owner's own sessions, a bot working in a project workspace) on the subscription. Settings:
+  `billingBotChat` (`api-key` by default, or `subscription`) and `billingBotsOnSubscription` (bot
+  folder names that stay on the subscription; unknown names are reported).
+- **A bot's source**, in order: `subscription (no key)` while the Keychain has no
+  `anthropic-api-key` item (checked with `security find-generic-password -s anthropic-api-key`,
+  no `-w`); `subscription (override)` when listed; `subscription` when `billingBotChat` says so;
+  else `api-key`, but **only once the helper test passed** (`subscription (helper not tested yet)` /
+  `(helper test failed)` otherwise).
+- **The helper test** (owner addition: safe by default). The worker runs the exact helper command
+  through `/bin/sh -c`, checks that it printed a standard key (`sk-ant-api…`; an admin key fails),
+  then makes one authenticated `GET https://api.anthropic.com/v1/models?limit=1` (no tokens, no
+  charge). `passed` (2xx) switches bots; `failed` (non-zero exit, empty or wrong output, HTTP
+  401/403) switches none and **moves every switched bot back** (auto-revert); `inconclusive` (the
+  API could not be reached, another status) switches none and keeps bots already switched. It runs
+  when the key appears, then at most every 15 min while some bot would be on the key; never without
+  a Keychain item. The key exists only in that test's local variable: it is never returned, logged,
+  written or shown, and every text the worker shows or logs is also scrubbed of `sk-ant-…`.
+- **The write** (the one sanctioned path; [GUARD.md](GUARD.md#settings-files-rule-3) still refuses
+  agents). For each folder in `~/.orca/bots` with a `bot.json`, its `.claude/settings.local.json`
+  gets: `"apiKeyHelper": "/usr/bin/security find-generic-password -s anthropic-api-key -w"` for a
+  credit bot (only when no helper is there); that exact value removed for a subscription bot (a
+  different helper is never set over or removed, only reported); and `env.LOOMWRIGHT_UNATTENDED =
+  "bot"` for **every** bot when the name is absent (Q1: so the subscription prompt gate reaches
+  bots; another value is left alone and reported). Every other key keeps its value. Unparseable
+  JSON, or a top level or `env` that is not an object, is left untouched and reported. Writes are
+  atomic (temp + rename) and only when the content changes. Never the user's Claude settings or a
+  workspace's.
+- **When.** On the worker's start, on any settings change, and every 5 min (which notices the
+  Keychain item appearing, which forces a helper test, or going, which moves every bot back). No
+  request handler, CLI command or argument runs it: `billing.status` only reads (tests pin both).
+  Not under `orca plugin check`.
+- **Log and backups** in the store (agents refused): `billing-writes.jsonl`, one line per write
+  `{v, at, bot, action: set|remove|marker, actions, beforeSha256, afterSha256, reason, backup}`
+  (`reason` says why: the setting, no Keychain item, the override, or `auto-revert: helper test
+  failed (…)`); `billing-backups/<bot>.<sha16>.settings.local.json`, the file before the write;
+  `billing-state.json`, the last reconcile (each bot's source, helper and warnings, the last helper
+  test, recent auto-reverts).
 - **What Claude Code does with it.** The helper wins over the subscription login but loses to an
-  `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` anywhere in the session's env (the panel warns). It
-  is re-run every 5 min (the 2.1.333 default; `CLAUDE_CODE_API_KEY_HELPER_TTL_MS` changes it) and on
-  a 401. If it fails, the bot's requests fail: there is no fallback to the subscription.
-- **Caps.** A credit bot's spend today is its transcripts' tokens × the price table, or the Admin
-  API's bill when an admin key is present and the bill is higher. At the credit cap, credit bots'
-  new prompts are blocked and running turns finish. The subscription caps stay as they are. A credit
-  session does not move the weekly reading, but subscription bots and the owner's own sessions
-  still count toward it.
-- **Panel.** Per bot: its source, today's credit spend vs the cap, and its share of subscription use.
-- **Proof in the build PR.** A bot-home session's init event shows `apiKeySource: "apiKeyHelper"`;
-  a worker's shows `"none"`.
+  `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN` anywhere in the session's env: the panel warns for
+  one in a bot's settings `env`, in Orca's own environment, or in the user's Claude settings `env`
+  (names only). Claude Code re-runs the helper every 5 min (the 2.1.333 default) and on a 401; a
+  failing helper fails the bot's requests with no fallback, which is why a failed test reverts.
+- **Panel.** The Work panel, under the budget strip: an alert for each auto-revert in the last 24 h
+  and each warning, and a collapsible *Billing per bot: N of M on the API key* with one row per bot
+  (its source label and helper). With no key, the owner step below as a note.
+- **Owner step.** Add the key once from a plain terminal (it prompts for the value):
+  `security add-generic-password -a "$USER" -s anthropic-api-key -T /usr/bin/security -w`
+  (`-T /usr/bin/security`: the helper reads it without an *allow* dialog no bot could answer).
+  Remove it with `security delete-generic-password -s anthropic-api-key`; within 5 min every bot is
+  back on the subscription.
+- **Credit cap.** Next PR: today's spend per credit bot from its transcripts × the price table, one
+  enforced total cap (`budgetCreditDailyUsd`, else $5/day or the monthly limit ÷ days, Q2-Q3), the
+  owner's typed prompts warned, never blocked (Q4).
+- **Proof after merge (live check).** A bot-home session's init event shows `apiKeySource:
+  "apiKeyHelper"`; a worker's shows `"none"`.
 
 ## Planning within the budget (S11)
 
