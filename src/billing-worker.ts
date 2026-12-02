@@ -31,17 +31,22 @@ import {
   writeLine,
   type BillingSettings,
   type BillingState,
+  type CreditSpend,
   type BotRow,
   type HelperTest,
   type KeychainItem,
   type WriteLine
 } from './billing'
 import type { BillingStatus } from './billing-protocol'
+import { AUTOMATION_HEAD, creditCap, keySpans, normalizePrompt, projectSlug, sumCosts, transcriptCosts } from './billing-credit'
+import { budgetSettingsFrom, effectiveTimezone, localDate, localDayStart, nextLocalMidnight, type BudgetSettings } from './budget'
 
 /** How often the timer reconciles (the Keychain check is one `security` call without `-w`). */
 export const RECONCILE_EVERY_MS = 5 * 60_000
 /** How long a helper test result stands before it is run again. */
 export const RETEST_EVERY_MS = 15 * 60_000
+/** How often the credit spend is re-estimated while a bot is (or was today) on the key. */
+export const CREDIT_EVERY_MS = 60_000
 /** Reverts kept in the state file for the panel. */
 const MAX_REVERTS = 20
 
@@ -52,9 +57,11 @@ export type BillingFs = {
   createExclusive(path: string, text: string): boolean
   appendText(path: string, text: string): void
   mkdirp(path: string): void
-  /** Folder names in `path` ([] when unreadable). */
+  /** Entry names in `path`, files and folders ([] when unreadable). */
   listDirs(path: string): string[]
   exists(path: string): boolean
+  /** Modification time, epoch ms; null when absent. */
+  mtimeMs(path: string): number | null
 }
 
 export type BillingDeps = {
@@ -73,7 +80,12 @@ export type BillingDeps = {
   hostEnvNames: string[]
   /** `~/.claude/settings.json`, read only, for an overriding key in its `env`; absent: unknown. */
   userSettingsText?: () => string | null
+  /** `~/.claude/projects`: the credit bots' transcripts (read only). Absent: no credit estimate. */
+  projectsDir?: string
 }
+
+/** Parsed transcript costs kept between estimates, by file: reread only when the file changed. */
+export type CostCache = Map<string, { mtime: number; window: string; costs: Map<string, number> }>
 
 export function sha256(text: string): string {
   return createHash('sha256').update(text, 'utf8').digest('hex')
@@ -108,6 +120,11 @@ export type ReconcileInput = {
   test: HelperTest | null
   /** Run the test even when the last one is recent (the key just appeared). */
   forceTest: boolean
+  /** The budget settings: the zone for the credit day (the cap itself is the hook's). */
+  budget?: BudgetSettings
+  /** Hashes of the enabled automations' prompts (Q4), carried into the state for the hook. */
+  automationHashes?: string[]
+  cache?: CostCache
 }
 
 export type ReconcileResult = { state: BillingState; writes: WriteLine[] }
@@ -199,9 +216,92 @@ export async function reconcileOnce(deps: BillingDeps, input: ReconcileInput): P
   for (const name of OVERRIDING_ENV) if (userEnv.includes(name)) warnings.push(`${name} is set in ~/.claude/settings.json env: it overrides every bot's apiKeyHelper`)
   if (test && test.result !== 'passed' && keyPresent) warnings.unshift(`API key helper test ${test.result}: ${test.why}`)
 
-  const state: BillingState = { v: 1, writtenAt: at, keyPresent, test, bots: rows, warnings, reverts: reverts.slice(-MAX_REVERTS) }
+  const state: BillingState = {
+    v: 1,
+    writtenAt: at,
+    keyPresent,
+    test,
+    bots: rows,
+    warnings,
+    reverts: reverts.slice(-MAX_REVERTS),
+    credit: null,
+    automationHashes: input.automationHashes ?? prev?.automationHashes ?? []
+  }
+  state.credit = estimateCredit(deps, { bots, budget: input.budget ?? budgetSettingsFrom({}).settings, cache: input.cache })
   deps.fs.writeAtomic(`${store}/${BILLING_STATE_FILE}`, `${JSON.stringify(state, null, 2)}\n`)
   return { state, writes }
+}
+
+/** Today's credit spend (S13): for each bot that was on the key at some time today (its `set` /
+ *  `remove` writes), the priced usage of its transcripts in those spans. Null without a
+ *  transcripts folder. Exported for tests. */
+export function estimateCredit(deps: BillingDeps, input: { bots: string[]; budget: BudgetSettings; cache?: CostCache }): CreditSpend | null {
+  if (!deps.projectsDir) return null
+  const now = deps.now()
+  const zone = effectiveTimezone(input.budget.timezone).zone
+  const dayStart = localDayStart(now, zone)
+  const writes = parseWrites(deps.fs.readText(`${deps.storeDir()}/${BILLING_WRITES_FILE}`))
+  const cache = input.cache ?? new Map()
+  const perBot: CreditSpend['perBot'] = {}
+  const errors: string[] = []
+  let total = 0
+  for (const bot of input.bots) {
+    const spans = keySpans(writes, bot, dayStart, now)
+    if (!spans.length) continue
+    const window = spans.map((s) => `${s.from}-${s.to === now ? 'open' : s.to}`).join(',')
+    const counts = (t: number) => spans.some((s) => t >= s.from && t <= (s.to === now ? Infinity : s.to))
+    const dir = `${deps.projectsDir}/${projectSlug(`${deps.botsDir}/${bot}`)}`
+    const files: string[] = []
+    for (const name of deps.fs.listDirs(dir)) {
+      if (name.endsWith('.jsonl')) files.push(`${dir}/${name}`)
+      else for (const sub of deps.fs.listDirs(`${dir}/${name}/subagents`)) if (sub.endsWith('.jsonl')) files.push(`${dir}/${name}/subagents/${sub}`)
+    }
+    const costs = new Map<string, number>()
+    let read = 0
+    for (const file of files) {
+      const mtime = deps.fs.mtimeMs(file)
+      if (mtime === null || mtime < spans[0].from) continue
+      read++
+      let hit = cache.get(file)
+      if (!hit || hit.mtime !== mtime || hit.window !== window) {
+        const text = deps.fs.readText(file)
+        if (text === null) {
+          errors.push(`${bot}: a transcript could not be read`)
+          continue
+        }
+        hit = { mtime, window, costs: transcriptCosts(text, counts) }
+        cache.set(file, hit)
+      }
+      for (const [id, usd] of hit.costs) costs.set(id, usd)
+    }
+    const usd = sumCosts(costs)
+    perBot[bot] = { usd, since: new Date(spans[0].from).toISOString(), files: read }
+    total += usd
+  }
+  return { date: localDate(now, zone), at: new Date(now).toISOString(), timezone: zone, totalUsd: Math.round(total * 1e6) / 1e6, perBot, source: 'token-estimate', errors }
+}
+
+/** Re-estimates the credit spend into the state file (the 60 s timer between reconciles). */
+export function refreshCredit(deps: BillingDeps, budget: BudgetSettings, cache?: CostCache): CreditSpend | null {
+  const file = `${deps.storeDir()}/${BILLING_STATE_FILE}`
+  const state = parseBillingState(deps.fs.readText(file))
+  if (!state) return null
+  const credit = estimateCredit(deps, { bots: state.bots.map((b) => b.name), budget, cache })
+  deps.fs.writeAtomic(file, `${JSON.stringify({ ...state, credit }, null, 2)}\n`)
+  return credit
+}
+
+/** The hashes the hook compares a bot prompt with (Q4): each prompt, whitespace folded, in full and
+ *  its first AUTOMATION_HEAD characters. */
+export function automationHashes(prompts: readonly string[]): string[] {
+  const out = new Set<string>()
+  for (const p of prompts) {
+    const text = normalizePrompt(p)
+    if (!text) continue
+    out.add(sha256(text))
+    out.add(sha256(text.slice(0, AUTOMATION_HEAD)))
+  }
+  return [...out].sort()
 }
 
 /** A copy of `text` in the store before it is replaced, named by bot and content hash (written once
@@ -215,7 +315,11 @@ function backupOf(deps: BillingDeps, store: string, bot: string, text: string): 
 
 export function registerBilling(orca: OrcaWorkerApi, deps: BillingDeps): { stop(): void } {
   let settings: BillingSettings = billingSettingsFrom({}).settings
+  let budget: BudgetSettings = budgetSettingsFrom({}).settings
   let problems: string[] = []
+  let hashes: string[] | undefined
+  const cache: CostCache = new Map()
+  let creditTimer: ReturnType<typeof setInterval> | null = null
   let chain: Promise<unknown> = Promise.resolve()
   let lastKeyPresent: boolean | null = null
   let lastError: string | null = null
@@ -224,9 +328,11 @@ export function registerBilling(orca: OrcaWorkerApi, deps: BillingDeps): { stop(
   async function loadSettings(): Promise<void> {
     if (!orca.grantedCapabilities.includes('settings:own')) return
     try {
-      const next = billingSettingsFrom((await orca.settings.get()) as Record<string, unknown>)
+      const raw = (await orca.settings.get()) as Record<string, unknown>
+      const next = billingSettingsFrom(raw)
       settings = next.settings
       problems = next.problems
+      budget = budgetSettingsFrom(raw).settings
     } catch (error) {
       orca.log(`billing settings unreadable, using defaults: ${errorText(error)}`)
     }
@@ -245,8 +351,9 @@ export function registerBilling(orca: OrcaWorkerApi, deps: BillingDeps): { stop(
     chain = chain.then(async () => {
       try {
         await loadSettings()
+        await loadAutomations()
         const prev = readState()
-        const result = await reconcileOnce(deps, { settings, problems, test: prev?.test ?? null, forceTest: lastKeyPresent === false })
+        const result = await reconcileOnce(deps, { settings, problems, test: prev?.test ?? null, forceTest: lastKeyPresent === false, budget, automationHashes: hashes, cache })
         lastKeyPresent = result.state.keyPresent
         lastError = null
         for (const w of result.writes) orca.log(`billing: ${w.bot}: ${w.actions.join('+')} (${w.reason})`)
@@ -259,8 +366,36 @@ export function registerBilling(orca: OrcaWorkerApi, deps: BillingDeps): { stop(
     return chain
   }
 
+  /** The enabled automations' prompts, hashed (Q4). Unknown without automation:read: the hook then
+   *  counts an automation's prompt to a credit bot as the owner's (warned, not blocked). */
+  async function loadAutomations(): Promise<void> {
+    if (!orca.host.has('automation.list')) return
+    try {
+      const listed = (await orca.host.call('automation.list', {})).automations
+      hashes = automationHashes(listed.filter((a) => a.enabled).map((a) => a.prompt))
+    } catch (error) {
+      orca.log(`billing: automation.list failed: ${errorText(error)}`)
+    }
+  }
+
+  /** The 60 s credit estimate, in the same queue as reconciles. */
+  function credit(): Promise<unknown> {
+    chain = chain.then(() => {
+      try {
+        const state = readState()
+        if (state && (state.bots.some((b) => b.source === 'api-key') || Object.keys(state.credit?.perBot ?? {}).length)) refreshCredit(deps, budget, cache)
+      } catch (error) {
+        orca.log(`billing: credit estimate failed: ${errorText(error)}`)
+      }
+    })
+    return chain
+  }
+
   // Read-only: what the last reconcile found, and the recent writes. It never reconciles.
-  orca.panels.handle('billing.status', (): BillingStatus => {
+  orca.panels.handle('billing.status', async (): Promise<BillingStatus> => {
+    await loadSettings()
+    const now = deps.now()
+    const zone = effectiveTimezone(budget.timezone).zone
     let writes: WriteLine[] = []
     let storeError: string | null = null
     try {
@@ -268,16 +403,28 @@ export function registerBilling(orca: OrcaWorkerApi, deps: BillingDeps): { stop(
     } catch (error) {
       storeError = errorText(error)
     }
-    return { state: readState(), settings, writes, error: lastError ?? storeError, refreshedAt: deps.now() }
+    return {
+      state: readState(),
+      settings,
+      writes,
+      creditCap: { total: creditCap(budget, now, zone), perBotUsd: budget.botCreditDailyUsd, resumeAt: nextLocalMidnight(now, zone), timezone: zone, today: localDate(now, zone) },
+      error: lastError ?? storeError,
+      refreshedAt: now
+    }
   })
 
   if (orca.grantedCapabilities.includes('settings:own')) orca.settings.onDidChange(() => void reconcile('settings changed'))
   void reconcile('start')
-  if (deps.timers) timer = setInterval(() => void reconcile('timer'), RECONCILE_EVERY_MS)
+  if (deps.timers) {
+    timer = setInterval(() => void reconcile('timer'), RECONCILE_EVERY_MS)
+    creditTimer = setInterval(() => void credit(), CREDIT_EVERY_MS)
+  }
   return {
     stop: () => {
       if (timer) clearInterval(timer)
+      if (creditTimer) clearInterval(creditTimer)
       timer = null
+      creditTimer = null
     }
   }
 }

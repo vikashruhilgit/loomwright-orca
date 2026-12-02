@@ -2,6 +2,7 @@
 // the PreToolUse work-start check, run as Claude Code runs them (the committed lib/, a temp store
 // through LOOMWRIGHT_GUARD_STORE), and the install entries. No network, no `claude`.
 import { spawnSync } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { assert, test } from 'orca/testing'
@@ -249,5 +250,103 @@ test('install.sh --dry-run on a copy shows both entries (PreToolUse claim guard,
     assert.deepEqual(parseSettings(readFileSync(settings, 'utf8')), { model: 'opus' })
   } finally {
     rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+// --- Credit bots (requirement S13, owner answers Q2-Q4, Q7) --------------------------------------
+
+const HOME = '/Users/fixture-owner'
+const AUTOMATION = 'Hourly sweep, acting for the owner (item 14). Check each bot.'
+const sha = (t: string) => createHash('sha256').update(t, 'utf8').digest('hex')
+
+/** A store under the subscription cap whose billing state has lw-dev on the key and tony on the
+ *  subscription, credit bots at `total` dollars today, and one enabled automation's prompt. */
+function creditStore(total: number, settings: Partial<typeof DEFAULT_BUDGET_SETTINGS> = {}) {
+  const s = store({ u: 0.8, settings })
+  const today = new Date(NOW).toISOString().slice(0, 10)
+  writeFileSync(`${s.dir}/billing-state.json`, JSON.stringify({
+    v: 1, writtenAt: new Date(NOW - 60_000).toISOString(), keyPresent: true, test: { at: new Date(NOW).toISOString(), result: 'passed', why: 'ok' },
+    bots: [
+      { name: 'lw-dev', source: 'api-key', label: 'api-key', helper: 'ours', warnings: [] },
+      { name: 'tony', source: 'subscription', label: 'subscription (override)', helper: null, warnings: [] }
+    ],
+    warnings: [], reverts: [],
+    credit: { date: today, at: new Date(NOW - 60_000).toISOString(), timezone: 'UTC', totalUsd: total, perBot: { 'lw-dev': { usd: total, since: `${today}T00:00:00.000Z`, files: 1 } }, source: 'token-estimate', errors: [] },
+    automationHashes: [sha(AUTOMATION), sha(AUTOMATION.slice(0, 160))]
+  }))
+  return s
+}
+const botPrompt = (bot: string | null, text: string, session = 'c1') =>
+  JSON.stringify({ hook_event_name: 'UserPromptSubmit', session_id: session, prompt: text, cwd: bot ? `${HOME}/.orca/bots/${bot}` : `${HOME}/orca/workspaces/repo/lane` })
+
+test('S13 AC8: credit bots at $5.00 and no cap set: an automation\'s prompt to a credit bot is blocked with binding: credit (the compiled hook)', () => {
+  const s = creditStore(5)
+  try {
+    const run = spawnSync(process.execPath, [`${LIB}/budget-prompt.js`], { input: botPrompt('lw-dev', `[Orca: your other chats active in the last 48 h.]\n<<<\nchat:x "t" 1m ago\n>>>\n\n${AUTOMATION}`), encoding: 'utf8', timeout: 20_000, env: { ...process.env, ...s.env, HOME, LOOMWRIGHT_UNATTENDED: 'bot' } })
+    assert.equal(run.status, 0)
+    const out = JSON.parse(run.stdout) as { decision: string; reason: string }
+    assert.equal(out.decision, 'block')
+    assert.match(out.reason, /binding: credit/)
+    // Orca mail to it is blocked too.
+    const mail = JSON.parse(runPromptHook(botPrompt('lw-dev', '──── From: STRUCTWORKER_1 (structworker_1) (status) ────\nSubject: done'), { ...s.env, LOOMWRIGHT_UNATTENDED: 'bot' }, HOME, NOW) ?? '{}')
+    assert.equal(mail.decision, 'block')
+  } finally {
+    s.done()
+  }
+})
+
+test('S13 AC8 + Q4: over the credit cap the owner\'s typed prompt to a credit bot is warned once, never blocked', () => {
+  const s = creditStore(6)
+  try {
+    const env = { ...s.env, LOOMWRIGHT_UNATTENDED: 'bot' }
+    const first = JSON.parse(runPromptHook(botPrompt('lw-dev', 'What is pending?', 'o1'), env, HOME, NOW) ?? '{}') as { systemMessage?: string; decision?: string }
+    assert.equal(first.decision, undefined)
+    assert.match(first.systemMessage ?? '', /Your own prompts to this bot still run/)
+    assert.equal(runPromptHook(botPrompt('lw-dev', 'And now?', 'o1'), env, HOME, NOW), null) // once per session
+  } finally {
+    s.done()
+  }
+})
+
+test('S13 AC8: over the credit cap, a subscription bot, a worker and the owner\'s own sessions are not affected', () => {
+  const s = creditStore(50)
+  try {
+    // tony is on the subscription (under its cap): allowed.
+    assert.equal(runPromptHook(botPrompt('tony', AUTOMATION), { ...s.env, LOOMWRIGHT_UNATTENDED: 'bot' }, HOME, NOW), null)
+    // A worker in a project workspace (Q7: work is the subscription).
+    assert.equal(runPromptHook(botPrompt(null, 'You are a dispatched worker.', 'w1'), { ...s.env, LOOMWRIGHT_UNATTENDED: 'worker' }, HOME, NOW), null)
+    // The owner's own session.
+    assert.equal(runPromptHook(botPrompt(null, 'hi', 'me1'), s.env, HOME, NOW), null)
+    // LOOMWRIGHT_BUDGET=off lets even the credit bot through.
+    assert.equal(runPromptHook(botPrompt('lw-dev', AUTOMATION), { ...s.env, LOOMWRIGHT_UNATTENDED: 'bot', LOOMWRIGHT_BUDGET: 'off' }, HOME, NOW), null)
+  } finally {
+    s.done()
+  }
+})
+
+test('S13: under the credit cap a credit bot runs even when the subscription day is over (a credit session does not use the weekly limit)', () => {
+  const s = creditStore(1)
+  try {
+    writeFileSync(`${s.dir}/usage-budget.json`, readFileSync(`${s.dir}/usage-budget.json`, 'utf8').replace('"utilization":0.8', '"utilization":0.99'))
+    assert.equal(runPromptHook(botPrompt('lw-dev', AUTOMATION), { ...s.env, LOOMWRIGHT_UNATTENDED: 'bot' }, HOME, NOW), null)
+    // tony, on the subscription, is over the weekly floor: blocked as before (S3).
+    assert.equal(JSON.parse(runPromptHook(botPrompt('tony', AUTOMATION), { ...s.env, LOOMWRIGHT_UNATTENDED: 'bot' }, HOME, NOW) ?? '{}').decision, 'block')
+  } finally {
+    s.done()
+  }
+})
+
+test('S13: a set cap above the spend allows; the per-bot cap blocks one bot', () => {
+  const s = creditStore(6, { creditDailyUsd: 10 })
+  try {
+    assert.equal(runPromptHook(botPrompt('lw-dev', AUTOMATION), { ...s.env, LOOMWRIGHT_UNATTENDED: 'bot' }, HOME, NOW), null)
+  } finally {
+    s.done()
+  }
+  const p = creditStore(3, { creditDailyUsd: 10, botCreditDailyUsd: 2 })
+  try {
+    assert.match(JSON.parse(runPromptHook(botPrompt('lw-dev', AUTOMATION), { ...p.env, LOOMWRIGHT_UNATTENDED: 'bot' }, HOME, NOW) ?? '{}').reason, /this bot's daily credit cap reached/)
+  } finally {
+    p.done()
   }
 })

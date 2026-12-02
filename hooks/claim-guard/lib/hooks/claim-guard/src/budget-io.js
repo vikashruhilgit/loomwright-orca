@@ -1,6 +1,8 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.readBudget = readBudget;
+exports.readBilling = readBilling;
+exports.automationMatcher = automationMatcher;
 exports.sessionNoteDir = sessionNoteDir;
 exports.readNote = readNote;
 exports.writeNote = writeNote;
@@ -9,9 +11,12 @@ exports.transcriptHasTurn = transcriptHasTurn;
 // cache and the settings mirror in the plugin store, and a small per-session note in the temp
 // folder (prompts seen, warnings already shown). File reads only: no network, no `claude`, no
 // child process. Anything that fails reads as "no reading", which fails open.
+const node_crypto_1 = require("node:crypto");
 const node_fs_1 = require("node:fs");
 const node_os_1 = require("node:os");
 const budget_1 = require("../../../src/budget");
+const billing_1 = require("../../../src/billing");
+const billing_credit_1 = require("../../../src/billing-credit");
 const store_path_1 = require("../../../src/store-path");
 function readText(path) {
     try {
@@ -30,6 +35,23 @@ function readBudget(env, home, now = Date.now()) {
         now,
         state: (0, budget_1.parseBudgetState)(readText(`${store.dir}/${budget_1.BUDGET_STATE_FILE}`)),
         settings: (0, budget_1.parseSettingsMirror)(readText(`${store.dir}/${budget_1.BUDGET_SETTINGS_FILE}`)).settings
+    };
+}
+/** The billing worker's state (which bots are on the key, today's credit spend), or null. */
+function readBilling(env, home) {
+    const store = (0, store_path_1.resolveStoreOnDisk)(env, home);
+    return store.ok ? (0, billing_1.parseBillingState)(readText(`${store.dir}/${billing_1.BILLING_STATE_FILE}`)) : null;
+}
+/** Whether `text` (a bot prompt after Orca's preamble) is an enabled automation's prompt: its
+ *  folded text, in full or its first AUTOMATION_HEAD characters, hashes to one the worker wrote. */
+function automationMatcher(hashes) {
+    const set = new Set(hashes);
+    const sha = (t) => (0, node_crypto_1.createHash)('sha256').update(t, 'utf8').digest('hex');
+    return (text) => {
+        if (!set.size)
+            return false;
+        const folded = (0, billing_credit_1.normalizePrompt)(text);
+        return set.has(sha(folded)) || set.has(sha(folded.slice(0, billing_credit_1.AUTOMATION_HEAD)));
     };
 }
 function sessionNoteDir(env) {

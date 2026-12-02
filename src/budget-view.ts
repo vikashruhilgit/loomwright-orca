@@ -40,8 +40,6 @@ export function budgetView(s: BudgetStatus): BudgetView {
         tone: 'danger',
         text: `Weekly usage at ${pct(d.weekly)}: new unattended work paused until the week resets${d.resetsAt !== null ? ` (${localStamp(d.resetsAt, tz)})` : ''}.`
       })
-    } else if (d.binding === 'credit' && d.credit) {
-      alerts.push({ tone: 'danger', text: `Daily credit cap reached (${usd(d.credit.spentUsd)} of ${usd(d.credit.capUsd)}): new unattended work paused. Your own prompts still run.` })
     }
     for (const w of s.warnings) alerts.push({ tone: 'warning', text: w })
 
@@ -64,8 +62,7 @@ export function budgetView(s: BudgetStatus): BudgetView {
     if (d.capMode === 'flat') lines.push('Recommended: the adaptive cap (Settings → Loomwright → Daily cap mode) carries unused budget forward so the week cannot run dry before the reset.')
   }
 
-  if (d.credit) lines.push(`Credits today ${usd(d.credit.spentUsd)} of ${d.credit.capUsd > 0 ? usd(d.credit.capUsd) : 'no cap'} (${d.credit.source})`)
-  else if (s.settings.creditDailyUsd === 0) lines.push(`Credit cap: suggested ${usd(d.creditSuggestion.usdPerDay)}/day (${d.creditSuggestion.note}); not enforced until set.`)
+  // Credit spend and its cap are in the billing section (src/billing-view.ts): they gate credit bots only.
   if (s.probeCost) lines.push(`Usage probe: ${s.probeCost.probes} today, ${usd(s.probeCost.usd)} notional.`)
 
   if (s.promptGateInstalled === false) notes.push('Budget prompt gate not installed: bots, structured workers and claude -p are not gated. Run hooks/claim-guard/install.sh from a plain terminal.')

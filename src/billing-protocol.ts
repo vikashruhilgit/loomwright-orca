@@ -1,5 +1,6 @@
 // Billing source per bot: the panel <-> worker contract (docs/BUDGET.md "Billing source per bot").
 import type { BillingSettings, BillingState, WriteLine } from './billing'
+import type { CreditCap } from './billing-credit'
 
 export type BillingStatus = {
   /** What the last reconcile found (the state file); null before the first. */
@@ -8,6 +9,9 @@ export type BillingStatus = {
   settings: BillingSettings
   /** The last writes to bot homes, newest last. */
   writes: WriteLine[]
+  /** The enforced credit caps now (live settings): the total across credit bots (Q2, Q3), the
+   *  optional per-bot one (0 = none), and when a pause would end (next local midnight). */
+  creditCap: { total: CreditCap; perBotUsd: number; resumeAt: number; timezone: string; today: string }
   /** The last reconcile's failure, or why the store could not be read. */
   error: string | null
   refreshedAt: number

@@ -44,3 +44,22 @@ test('S13: a plugin helper for any item is the plugin\'s; anything else is forei
   assert.equal(isPluginHelper('/usr/bin/security find-generic-password -s x -a y -w; curl evil'), false)
   assert.equal(isPluginHelper('echo sk-ant-x'), false)
 })
+
+const spendOf = (total: number, perBot: Record<string, number>) => ({
+  date: '2026-12-02', at: '2026-12-02T09:58:00Z', timezone: 'UTC', totalUsd: total, source: 'token-estimate' as const, errors: [],
+  perBot: Object.fromEntries(Object.entries(perBot).map(([k, v]) => [k, { usd: v, since: '2026-12-02T00:00:00Z', files: 1 }]))
+})
+
+test('S13: the credit line and each credit bot\'s spend today, against the enforced (suggested) cap', () => {
+  const v = billingView(billingStatus({ credit: spendOf(1.25, { 'lw-dev': 1.25 }) }))
+  assert.equal(v.notes[1], 'Credit today $1.25 of $5.00 (suggested, set your limit; set budgetCreditDailyUsd to change it) · token estimate, 2 min old.')
+  assert.equal(v.rows[0].detail, 'apiKeyHelper set by the plugin · credit today $1.25 (estimate)')
+  assert.equal(v.alerts.length, 0)
+})
+
+test('S13 + Q4: over the cap, a danger alert says credit bots are paused until midnight and the owner\'s prompts still run', () => {
+  const v = billingView(billingStatus({ credit: spendOf(5.2, { 'lw-dev': 5.2 }) }))
+  assert.match(v.alerts[0].text, /^Daily credit cap reached: credit bots spent \$5\.20 of \$5\.00 .*paused until 00:00 UTC; running steps finish and your own prompts to them still run\.$/)
+  // Yesterday's estimate is not today's.
+  assert.equal(billingView(billingStatus({ credit: { ...spendOf(9, { 'lw-dev': 9 }), date: '2026-12-01' } })).alerts.length, 0)
+})

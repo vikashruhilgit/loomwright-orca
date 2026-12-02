@@ -294,7 +294,27 @@ export type BillingState = {
   warnings: string[]
   /** Bots moved back to the subscription because the helper test failed (auto-revert), newest last. */
   reverts: { at: string; bot: string; why: string }[]
+  /** Today's credit spend of the bots on the key (src/billing-credit.ts), for the hook and panel. */
+  credit: CreditSpend | null
+  /** sha256 of each enabled automation's prompt, whitespace folded, in full and its first 160
+   *  characters: the hook tells an automation run from the owner's typing (Q4). */
+  automationHashes: string[]
 }
+
+/** What the worker writes into billing-state.json for the hook and the panel. */
+export type CreditSpend = {
+  /** Local date (in the budget's zone) the spend is for. */
+  date: string
+  /** When the worker computed it. */
+  at: string
+  timezone: string
+  totalUsd: number
+  perBot: Record<string, { usd: number; since: string; files: number }>
+  source: 'token-estimate'
+  /** Problems reading transcripts (names only). */
+  errors: string[]
+}
+
 
 export function parseBillingState(text: string | null): BillingState | null {
   if (!text) return null
@@ -308,10 +328,27 @@ export function parseBillingState(text: string | null): BillingState | null {
       test: raw.test && typeof raw.test === 'object' ? (raw.test as HelperTest) : null,
       bots: raw.bots.filter((b): b is BotRow => !!b && typeof b === 'object' && typeof (b as BotRow).name === 'string' && ((b as BotRow).source === 'api-key' || (b as BotRow).source === 'subscription')),
       warnings: Array.isArray(raw.warnings) ? raw.warnings.filter((w): w is string => typeof w === 'string') : [],
-      reverts: Array.isArray(raw.reverts) ? raw.reverts : []
+      reverts: Array.isArray(raw.reverts) ? raw.reverts : [],
+      credit: parseCredit(raw.credit),
+      automationHashes: Array.isArray(raw.automationHashes) ? raw.automationHashes.filter((h): h is string => typeof h === 'string') : []
     }
   } catch {
     return null
+  }
+}
+
+function parseCredit(raw: unknown): CreditSpend | null {
+  if (!raw || typeof raw !== 'object') return null
+  const c = raw as Partial<CreditSpend>
+  if (typeof c.date !== 'string' || typeof c.at !== 'string' || typeof c.totalUsd !== 'number' || !Number.isFinite(c.totalUsd) || !c.perBot || typeof c.perBot !== 'object') return null
+  return {
+    date: c.date,
+    at: c.at,
+    timezone: typeof c.timezone === 'string' ? c.timezone : '',
+    totalUsd: c.totalUsd,
+    perBot: c.perBot,
+    source: 'token-estimate',
+    errors: Array.isArray(c.errors) ? c.errors.filter((e): e is string => typeof e === 'string') : []
   }
 }
 

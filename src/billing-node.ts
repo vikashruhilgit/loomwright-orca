@@ -7,7 +7,7 @@
 // variable of `testHelperWith` for that one call: it is never returned, logged, written or put in
 // an error text (every `why` below is a fixed sentence plus a status code or exit code).
 import { execFile } from 'node:child_process'
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { ALWAYS_ALLOW, helperArgs, isApiKeyShape, type HelperTest, type KeychainItem } from './billing'
 import type { BillingFs } from './billing-worker'
 import { nodeBudgetFs } from './budget-worker'
@@ -31,6 +31,13 @@ export function nodeBillingFs(): BillingFs {
     exists: budget.exists,
     appendText: (path, text) => writeFileSync(path, text, { flag: 'a', mode: 0o600 }),
     mkdirp: (path) => void mkdirSync(path, { recursive: true, mode: 0o700 }),
+    mtimeMs: (path) => {
+      try {
+        return statSync(path).mtimeMs
+      } catch {
+        return null
+      }
+    },
     listDirs: (path) => {
       try {
         return readdirSync(path).filter((name) => existsSync(`${path}/${name}`))
