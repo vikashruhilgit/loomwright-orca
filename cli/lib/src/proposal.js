@@ -59,8 +59,8 @@ exports.MAX_EXPIRY_HOURS = 72;
 /** Orca joins a question's prompt and the owner's reply with this in the answer's text. */
 exports.ANSWER_ARROW = ' → ';
 exports.NO_PINNED = 'no pinned devices: approve in the panel or pin a device';
-/** Outcomes that close a proposal: it is never looked at again. */
-exports.FINAL = ['applied', 'rejected', 'expired', 'superseded', 'stale', 'refused'];
+/** Outcomes that close a proposal or a pin request: it is never looked at again. */
+exports.FINAL = ['applied', 'pinned', 'rejected', 'expired', 'superseded', 'stale', 'refused'];
 const HASH_RE = /^[0-9a-f]{12}$/;
 /** How far a proposal's createdAt may run ahead of the question's Orca time. */
 const CLOCK_SKEW_MS = 10 * 60_000;

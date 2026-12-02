@@ -5,7 +5,9 @@ open questions were answered by the owner through Tony on 2026-12-01: no budget 
 or Tony may propose; **no device is pinned until the owner pins one** (the seen devices are offered
 in the panel); 24 h expiry. What Orca would need to add is tracked in
 [loomwright-orca#28](https://github.com/vikashruhilgit/loomwright-orca/issues/28). S5 (studio-sandbox)
-is a live step after merge.
+is a live step after merge. Follow-up: the owner's first device can be pinned once from the phone
+itself, limited to devices frozen as seen before the merge
+([PHONE-APPROVAL.md](../PHONE-APPROVAL.md#3a-the-first-device-from-the-phone)).
 
 Written 2026-12-01 with Loomwright's `/product-owner`
 (run as a dispatched worker, so the owner was not asked: the decisions it needs are under

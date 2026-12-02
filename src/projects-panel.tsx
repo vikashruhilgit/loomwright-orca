@@ -28,7 +28,7 @@ import {
 } from 'orca'
 import { allowedMergers } from './policy'
 import { nextStepGuide, type AskVia, type MergeMethod, type MergeRule, type NextStep, type RepoProbe } from './project'
-import type { BotList, ProjectList, ProposalsView, ReceiverList } from './protocol'
+import type { BotList, PhonePinView, ProjectList, ProposalsView, ReceiverList } from './protocol'
 import { CHECKED_RECEIVERS, RECEIVERS_LABEL } from './receivers'
 
 type Tone = 'success' | 'warning' | 'danger' | 'neutral'
@@ -264,7 +264,16 @@ async function pinDevice(device: string, pinned: boolean): Promise<void> {
 function logText(line: Record<string, unknown>): string {
   const actor = line.actor as { kind?: string; device?: string } | null
   const who = actor ? `${actor.kind}${actor.device ? ` ${actor.device.slice(0, 8)}` : ''}` : ''
-  return `${String(line.at ?? '').slice(0, 16)} ${line.outcome} ${line.repo || ''} #${line.item} ${line.hash || ''}${who ? ` · ${who}` : ''}${line.why ? ` · ${line.why}` : ''}`
+  return `${String(line.at ?? '').slice(0, 16)} ${line.outcome} ${line.kind === 'pin' ? 'pin' : line.repo || ''} #${line.item} ${line.hash || ''}${who ? ` · ${who}` : ''}${line.why ? ` · ${line.why}` : ''}`
+}
+
+/** The one-time phone pin's state (src/pin-request.ts), in one line. */
+function phonePinText(p: PhonePinView): string {
+  if (p.byPhone) return `Pinned by phone from ${p.byPhone.device} at ${p.byPhone.at}${p.byPhone.item ? ` (item #${p.byPhone.item})` : ''}. Pins and unpins are desk-only from now on.`
+  if (p.state === 'closed') return 'Phone pin closed: a device was pinned here. Pins and unpins are desk-only.'
+  if (p.state === 'not-frozen') return 'Phone pin: the frozen list of owner devices is not built yet (on the next item read).'
+  const pending = p.pending.map((r) => `#${r.item} Pin ${r.code}`).join(', ')
+  return `Phone pin open, once: a device on the frozen list (${p.frozen.map((d) => d.slice(0, 8)).join(', ') || 'none'}) may pin itself by answering a pin request.${pending ? ` Asked: ${pending}.` : ''}`
 }
 
 function ProposalsCard() {
@@ -311,7 +320,7 @@ function ProposalsCard() {
             <Stack gap="xs">
               <Code>{d.device}</Code>
               <Text size="xs" muted>
-                {`${d.pinned ? `pinned ${d.pinnedAt}` : 'seen as owner, not pinned'}${d.lastSeen ? ` · last answered ${d.lastSeen}` : ''}`}
+                {`${d.pinned ? `${d.pinnedBy === 'phone' ? 'pinned by phone' : 'pinned'} ${d.pinnedAt}` : 'seen as owner, not pinned'}${d.frozen ? ' · on the frozen list' : ''}${d.lastSeen ? ` · last answered ${d.lastSeen}` : ''}`}
               </Text>
             </Stack>
             <Button variant="ghost" tone={d.pinned ? 'danger' : undefined} onPress={() => void pinDevice(d.device, !d.pinned)}>
@@ -319,6 +328,7 @@ function ProposalsCard() {
             </Button>
           </Row>
         ))}
+        {view?.phonePin ? <Text size="xs" muted>{phonePinText(view.phonePin)}</Text> : null}
         {view && view.devices.length === 0 ? (
           <Text muted size="sm">
             No owner device seen yet.
