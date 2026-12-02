@@ -310,9 +310,9 @@ the defaults, with a warning. The mirror is written atomically and re-validated 
 | `budgetTimezone` | string | `""` | IANA name | How times are shown; the day boundary only when the week's reset is unknown (D10). Empty: the Mac's zone. |
 | `budgetProbeMinutes` | integer | `15` | 5..60 | Probe interval. |
 | `budgetStaleMinutes` | integer | `30` | 10..1440, ≥ 2 × probe | Older readings fail open. |
-| `budgetCreditDailyUsd` | number | `0` | ≥ 0 | Daily credit cap across keys; 0 = no cap (the panel shows the D12 suggestion). Planned (D13): it applies to credit bots, and the suggestion enforces when it is unset (owner to confirm). |
+| `budgetCreditDailyUsd` | number | `0` | ≥ 0 | Total daily credit cap for bots on the API key, enforced from their transcripts ([The credit cap](#the-credit-cap)); 0 = the suggested cap applies: `budgetCreditMonthlyLimitUsd` ÷ days in the month, else $5/day. |
 | `budgetCreditMonthlyLimitUsd` | number | `0` | ≥ 0 | Your monthly credit limit, for the suggested daily cap; 0 = unknown ($5/day suggested). |
-| `budgetBotCreditDailyUsd` | number | `0` | ≥ 0 | Per-bot credit cap for credit bots; 0 = no cap (planned, D13). |
+| `budgetBotCreditDailyUsd` | number | `0` | ≥ 0 | Daily credit cap for each bot on the API key, enforced like the total cap; 0 = no per-bot cap (only the total). |
 
 Out-of-bounds values are clamped (`budgetSettingsFrom`) and the clamp is reported. Keys never go
 in settings, the cache or logs.
@@ -474,16 +474,21 @@ with the owner's answers Q1-Q8 and the safe-by-default addition. Code: `src/bill
 - **The helper test** (owner addition: safe by default; unattended, failing closed). The worker
   runs the helper's exact argv, `/usr/bin/security find-generic-password -s <service> -a <account>
   -w`, directly (no shell, so the kill reaches `security`) with a **5 s hard timeout** (SIGKILL;
-  macOS has no `timeout(1)`), checks that it printed a standard key (`sk-ant-api…`; an admin key
-  fails), then makes one authenticated `GET https://api.anthropic.com/v1/models?limit=1` (no
-  tokens, no charge). `passed` (2xx) switches bots. `failed`: a **timeout** (the item was made by
+  macOS has no `timeout(1)`), checks that it printed an API key's shape (`sk-ant-<kind>[NN]-<rest>`:
+  kind 2-16 lowercase letters, optional two-digit version, rest at least 20 of `[A-Za-z0-9_-]`, at
+  most 512 characters; any kind, `api03` or `usr` alike, except an admin key `sk-ant-admin…`), then
+  makes one authenticated `GET https://api.anthropic.com/v1/models?limit=1` (`x-api-key`,
+  `anthropic-version: 2023-06-01`, 8 s timeout; no tokens, no charge), which is authoritative.
+  `passed` (2xx) switches bots. `failed`: a **timeout** (the item was made by
   another app, so macOS shows an *allow* dialog nobody answers), a non-zero exit, empty output, a
-  malformed key, or HTTP 401/403; it switches none and **moves every switched bot back**
+  malformed key, HTTP 401/403 (*the key was refused by the API*), or the API unreachable, timed
+  out or answering another status (marked `retry`: tested again at the next reconcile, 5 min, not
+  after 15); it switches none and **moves every switched bot back**
   (auto-revert), is logged in `billing-writes.jsonl` (`event: helper-test`, once per distinct
   failure, even when nothing is written), and for a timeout or a denied read the panel says
   *Keychain access needs Always Allow once* with the command to run once from a plain Terminal.
-  `inconclusive` (the API could not be reached, another status) switches none and keeps bots
-  already switched. It runs
+  (An older state file's `inconclusive` still keeps bots already switched; the test no longer
+  produces it.) It runs
   when the key appears, then at most every 15 min while some bot would be on the key; never without
   a Keychain item. The key exists only in that test's local variable: it is never returned, logged,
   written or shown, and every text the worker shows or logs is also scrubbed of `sk-ant-…`.

@@ -102,9 +102,11 @@ export type SourceLabel =
   | 'subscription (helper not tested yet)'
 export type BotSource = { source: BotChatSource; label: SourceLabel }
 
-/** The helper test's last outcome (src/billing-node.ts). `inconclusive`: the key's shape was right
- *  but the API could not be reached, so a bot already on the key keeps it and none is switched. */
-export type HelperTest = { at: string; result: 'passed' | 'failed' | 'inconclusive'; why: string; item?: string }
+/** The helper test's last outcome (src/billing-node.ts). `retry`: a failure that is not the key's
+ *  fault (the API could not be reached, or answered neither 2xx nor 401/403), so it is run again at
+ *  the next reconcile instead of waiting out RETEST_EVERY_MS. `inconclusive` is no longer produced
+ *  (fail closed: an unreachable API is `failed`); it is still read from an older state file. */
+export type HelperTest = { at: string; result: 'passed' | 'failed' | 'inconclusive'; why: string; item?: string; retry?: boolean }
 
 /** The panel's words when the helper could not read the item unattended (owner decision). */
 export const ALWAYS_ALLOW = 'Keychain access needs Always Allow once'
@@ -210,10 +212,20 @@ export function currentHelper(text: string | null): HelperState {
 
 // --- Keys --------------------------------------------------------------------------------------
 
-/** A standard API key's shape (`sk-ant-api03-…`). An admin key (`sk-ant-admin…`) cannot call the
- *  Messages API, so it is refused here. */
+/** Key kinds that cannot call the Messages API, refused by shape (an admin key manages the
+ *  organisation only). */
+export const REFUSED_KEY_KINDS = ['admin'] as const
+
+/** An API key's shape: `sk-ant-<kind>[NN]-<rest>`, where `<kind>` is 2-16 lowercase letters with an
+ *  optional two-digit version (`api03`, `usr`, …), `<rest>` at least 20 of `[A-Za-z0-9_-]`, and the
+ *  whole at most 512 characters. Not one hard-coded prefix: Anthropic issues more than one kind
+ *  (an `sk-ant-usr…` key is a working API key), and the helper test's live API call is what decides
+ *  whether a key works. Refused here: anything not starting `sk-ant-`, and a known non-Messages kind
+ *  (`REFUSED_KEY_KINDS`, any kind starting with one: `sk-ant-admin01-…`). */
 export function isApiKeyShape(text: string): boolean {
-  return /^sk-ant-api\d{2}-[A-Za-z0-9_-]{20,}$/.test(text)
+  if (text.length > 512) return false
+  const m = /^sk-ant-([a-z]{2,16})(\d{2})?-[A-Za-z0-9_-]{20,}$/.exec(text)
+  return !!m && !REFUSED_KEY_KINDS.some((kind) => m[1].startsWith(kind))
 }
 
 /** Any `sk-ant-…` token in `text`, replaced by a fixed placeholder. */

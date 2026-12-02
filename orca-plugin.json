@@ -160,7 +160,7 @@
       {
         "key": "budgetCreditDailyUsd",
         "title": "Daily API credit cap (USD)",
-        "description": "Daily credit cap across API keys; enforcing it needs an admin key (later). 0 = no cap; the panel shows a suggested value.",
+        "description": "Total daily credit cap for bots on the API key, enforced: the worker estimates their spend from their transcripts and pauses their new unattended work at the cap until local midnight (your own prompts only warn). 0 = the suggested cap applies: Monthly API credit limit ÷ days in the month, else $5/day.",
         "type": "number",
         "default": 0,
         "minimum": 0
@@ -176,7 +176,7 @@
       {
         "key": "budgetBotCreditDailyUsd",
         "title": "Per-bot daily credit cap (USD)",
-        "description": "Default daily credit cap for bots that run on API credit (later). 0 = no cap.",
+        "description": "Daily credit cap for each bot on the API key, enforced like the total cap (from that bot's transcripts; its new unattended work pauses until local midnight). 0 = no per-bot cap, only the total cap.",
         "type": "number",
         "default": 0,
         "minimum": 0

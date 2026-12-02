@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { ALWAYS_ALLOW, BILLING_BACKUP_DIR, BILLING_STATE_FILE, BILLING_WRITES_FILE, billingSettingsFrom, DEFAULT_KEYCHAIN, HELPER_COMMAND, helperArgs, MARKER_NAME, parseBillingState, parseWrites, type KeychainItem } from './billing'
-import { keyPresentWith, runWith, testHelperWith } from './billing-node'
+import { AUTH_CHECK_URL, callModelsWith, keyPresentWith, runWith, testHelperWith } from './billing-node'
 import { nodeBillingFs } from './billing-node'
 import { automationHashes, estimateCredit, reconcileOnce, refreshCredit, registerBilling, RETEST_EVERY_MS, sha256, type BillingDeps } from './billing-worker'
 
@@ -37,7 +37,7 @@ function world(): World {
   return { home, bots, store, cleanup: () => [home, store].forEach((d) => rmSync(d, { recursive: true, force: true })) }
 }
 
-type Fake = BillingDeps & { tests: number; key: boolean; result: 'passed' | 'failed' | 'inconclusive'; at: number }
+type Fake = BillingDeps & { tests: number; key: boolean; result: 'passed' | 'failed' | 'inconclusive'; retry?: boolean; at: number }
 
 function deps(w: World, over: Partial<BillingDeps> = {}): Fake {
   const d: Fake = {
@@ -51,7 +51,7 @@ function deps(w: World, over: Partial<BillingDeps> = {}): Fake {
     keyPresent: async () => d.key,
     testHelper: async () => {
       d.tests++
-      return { result: d.result, why: `fake ${d.result}` }
+      return { result: d.result, why: `fake ${d.result}`, ...(d.retry ? { retry: true } : {}) }
     },
     now: () => d.at,
     timers: false,
@@ -291,15 +291,21 @@ test('Owner decision: the helper test runs the exact helper argv on the configur
   assert.equal((await testHelperWith(runner(0, `sk-ant-admin01-${'A'.repeat(40)}`), ok, K)).result, 'failed')
   assert.equal((await testHelperWith(runner(0, 'not a key'), ok, K)).result, 'failed')
   assert.equal(seen.length, 1) // no API call after any failure above
-  assert.equal((await testHelperWith(runner(0, FAKE_KEY), async () => 401, K)).why, 'the API refused the key (HTTP 401)')
+  assert.match((await testHelperWith(runner(0, `sk-ant-admin01-${'A'.repeat(40)}`), ok, K)).why, /admin key/)
+  assert.equal(seen.length, 1)
+  assert.deepEqual(await testHelperWith(runner(0, FAKE_KEY), async () => 401, K), { result: 'failed', item: 'loomwright-studio-api-key/api-key', why: 'the key was refused by the API (HTTP 401)' })
   assert.equal((await testHelperWith(runner(0, FAKE_KEY), async () => 403, K)).result, 'failed')
-  assert.equal((await testHelperWith(runner(0, FAKE_KEY), async () => 529, K)).result, 'inconclusive')
-  assert.equal(
-    (await testHelperWith(runner(0, FAKE_KEY), async () => {
-      throw new Error(`fetch failed for ${FAKE_KEY}`)
-    }, K)).result,
-    'inconclusive'
-  )
+  // Fail closed: an odd status or an unreachable API FAILS, marked for a retry next round.
+  assert.deepEqual(await testHelperWith(runner(0, FAKE_KEY), async () => 529, K), { result: 'failed', retry: true, item: 'loomwright-studio-api-key/api-key', why: 'the API check answered HTTP 529 (will retry next round)' })
+  const offline = await testHelperWith(runner(0, FAKE_KEY), async () => {
+    throw new Error(`fetch failed for ${FAKE_KEY}`)
+  }, K)
+  assert.deepEqual(offline, { result: 'failed', retry: true, item: 'loomwright-studio-api-key/api-key', why: 'the API could not be reached to check the key (will retry next round)' })
+  // An sk-ant-usr key (the owner's kind) reaches the live check and passes on 200.
+  const USR = `sk-ant-usr01-${'u'.repeat(93)}`
+  const usrSeen: string[] = []
+  assert.equal((await testHelperWith(runner(0, `${USR}\n`), async (key) => (usrSeen.push(key), 200), K)).result, 'passed')
+  assert.deepEqual(usrSeen, [USR])
   // The Keychain check names the item and never asks for the password (no dialog).
   const kc: (readonly string[])[] = []
   assert.equal(await keyPresentWith(async (_f, args) => (kc.push(args), { code: 0, stdout: 'attributes' }), K), true)
@@ -505,5 +511,103 @@ test('S13 AC7: the estimate per credit bot from its transcripts and subagents, o
   } finally {
     w.cleanup()
     rmSync(projects, { recursive: true, force: true })
+  }
+})
+
+// --- The live check (callModelsWith) over a fake fetch: never the network, never a real key ------
+
+test('Owner decision: the live check: GET /v1/models with the key as x-api-key; 200 passes, 401 fails, a timeout fails (retry); the key is in no output or log', async () => {
+  const KEY = `sk-ant-usr01-${'k'.repeat(93)}`
+  const K = DEFAULT_KEYCHAIN
+  const helper = async () => ({ code: 0, stdout: `${KEY}\n` })
+  const requests: { url: string; method: string; headers: Record<string, string> }[] = []
+  const fakeFetch = (status: number) => async (url: string, init: { method: string; headers: Record<string, string> }) => (requests.push({ url, method: init.method, headers: init.headers }), { status })
+  const passed = await testHelperWith(helper, callModelsWith(fakeFetch(200)), K)
+  assert.equal(passed.result, 'passed')
+  assert.equal(requests[0].url, AUTH_CHECK_URL)
+  assert.ok(requests[0].url.startsWith('https://api.anthropic.com/v1/models'))
+  assert.equal(requests[0].method, 'GET')
+  assert.deepEqual(requests[0].headers, { 'x-api-key': KEY, 'anthropic-version': '2023-06-01' })
+  const refused = await testHelperWith(helper, callModelsWith(fakeFetch(401)), K)
+  assert.equal(refused.result, 'failed')
+  assert.equal(refused.retry, undefined)
+  assert.match(refused.why, /refused by the API/)
+  // A fetch that never answers: the short timeout aborts it, and the test fails closed with a retry.
+  const hanging = async (_url: string, init: { signal?: unknown }) =>
+    new Promise<{ status: number }>((_resolve, reject) => {
+      const signal = init.signal as { addEventListener(type: string, fn: () => void): void }
+      signal.addEventListener('abort', () => reject(new Error(`aborted request with ${KEY}`)))
+    })
+  const started = Date.now()
+  const timedOut = await testHelperWith(helper, callModelsWith(hanging, 50), K)
+  assert.ok(Date.now() - started < 5_000)
+  assert.equal(timedOut.result, 'failed')
+  assert.equal(timedOut.retry, true)
+  // The error the call throws never carries the key, even when fetch's own error does.
+  let thrown = ''
+  try {
+    await callModelsWith(async () => {
+      throw new Error(`fetch failed: ${KEY}`)
+    })(KEY)
+  } catch (error) {
+    thrown = (error as Error).message
+  }
+  assert.ok(thrown.length > 0)
+  assert.equal(thrown.includes('sk-ant'), false)
+  for (const r of [passed, refused, timedOut]) assert.equal(JSON.stringify(r).includes('sk-ant'), false)
+
+  // Through the worker: no state, log line or bot file holds the key, for pass, refuse and timeout.
+  const w = world()
+  try {
+    const outputs: string[] = []
+    for (const call of [callModelsWith(fakeFetch(200)), callModelsWith(fakeFetch(401)), callModelsWith(hanging, 50)]) {
+      const d = deps(w, { testHelper: (k) => testHelperWith(helper, call, k) })
+      const { state, writes } = await run(d, {}, true)
+      outputs.push(JSON.stringify(state), JSON.stringify(writes))
+    }
+    for (const name of readdirSync(w.store)) if (name.endsWith('.json') || name.endsWith('.jsonl')) outputs.push(readFileSync(`${w.store}/${name}`, 'utf8'))
+    for (const bot of ['lw-dev', 'tony', 'studio-dev']) outputs.push(readFileSync(`${w.bots}/${bot}/.claude/settings.local.json`, 'utf8'))
+    assert.ok(outputs.some((t) => t.includes('"event":"helper-test"'))) // the logs were really read
+    for (const text of outputs) assert.equal(text.includes(KEY) || text.includes('sk-ant-usr'), false)
+  } finally {
+    w.cleanup()
+  }
+})
+
+test('Fail closed: an unreachable API fails the test (switched bots revert) and it is retried at the next reconcile, not after 15 min', async () => {
+  const w = world()
+  try {
+    const d = deps(w)
+    await run(d)
+    assert.equal(read(w, 'lw-dev')?.apiKeyHelper, HELPER_COMMAND)
+    // The API cannot be reached on a re-test: failed, every switched bot back on the subscription.
+    d.result = 'failed'
+    d.retry = true
+    d.at += RETEST_EVERY_MS
+    const { state } = await run(d)
+    assert.equal(d.tests, 2)
+    assert.equal(state.test?.retry, true)
+    for (const bot of ['lw-dev', 'tony', 'studio-dev']) assert.equal(read(w, bot)?.apiKeyHelper, undefined)
+    // The next reconcile (well inside RETEST_EVERY_MS) tests again; the API is back: switched again.
+    d.result = 'passed'
+    d.retry = false
+    d.at += 60_000
+    const back = await run(d)
+    assert.equal(d.tests, 3)
+    assert.equal(back.state.test?.retry, undefined)
+    assert.equal(read(w, 'lw-dev')?.apiKeyHelper, HELPER_COMMAND)
+    // A passed result stands: the next reconcile does not test.
+    d.at += 60_000
+    await run(d)
+    assert.equal(d.tests, 3)
+    // A refusal (no retry) also stands for RETEST_EVERY_MS.
+    d.result = 'failed'
+    d.at += RETEST_EVERY_MS
+    await run(d)
+    d.at += 60_000
+    await run(d)
+    assert.equal(d.tests, 4)
+  } finally {
+    w.cleanup()
   }
 })

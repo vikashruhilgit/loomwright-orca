@@ -112,9 +112,23 @@ test('S13: overriding env names and a conflicting marker are reported, values ne
   assert.deepEqual(plan.changes, ['set']) // the marker's other value is left alone
 })
 
-test('S13: key shape: a standard key passes; an admin key, a short or empty one does not; redaction scrubs any sk-ant- token', () => {
+test('S13: key shape: any sk-ant-<kind>[NN]- key passes (not only api03); an admin key, a short or empty one does not; redaction scrubs any sk-ant- token', () => {
   assert.equal(isApiKeyShape(FAKE_KEY), true)
+  // The owner's real key kind (fake value, same shape: 106 chars, sk-ant-usr…), with and without a version.
+  const usr = `sk-ant-usr01-${'Ab_9-'.repeat(18)}${'x'.repeat(3)}`
+  assert.equal(usr.length, 106)
+  assert.equal(isApiKeyShape(usr), true)
+  assert.equal(isApiKeyShape(`sk-ant-usr-${'B'.repeat(95)}`), true)
+  assert.equal(isApiKeyShape(`sk-ant-api04-${'C'.repeat(40)}`), true)
+  // Refused: admin kinds (any version), not sk-ant-, bad charset, an over-long token, a bare kind.
   assert.equal(isApiKeyShape(`sk-ant-admin01-${'A'.repeat(40)}`), false)
+  assert.equal(isApiKeyShape(`sk-ant-admin-${'A'.repeat(40)}`), false)
+  assert.equal(isApiKeyShape(`sk-proj-${'A'.repeat(40)}`), false)
+  assert.equal(isApiKeyShape(`sk-ant-${'A'.repeat(40)}`), false)
+  assert.equal(isApiKeyShape(`sk-ant-usr01-${'A'.repeat(30)}!`), false)
+  assert.equal(isApiKeyShape(`sk-ant-usr01-${'A'.repeat(30)} x`), false)
+  assert.equal(isApiKeyShape(`sk-ant-usr01-${'A'.repeat(600)}`), false)
+  assert.equal(redactKeys(`k=${usr}.`), 'k=sk-ant-[redacted].')
   assert.equal(isApiKeyShape('sk-ant-api03-short'), false)
   assert.equal(isApiKeyShape(''), false)
   assert.equal(isApiKeyShape(`${FAKE_KEY}\n`), false)

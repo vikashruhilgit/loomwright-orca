@@ -149,10 +149,12 @@ export async function reconcileOnce(deps: BillingDeps, input: ReconcileInput): P
   // A test of another item (the owner changed the setting) does not count.
   const prevTest = input.test
   let test = keyPresent && input.test && (input.test.item ?? itemName) === itemName ? input.test : null
-  if (wantsKey && (input.forceTest || !test || now - (Date.parse(test.at) || 0) >= RETEST_EVERY_MS)) {
+  // A failure that is not the key's fault (`retry`: API unreachable or an odd status) is tested
+  // again at the next reconcile; every other result stands for RETEST_EVERY_MS.
+  if (wantsKey && (input.forceTest || !test || test.retry === true || now - (Date.parse(test.at) || 0) >= RETEST_EVERY_MS)) {
     try {
       const t = await deps.testHelper(item)
-      test = { at, result: t.result, why: redactKeys(t.why), item: itemName }
+      test = { at, result: t.result, why: redactKeys(t.why), item: itemName, ...(t.retry ? { retry: true } : {}) }
     } catch (error) {
       test = { at, result: 'failed', why: `helper test crashed: ${errorText(error)}`, item: itemName }
     }
