@@ -1,5 +1,5 @@
 {
-  "//": "Compiles the bot CLIs (merge-step, claim-step, handoff-step, reply-step, budget, propose) and the src/ modules they share with the Orca worker to CommonJS in lib/, committed so a bot runs them on plain node with no build step. CI rebuilds and fails on any difference: see build.sh.",
+  "//": "Compiles the bot CLIs (merge-step, claim-step, handoff-step, reply-step, budget, propose, pin-request) and the src/ modules they share with the Orca worker to CommonJS in lib/, committed so a bot runs them on plain node with no build step. CI rebuilds and fails on any difference: see build.sh.",
   "compilerOptions": {
     "strict": true,
     "target": "ES2022",
@@ -19,6 +19,7 @@
     "src/reply-step.ts",
     "src/budget.ts",
     "src/propose.ts",
+    "src/pin-request.ts",
     "../src/node-shim.d.ts",
     "../hooks/claim-guard/src/node-shim.d.ts",
     "src/node-shim.d.ts"

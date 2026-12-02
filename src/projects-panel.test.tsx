@@ -213,3 +213,43 @@ test('Phone approval: no pinned device is a warning; a pending proposal shows it
   assert.ok(v.find({ text: /pinned 2026-12-01T11:00:00.000Z/ }))
   assert.equal(v.find({ text: 'no pinned devices: approve in the panel or pin a device' }), null)
 })
+
+test('Phone pin: open lists the frozen devices and the asked request; after it, "pinned by phone from <device> at <time>"', async () => {
+  const PHONE = '4766fc77-d82c-4723-bb05-55f8812e3f2e'
+  const MAC = 'b3d08790-1111-4222-8333-444444444444'
+  let view: ProposalsView = {
+    pending: [],
+    devices: [
+      { device: PHONE, lastSeen: '2026-12-01T03:21:25.032Z', pinned: false, pinnedAt: null, pinnedBy: null, frozen: true },
+      { device: MAC, lastSeen: '2026-11-30T00:53:20.000Z', pinned: false, pinnedAt: null, pinnedBy: null, frozen: true }
+    ],
+    phonePin: { state: 'open', frozen: [PHONE, MAC], cutoff: '2026-12-01T03:46:09.000Z', byPhone: null, pending: [{ code: 'abcdef012345', item: 70, bot: 'Tony', expiresAt: '2026-12-03T10:00:00.000Z', device: null }] },
+    notice: 'no pinned devices: approve in the panel or pin a device',
+    log: [{ at: '2026-12-02T10:00:00.000Z', outcome: 'pinned', kind: 'pin', repo: '', item: 70, hash: 'abcdef012345', actor: { kind: 'owner', device: PHONE } }],
+    logFile: '/data/plugins-data/local.loomwright-orca/proposals.log',
+    readAt: '2026-12-02T10:01:00.000Z'
+  }
+  const h = mockHost({
+    requests: {
+      'claim.context': { repo: LW, branch: 'main', holder: 'orca-bot@test', guard: { repos: [], claims: 0, refreshedAt: null } },
+      'project.list': () => ({ projects: [], storeDir: '/data/plugins-data/local.loomwright-orca' }),
+      'project.bots': () => BOTS,
+      'receivers.list': (): ReceiverList => ({ receivers: [], mirror: '/m', problems: [] }),
+      'proposals.list': () => view
+    }
+  })
+  const v = await mount(panel, { host: h })
+  assert.ok(v.find({ text: /Phone pin open, once: a device on the frozen list \(4766fc77, b3d08790\) may pin itself.* Asked: #70 Pin abcdef012345\./ }))
+  assert.ok(v.find({ text: /seen as owner, not pinned · on the frozen list/ }))
+  assert.ok(v.find({ text: /pinned pin #70 abcdef012345 · owner 4766fc77/ }))
+
+  view = {
+    ...view,
+    notice: null,
+    devices: [{ ...view.devices[0], pinned: true, pinnedAt: '2026-12-02T10:00:00.000Z', pinnedBy: 'phone' }, view.devices[1]],
+    phonePin: { ...view.phonePin!, state: 'closed', pending: [], byPhone: { device: PHONE, at: '2026-12-02T10:00:00.000Z', item: 70, code: 'abcdef012345' } }
+  }
+  await v.press({ text: 'Read items now' })
+  assert.ok(v.find({ text: `Pinned by phone from ${PHONE} at 2026-12-02T10:00:00.000Z (item #70). Pins and unpins are desk-only from now on.` }))
+  assert.ok(v.find({ text: /pinned by phone 2026-12-02T10:00:00.000Z/ }))
+})

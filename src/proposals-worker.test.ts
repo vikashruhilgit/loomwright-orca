@@ -6,7 +6,8 @@ import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { fakeGitHub } from './fake-github'
 import { ANSWER_ARROW, approveLabel, ASK_PROMPT, NO_PINNED, newProposal, REJECT_LABEL, type ItemEvent } from './proposal'
-import { HISTORY_KEY, PINNED_KEY, PROPOSALS_LOG, SEEN_KEY, parseItemList, parseItemShow, type ProposalsDeps } from './proposals-worker'
+import { BOOTSTRAP_KEY, FROZEN_KEY, HISTORY_KEY, PINNED_KEY, PROPOSALS_LOG, SEEN_KEY, parseItemList, parseItemShow, type ProposalsDeps } from './proposals-worker'
+import { DECLINE_LABEL, FREEZE_CUTOFF, newPinRequest, PIN_CLOSED, PIN_PROMPT, pinLabel } from './pin-request'
 import { RECEIVERS_STORAGE_KEY } from './receivers'
 import { activateWith, type Backend } from './worker'
 
@@ -67,10 +68,11 @@ function ownerAnswer(id: string, reply: string, device: string, at = NOW + 60_00
   return { id, kind: 'commented', actor: { kind: 'owner', device }, data: { text: `${ASK_PROMPT}${ANSWER_ARROW}${reply}`, requestId: 'r', answers: 'e10' }, at }
 }
 
-async function start(world: World, opts: { pinned?: string[]; history?: boolean } = {}) {
+async function start(world: World, opts: { pinned?: string[]; history?: boolean; storage?: Record<string, unknown> } = {}) {
   let dispose = () => {}
   let refresh: () => Promise<void> = async () => {}
   const storage: Record<string, unknown> = { ...(opts.history === false ? {} : { [HISTORY_KEY]: true }) }
+  Object.assign(storage, opts.storage ?? {})
   if (opts.pinned) storage[PINNED_KEY] = { devices: opts.pinned.map((device) => ({ device, pinnedAt: '2026-12-01T09:00:00.000Z' })) }
   const host = mockHost({ storage: storage as never, settings: {} })
   const deps: ProposalsDeps = {
@@ -172,7 +174,7 @@ test('S3: nothing is pinned by default, so a phone answer is ignored (fail close
   await refresh()
   const view = await worker.request('proposals.list', {})
   assert.equal(view.notice, NO_PINNED)
-  assert.deepEqual(view.devices, [{ device: PHONE, lastSeen: new Date(NOW + 60_000).toISOString(), pinned: false, pinnedAt: null }])
+  assert.deepEqual(view.devices, [{ device: PHONE, lastSeen: new Date(NOW + 60_000).toISOString(), pinned: false, pinnedAt: null, pinnedBy: null, frozen: false }])
   assert.deepEqual(view.pending.map((p) => [p.repo, p.hash, p.item, p.newProject, p.stale]), [['acme/sandbox', r.hash, 51, true, false]])
   assert.equal((host.data().storage as Record<string, unknown>)['project:acme/sandbox'], undefined)
   assert.equal(logLines(world).find((l) => l.outcome === 'ignored')?.why, NO_PINNED)
@@ -256,4 +258,126 @@ test('the orca CLI JSON shapes read on 2026-12-01 parse (item list, item show)',
   assert.equal(show.number, 51)
   assert.equal(show.bot, 'Tony')
   assert.deepEqual(show.events.map((e) => [e.id, e.actor?.kind]), [['e963', 'owner'], ['e964', 'owner']])
+})
+
+// --- Bootstrap pin (src/pin-request.ts) -------------------------------------------------------------
+
+const CUTOFF = Date.parse(FREEZE_CUTOFF)
+const LATER = 'c0ffee00-2222-4333-8444-555555555555'
+
+function pinItem(device?: string) {
+  const r = newPinRequest({ now: NOW, ...(device ? { device } : {}) })
+  if (!r.ok) throw new Error(r.problems.join())
+  const q: ItemEvent = {
+    id: 'e20',
+    kind: 'commented',
+    actor: TONY,
+    data: { text: r.text, ask: { context: r.text, questions: [{ prompt: PIN_PROMPT, options: [{ label: pinLabel(r.code) }, { label: DECLINE_LABEL }] }] } },
+    at: NOW + 1000
+  }
+  return { r, q }
+}
+
+function pinAnswer(id: string, reply: string, actor: ItemEvent['actor'], at = NOW + 60_000): ItemEvent {
+  return { id, kind: 'commented', actor, data: { text: `${PIN_PROMPT}${ANSWER_ARROW}${reply}`, answers: 'e20' }, at }
+}
+
+/** History before the cutoff: the Mac and the phone answered as the owner; LATER only after it. */
+function historyItems(): World['items'] {
+  return new Map([
+    [14, { last: 'e5', events: [{ id: 'e5', kind: 'commented', actor: { kind: 'owner', device: MAC }, data: { text: 'ok' }, at: CUTOFF - 86_400_000 }] }],
+    [47, { last: 'e9', events: [{ id: 'e9', kind: 'commented', actor: { kind: 'owner', device: PHONE }, data: { text: 'ok' }, at: CUTOFF - 60_000 }] }],
+    [48, { last: 'e3', events: [{ id: 'e3', kind: 'commented', actor: { kind: 'owner', device: LATER }, data: { text: 'ok' }, at: CUTOFF + 60_000 }] }]
+  ])
+}
+
+test('bootstrap pin: the frozen list is built once from history before the cutoff; the phone pins itself, once, and the path closes', async () => {
+  const world: World = { items: historyItems(), files: new Map(), calls: [] }
+  const { worker, host, refresh } = await start(world, { history: false })
+  await refresh()
+  const storage = () => host.data().storage as Record<string, unknown>
+  assert.deepEqual((storage()[FROZEN_KEY] as { devices: string[] }).devices, [PHONE, MAC].sort())
+  assert.ok(world.calls.includes('list Tony 100'), 'the freeze reads history at depth')
+  let view = await worker.request('proposals.list', {})
+  assert.equal(view.phonePin?.state, 'open')
+  assert.deepEqual(view.devices.filter((d) => d.frozen).map((d) => d.device), [PHONE, MAC].sort())
+
+  // A pin request, answered from the phone itself.
+  const { r, q } = pinItem()
+  world.items.set(60, { last: 'e21', events: [q, pinAnswer('e21', pinLabel(r.code), { kind: 'owner', device: PHONE })] })
+  await refresh()
+  const pins = (storage()[PINNED_KEY] as { devices: { device: string; by?: string }[] }).devices
+  assert.deepEqual(pins.map((p) => [p.device, p.by]), [[PHONE, 'phone']], 'only the answering device')
+  assert.equal((storage()[BOOTSTRAP_KEY] as { closed: boolean; device: string }).device, PHONE)
+  const pinned = logLines(world).find((l) => l.outcome === 'pinned')!
+  assert.deepEqual([pinned.kind, pinned.hash, pinned.item, pinned.answer, pinned.actor], ['pin', r.code, 60, 'e21', { kind: 'owner', device: PHONE }])
+  view = await worker.request('proposals.list', {})
+  assert.equal(view.phonePin?.state, 'closed')
+  assert.equal(view.phonePin?.byPhone?.device, PHONE)
+  assert.equal(view.devices.find((d) => d.device === PHONE)?.pinnedBy, 'phone')
+  assert.equal(view.notice, null)
+
+  // The other frozen device answers a second request: closed for good, it pins nothing.
+  const second = pinItem(MAC)
+  world.items.set(61, { last: 'e21', events: [{ ...second.q, at: NOW + 5000 }, pinAnswer('e21', pinLabel(second.r.code), { kind: 'owner', device: MAC })] })
+  // A replay of the first answer (the item re-read) changes nothing either.
+  world.items.get(60)!.last = 'e22'
+  await refresh()
+  assert.deepEqual((storage()[PINNED_KEY] as { devices: { device: string }[] }).devices.map((p) => p.device), [PHONE])
+  assert.equal(logLines(world).find((l) => l.outcome === 'refused' && l.hash === second.r.code)?.why, PIN_CLOSED)
+  assert.equal(logLines(world).filter((l) => l.outcome === 'pinned').length, 1)
+
+  // Unpinned at the desk: still closed for good; a new phone request is refused.
+  await worker.request('proposals.pin', { device: PHONE, pinned: false })
+  const third = pinItem()
+  world.items.set(62, { last: 'e21', events: [{ ...third.q, at: NOW + 9000 }, pinAnswer('e21', pinLabel(third.r.code), { kind: 'owner', device: PHONE })] })
+  await refresh()
+  assert.deepEqual((storage()[PINNED_KEY] as { devices: unknown[] }).devices, [])
+  assert.equal((await worker.request('proposals.list', {})).phonePin?.state, 'closed')
+
+  // The frozen list never grows: LATER answering again later does not join it.
+  assert.deepEqual((storage()[FROZEN_KEY] as { devices: string[] }).devices, [PHONE, MAC].sort())
+  await worker.deactivate()
+})
+
+test('bootstrap pin: a device first seen after the freeze, or a bot answer, pins nothing; a desk pin closes the path', async () => {
+  const world: World = { items: historyItems(), files: new Map(), calls: [] }
+  const { worker, host, refresh } = await start(world, { history: false })
+  await refresh()
+  const { r, q } = pinItem()
+  world.items.set(60, {
+    last: 'e22',
+    events: [q, pinAnswer('e21', pinLabel(r.code), { kind: 'owner', device: LATER }), pinAnswer('e22', pinLabel(r.code), { ...TONY, device: PHONE } as never)]
+  })
+  await refresh()
+  const storage = () => host.data().storage as Record<string, unknown>
+  assert.equal(storage()[PINNED_KEY], undefined)
+  const whys = logLines(world).filter((l) => l.outcome === 'ignored').map((l) => String(l.why))
+  assert.ok(whys.some((w) => w.includes(`device ${LATER} is not on the frozen list`)))
+  assert.ok(whys.some((w) => /answered by bot/.test(w)))
+  const view = await worker.request('proposals.list', {})
+  assert.deepEqual(view.phonePin?.pending.map((p) => p.code), [r.code])
+
+  // The owner pins the Mac at the desk: the phone path closes, the open request is refused.
+  await worker.request('proposals.pin', { device: MAC, pinned: true })
+  assert.match(String((storage()[BOOTSTRAP_KEY] as { reason: string }).reason), /pinned in the panel/)
+  world.items.get(60)!.events.push(pinAnswer('e23', pinLabel(r.code), { kind: 'owner', device: PHONE }))
+  world.items.get(60)!.last = 'e23'
+  await refresh()
+  assert.deepEqual((storage()[PINNED_KEY] as { devices: { device: string }[] }).devices.map((p) => p.device), [MAC])
+  assert.equal(logLines(world).find((l) => l.outcome === 'refused' && l.hash === r.code)?.why, PIN_CLOSED)
+  await worker.deactivate()
+})
+
+test('bootstrap pin: an existing frozen list is kept as stored, never rebuilt from new history', async () => {
+  const world: World = { items: historyItems(), files: new Map(), calls: [] }
+  const { host, refresh, worker } = await start(world, { storage: { [FROZEN_KEY]: { devices: [MAC], cutoff: FREEZE_CUTOFF, frozenAt: '2026-12-01T10:00:00.000Z' } } })
+  await refresh()
+  assert.deepEqual(((host.data().storage as Record<string, unknown>)[FROZEN_KEY] as { devices: string[] }).devices, [MAC])
+  assert.deepEqual(world.calls.filter((c) => c.startsWith('list')), ['list Tony 50'], 'no history re-read')
+  const { r, q } = pinItem()
+  world.items.set(60, { last: 'e21', events: [q, pinAnswer('e21', pinLabel(r.code), { kind: 'owner', device: PHONE })] })
+  await refresh()
+  assert.equal((host.data().storage as Record<string, unknown>)[PINNED_KEY], undefined, 'the phone is not on the stored list')
+  await worker.deactivate()
 })

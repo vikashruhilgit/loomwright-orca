@@ -46,9 +46,10 @@ export type Proposal = { repo: string; after: ProposalAfter; beforeHash: string;
 export type Before = { project: Record<string, Json> | null; receivers: Record<string, boolean> }
 export type Change = { field: string; from: string; to: string }
 
-export type Outcome = 'seen' | 'applied' | 'rejected' | 'expired' | 'superseded' | 'stale' | 'ignored' | 'refused'
-/** Outcomes that close a proposal: it is never looked at again. */
-export const FINAL: readonly Outcome[] = ['applied', 'rejected', 'expired', 'superseded', 'stale', 'refused']
+/** `pinned`: a bootstrap pin request (src/pin-request.ts) pinned the answering device. */
+export type Outcome = 'seen' | 'applied' | 'pinned' | 'rejected' | 'expired' | 'superseded' | 'stale' | 'ignored' | 'refused'
+/** Outcomes that close a proposal or a pin request: it is never looked at again. */
+export const FINAL: readonly Outcome[] = ['applied', 'pinned', 'rejected', 'expired', 'superseded', 'stale', 'refused']
 
 const HASH_RE = /^[0-9a-f]{12}$/
 /** How far a proposal's createdAt may run ahead of the question's Orca time. */
@@ -333,6 +334,8 @@ export function proposalsOn(item: Item): { found: Found[]; bad: { item: number; 
 export type LogEntry = {
   key: string
   outcome: Outcome
+  /** `pin`: a bootstrap pin request's line (src/pin-request.ts); absent: a proposal's. */
+  kind?: 'pin'
   why?: string
   repo: string
   item: number

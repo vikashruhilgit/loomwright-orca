@@ -31,6 +31,16 @@ export default defineCheck({
       }
     }
   },
+  // Bootstrap pin (docs/PHONE-APPROVAL.md "First device from the phone"): the phone pinned itself
+  // by answering a pin request; the path is closed and the panel says so.
+  'first device pinned by phone': {
+    storage: {
+      'phone:seenDevices': { devices: { '4766fc77-d82c-4723-bb05-55f8812e3f2e': 1796095285032 } },
+      'phone:bootstrapDevices': { devices: ['4766fc77-d82c-4723-bb05-55f8812e3f2e', 'b3d08790-0000-4000-8000-000000000000'], cutoff: '2026-12-01T03:46:09.000Z', frozenAt: '2026-12-02T10:00:00.000Z' },
+      'phone:pinnedDevices': { devices: [{ device: '4766fc77-d82c-4723-bb05-55f8812e3f2e', pinnedAt: '2026-12-02T10:05:00.000Z', by: 'phone' }] },
+      'phone:bootstrapPin': { closed: true, reason: 'pinned by phone', device: '4766fc77-d82c-4723-bb05-55f8812e3f2e', code: 'abcdef012345', item: 70, question: 'e20', answer: 'e21', at: '2026-12-02T10:05:00.000Z' }
+    }
+  },
   'one project set up': {
     storage: {
       'project:vikashruhilgit/loomwright': {

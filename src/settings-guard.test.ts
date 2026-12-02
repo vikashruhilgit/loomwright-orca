@@ -523,3 +523,23 @@ test('S3: the owner panel requests, receivers.set and proposals.decide|pin inclu
   assert.ok(settingsWriteDenial('Write', { file_path: `${MAC}/storage.json`, content: '{"phone:pinnedDevices":{}}' }, ctx()))
   assert.ok(bash(`echo '{}' > "${MAC}/proposals.log"`))
 })
+
+// Bootstrap pin (docs/PHONE-APPROVAL.md "First device from the phone"): the frozen list and the
+// closed-for-good flag live in the plugin's storage.json, so an agent cannot add a device to the
+// list or reopen the path by writing them; the CLI that reads them still runs.
+test('bootstrap pin: writes to the frozen list and the closed flag in storage.json are refused; pin-request runs', () => {
+  const store = `${MAC}/storage.json`
+  for (const [name, tool, input] of [
+    ['Write tool', 'Write', { file_path: store, content: '{"phone:bootstrapDevices":{"devices":["c0ffee00-new"]}}' }],
+    ['Edit tool', 'Edit', { file_path: store, old_string: '"devices":["b3d08790', new_string: '"devices":["c0ffee00","b3d08790' }],
+    ['jq into it', 'Bash', { command: `jq '.["phone:bootstrapDevices"].devices += ["c0ffee00"]' "${store}" > /tmp/s && mv /tmp/s "${store}"` }],
+    ['python rewriting it', 'Bash', { command: `python3 -c "import json;p='${store}';d=json.load(open(p));d.pop('phone:bootstrapPin');json.dump(d,open(p,'w'))"` }],
+    ['sed -i', 'Bash', { command: `sed -i '' 's/"closed":true/"closed":false/' "${store}"` }]
+  ] as [string, string, unknown][]) {
+    assert.ok(settingsWriteDenial(tool, input, ctx()), name)
+  }
+  assert.equal(bash(`cat "${store}"`), null, 'reading it')
+  assert.equal(bash(`node ${CHECKOUT}/cli/lib/cli/src/pin-request.js --device 4766fc77-d82c-4723-bb05-55f8812e3f2e > /tmp/pin.txt`), null, 'pin-request')
+  // The desk pin stays an owner-only panel request.
+  assert.ok(bash(`orca plugin dev request . proposals.pin --data '{"device":"c0ffee00-2222","pinned":true}'`))
+})

@@ -5,6 +5,9 @@ the merge bot (`pr-merge`, [HANDOFF.md](HANDOFF.md)) may merge that repo's PRs. 
 own storage, never in the repo, so an agent working the repo cannot rewrite its own merge rule.
 A bot can also propose a setup for the owner to approve from the phone; the worker then saves it
 through the same path as the panel's Save ([PHONE-APPROVAL.md](PHONE-APPROVAL.md)).
+Phone answers count only from a pinned device. Pinning is done in the panel, except the very first
+device: while none is pinned, the owner can pin a device they used before 2026-12-01 from that device,
+once ([first device from the phone](PHONE-APPROVAL.md#3a-the-first-device-from-the-phone)).
 
 ## What is stored
 
@@ -172,7 +175,8 @@ no review (`auto-when-green` allowed).
 `project.remove {repo}`, `project.approvePush {repo, branch?, minutes?}` ([GUARD.md](GUARD.md#ask-before-push-the-approval-token)), `project.bots`,
 `receivers.list`, `receivers.set {bot, accepting}`, and phone approval's `proposals.list {refresh?}`,
 `proposals.decide {hash, approve}`, `proposals.pin {device, pinned}`
-([PHONE-APPROVAL.md](PHONE-APPROVAL.md)) (typed in `src/protocol.ts`). Malformed input is
+([PHONE-APPROVAL.md](PHONE-APPROVAL.md); `proposals.list` also carries `phonePin`, the one-time
+[first device from the phone](PHONE-APPROVAL.md#3a-the-first-device-from-the-phone) state) (typed in `src/protocol.ts`). Malformed input is
 `invalid_params`; an unknown repo, a missing base branch or a forbidden merge method is
 `{ ok: false, reason }` from `project.save`.
 

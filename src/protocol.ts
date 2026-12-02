@@ -91,11 +91,33 @@ export type PendingProposal = {
 }
 
 /** An owner device seen in item history, and whether answers from it are trusted. */
-export type DeviceRow = { device: string; lastSeen: string | null; pinned: boolean; pinnedAt: string | null }
+export type DeviceRow = {
+  device: string
+  lastSeen: string | null
+  pinned: boolean
+  pinnedAt: string | null
+  /** How it was pinned: the bootstrap pin from the phone, or a panel click. */
+  pinnedBy?: 'phone' | 'panel' | null
+  /** On the frozen list: Orca saw it answer as the owner before the cutoff, so it may pin itself
+   *  from the phone while no device is pinned. */
+  frozen?: boolean
+}
+
+/** The one-time phone pin (src/pin-request.ts). `open`: no device pinned yet and the frozen list
+ *  is built; `closed`: a device was pinned once (by phone or at the desk), so pins are desk-only;
+ *  `not-frozen`: the frozen list is not built yet. */
+export type PhonePinView = {
+  state: 'open' | 'closed' | 'not-frozen'
+  frozen: string[]
+  cutoff: string
+  byPhone: { device: string; at: string; item: number | null; code: string | null } | null
+  pending: { code: string; item: number; bot: string | null; expiresAt: string; device: string | null }[]
+}
 
 export type ProposalsView = {
   pending: PendingProposal[]
   devices: DeviceRow[]
+  phonePin?: PhonePinView
   /** Set while no device is pinned: no phone answer is applied (fail closed). */
   notice: string | null
   /** The last lines of `<store>/proposals.log`, newest last (parsed; unparsable lines dropped). */
