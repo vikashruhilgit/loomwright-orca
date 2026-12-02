@@ -35,6 +35,11 @@ declare module 'node:os' {
   // src/child-env.ts: USER for the CLIs the plugin host starts.
   export function userInfo(): { username: string }
 }
+// Billing per bot (src/billing-node.ts): transcript modification times for the credit estimate.
+declare module 'node:fs' {
+  export function statSync(path: string): { mtimeMs: number }
+  export function utimesSync(path: string, atime: number, mtime: number): void
+}
 // Phone approval (src/proposal.ts): the proposal hash.
 declare module 'node:crypto' {
   export function createHash(algorithm: 'sha256'): { update(data: string, encoding: 'utf8'): { digest(encoding: 'hex'): string } }

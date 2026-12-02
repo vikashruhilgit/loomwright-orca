@@ -1,6 +1,6 @@
 # Requirement: daily usage budget
 
-Status: the MVP is built ([BUDGET.md](../BUDGET.md)); **S13 is in build** (the owner answered Q1-Q8,
+Status: the MVP is built ([BUDGET.md](../BUDGET.md)); **S13 is built, pending the live check** (the owner answered Q1-Q8,
 [below](#owner-answers-to-q1-q8-2026-12-02-via-tony-binding)); S6 waits for an admin key (Q5).
 Written 2026-11-30 with Loomwright's `/product-owner`;
 revised the same day with the owner's answers (decisions D1-D9) and new stories S9-S13, and again

@@ -17,10 +17,13 @@ export function billingStatus(over: Partial<NonNullable<BillingStatus['state']>>
       ],
       warnings: [],
       reverts: [],
+      credit: null,
+      automationHashes: [],
       ...over
     },
     settings: { botChat: 'api-key', botsOnSubscription: ['tony'], keychain: { service: 'loomwright-studio-api-key', account: 'api-key' } },
     writes: [],
+    creditCap: { total: { usd: 5, basis: 'default', note: 'suggested, set your limit' }, perBotUsd: 0, resumeAt: Date.parse('2026-12-03T00:00:00Z'), timezone: 'UTC', today: '2026-12-02' },
     error: null,
     refreshedAt: NOW
   }

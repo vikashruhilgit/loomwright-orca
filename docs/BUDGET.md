@@ -17,7 +17,8 @@ What is built so far:
 | Enforcement (Claude Code `UserPromptSubmit` / `PreToolUse`, Orca `agent.launch.before` / `agent.prompt.before` / `agent.tool.before`), `worker` history lines | built (this doc); the prompt gate needs `install.sh` re-run by the owner |
 | The Work panel strip, start-what-fits plan lines in `budget.status`, migration from `~/.local/share/usage-budget` | built (this doc) |
 | Billing source per bot (D13): the sanctioned bot-home writer, helper test and auto-revert, the panel rows | built ([below](#billing-source-per-bot-d13); S13) |
-| The enforced credit cap (S13), the bill from an admin key (S6) | next PR; S6 only if an admin key appears (Q5) |
+| The enforced credit cap for bots on the key (S13, Q2-Q4): the transcript estimate, the prompt gate, the panel's spend | built ([below](#the-credit-cap)) |
+| The bill from an admin key (S6) | not built: only if an admin key appears (Q5) |
 
 Enforcement reads the cache only: no gate calls `claude` or the API, and no gate stops work that
 is already running.
@@ -51,7 +52,7 @@ imports nothing from Node or Orca, and is compiled into `cli/lib` (and, with enf
 | no cache, unreadable cache, no store, no good reading yet, or the last good reading older than `budgetStaleMinutes` | `allow-stale`, `warning` set (fail open) |
 | `u ≥ f` | unattended new work `pause`, `binding: weekly-floor`, `resumeAt` = the week's reset |
 | `u - d ≥ c` | unattended new work `pause`, `binding: daily`, `resumeAt` = the end of today's budget day |
-| a credit cap set, a credit reading for today, and spend ≥ cap | unattended new work `pause`, `binding: credit`, `resumeAt` = next local midnight (credit is billed by calendar day; no credit source exists yet: [planned](#billing-source-per-bot-d13)) |
+| credit spend | never decides here: the credit cap gates only bots on the API key, in the prompt hook ([The credit cap](#the-credit-cap)); a credit session does not use the weekly limit, and workers, subscription bots and runs are not paused by it |
 | any of the three, attended | `warn` with the same reason (D3: the owner is never blocked) |
 | any of the three, `kind: 'tool'` | `allow` (running steps finish) |
 | `kind: 'status'` | what unattended new work would get (the panel and `budget status`) |
@@ -64,8 +65,8 @@ The decision also carries both caps and which enforces (`capMode`, `capFlat`, `c
 `cap` = the enforcing one), today's budget day (`day: {start, end, daysLeft, basis}`, `basis`
 `reset` or `midnight`) and the suggested daily credit cap (`creditSuggestion: {usdPerDay, basis,
 note}`, D12: `budgetCreditMonthlyLimitUsd` ÷ the days in this month, the billing period taken as
-the calendar month, else $5/day "suggested, set your limit"). The suggestion is display only: only
-`budgetCreditDailyUsd` with a credit reading can pause.
+the calendar month, else $5/day "suggested, set your limit"). With bots on the API key it is the
+enforced credit cap when `budgetCreditDailyUsd` is unset (Q2; [The credit cap](#the-credit-cap)).
 
 All numbers in the decision (`today`, `cap`, `capFlat`, `capAdaptive`, `weekly`, `floor`,
 `remainingToday`, `remainingWeek`) are fractions of the weekly limit; times (`resetsAt`,
@@ -521,11 +522,69 @@ with the owner's answers Q1-Q8 and the safe-by-default addition. Code: `src/bill
   once from a plain Terminal and click **Always Allow**; the next reconcile (within 5 min, or a
   settings change) re-tests. Another item is chosen in Settings. Deleting the item moves every bot
   back to the subscription within 5 min.
-- **Credit cap.** Next PR: today's spend per credit bot from its transcripts × the price table, one
-  enforced total cap (`budgetCreditDailyUsd`, else $5/day or the monthly limit ÷ days, Q2-Q3), the
-  owner's typed prompts warned, never blocked (Q4).
+- **Credit cap.** [Below](#the-credit-cap).
 - **Proof after merge (live check).** A bot-home session's init event shows `apiKeySource:
   "apiKeyHelper"`; a worker's shows `"none"`.
+
+### The credit cap
+
+Code: `src/billing-credit.ts` (pure: prices, the estimate, the cap, the gate, who typed a prompt),
+`estimateCredit` in `src/billing-worker.ts`, `creditBotGate` in
+`hooks/claim-guard/src/budget-prompt-core.ts`.
+
+- **The estimate** (`source: "token-estimate"`; no admin key, Q5). For each bot that was on the key
+  at some time today (its `set` and `remove` lines in `billing-writes.jsonl` give the spans), the
+  worker reads `~/.claude/projects/<slug of the bot home>/*.jsonl` and each session's
+  `subagents/*.jsonl` (files modified since the first span began; a file is reparsed only when its
+  mtime changes), takes each assistant message's `usage` once per message id (the last line wins:
+  it carries the final output count), keeps messages timestamped inside a span, and prices them:
+
+  | Model (USD per million tokens) | Input | Output | Cache read | Note |
+  | --- | --- | --- | --- | --- |
+  | Fable / Mythos 5.2 | 8 | 40 | 0.20 | |
+  | Fable / Mythos 5, 5.1 | 10 | 50 | 1.00 | |
+  | Opus 5.5 | 4 | 20 | 0.20 | |
+  | other Opus | 5 | 25 | 0.50 | |
+  | Sonnet 5.5 | 2 | 10 | 0.10 | |
+  | Sonnet 5 | 2 | 10 | 0.20 | |
+  | other Sonnet | 3 | 15 | 0.30 | |
+  | Haiku 5.5 | 0.10 | 0.50 | 0.01 | over 100K prompt tokens: 0.50 / 2.50 |
+  | other Haiku | 1 | 5 | 0.10 | |
+  | unknown | 10 | 50 | 1.00 | the top price, so the cap errs safe |
+
+  Cache writes cost 1.25 × input (5 min) or 2 × input (1 h, from `usage.cache_creation`); fast mode
+  doubles. The day is the local date in `budgetTimezone` (credit is billed by calendar day). It runs
+  after every reconcile and every 60 s while a bot is (or was today) on the key, into
+  `billing-state.json` `credit: {date, at, timezone, totalUsd, perBot: {<bot>: {usd, since, files}},
+  source, errors}`.
+- **The cap** is one total across credit bots (Q3): `budgetCreditDailyUsd` when set, else D12's
+  suggestion, which enforces (Q2: $5/day, or `budgetCreditMonthlyLimitUsd` ÷ the days in the
+  month). `budgetBotCreditDailyUsd`, when set, also pauses one bot on its own.
+- **The gate** is the `UserPromptSubmit` hook. A session whose payload `cwd` is under
+  `~/.orca/bots/<bot>` (Q7) and whose bot is `api-key` in `billing-state.json` gets the credit gate
+  **instead of** the subscription one. At or over the cap: Orca mail (`──── From: …`), Orca's notes
+  and runs (`[Orca: …]` with nothing after it, `Orca: you were just created…`, `Look around: …`,
+  `<task-notification>`) and an enabled automation's prompt (matched after Orca's `[Orca: …]` and
+  `<<< … >>>` preamble by sha256 of its whitespace-folded text, in full or its first 160 characters;
+  the worker writes the hashes from `automation.list`) are **blocked** with `{"decision":"block",
+  "reason":"Loomwright budget (binding: credit): …"}` until local midnight. Anything else counts as
+  the owner's typing and is **warned once per session, never blocked** (Q4): a guess never blocks
+  the owner. The running turn and its tool calls finish (the gate only sees new prompts).
+  `LOOMWRIGHT_BUDGET=off` and `budgetEnabled = false` turn it off. An estimate older than 10 min
+  still enforces when it is over (spend only grows within a day) and warns once when under; with no
+  estimate for today the bot runs, with one warning.
+- **Not affected:** subscription bots (the override, or no key), workers and the owner's own
+  sessions keep the subscription gates as built; a credit bot is no longer paused by the
+  subscription's daily cap or floor (it does not use them). A credit bot's PreToolUse work starts
+  (`claude -p`, `orca orchestration worker-start`) still meet the subscription gate: what they start
+  runs on the subscription.
+- **Panel.** The billing section's note: *Credit today $x of $cap (set in Settings | suggested …)
+  · token estimate, N min old*; each credit bot's row adds *credit today $x (estimate)*. Over the
+  cap, a danger alert: *Daily credit cap reached: … paused until 00:00 …; running steps finish and
+  your own prompts to them still run.*
+- **Limits.** The estimate is list price × tokens Claude Code recorded; it is not the bill (S6 would
+  read the bill with an admin key). A session started in a bot home by hand counts as that bot. A
+  prompt Orca sends in a shape not listed above counts as the owner's (warned, not blocked).
 
 ## Planning within the budget (S11)
 

@@ -2,9 +2,12 @@
 // cache and the settings mirror in the plugin store, and a small per-session note in the temp
 // folder (prompts seen, warnings already shown). File reads only: no network, no `claude`, no
 // child process. Anything that fails reads as "no reading", which fails open.
+import { createHash } from 'node:crypto'
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { BUDGET_SETTINGS_FILE, BUDGET_STATE_FILE, parseBudgetState, parseSettingsMirror } from '../../../src/budget'
+import { BILLING_STATE_FILE, parseBillingState, type BillingState } from '../../../src/billing'
+import { AUTOMATION_HEAD, normalizePrompt } from '../../../src/billing-credit'
 import type { GateInput } from '../../../src/budget-gate'
 import { resolveStoreOnDisk } from '../../../src/store-path'
 
@@ -24,6 +27,24 @@ export function readBudget(env: Record<string, string | undefined>, home: string
     now,
     state: parseBudgetState(readText(`${store.dir}/${BUDGET_STATE_FILE}`)),
     settings: parseSettingsMirror(readText(`${store.dir}/${BUDGET_SETTINGS_FILE}`)).settings
+  }
+}
+
+/** The billing worker's state (which bots are on the key, today's credit spend), or null. */
+export function readBilling(env: Record<string, string | undefined>, home: string): BillingState | null {
+  const store = resolveStoreOnDisk(env, home)
+  return store.ok ? parseBillingState(readText(`${store.dir}/${BILLING_STATE_FILE}`)) : null
+}
+
+/** Whether `text` (a bot prompt after Orca's preamble) is an enabled automation's prompt: its
+ *  folded text, in full or its first AUTOMATION_HEAD characters, hashes to one the worker wrote. */
+export function automationMatcher(hashes: readonly string[]): (text: string) => boolean {
+  const set = new Set(hashes)
+  const sha = (t: string) => createHash('sha256').update(t, 'utf8').digest('hex')
+  return (text) => {
+    if (!set.size) return false
+    const folded = normalizePrompt(text)
+    return set.has(sha(folded)) || set.has(sha(folded.slice(0, AUTOMATION_HEAD)))
   }
 }
 

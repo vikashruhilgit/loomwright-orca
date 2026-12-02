@@ -593,7 +593,7 @@ export function decide(input: DecideInput): BudgetDecision {
         .join('; ') || null
   }
 
-  // Credit (S6/S13): only when a source reported today's spend and a cap is set.
+  // Credit (S6/S13): shown when a source reported today's spend; it does not decide here.
   const credit = state.credit
   // Credit is billed by calendar day, so its day is the local date and it resumes at local
   // midnight; the subscription's budget day follows the weekly reset (D10).
@@ -616,11 +616,9 @@ export function decide(input: DecideInput): BudgetDecision {
     binding = 'daily'
     resumeAt = dayEnd
     reason = `daily budget reached: ${nums}; new unattended work resumes ${nextDay}`
-  } else if (decided.credit && settings.creditDailyUsd > 0 && decided.credit.spentUsd + EPSILON >= settings.creditDailyUsd) {
-    binding = 'credit'
-    resumeAt = nextLocalMidnight(now, tz.zone)
-    reason = `daily credit cap reached: ${usdText(decided.credit.spentUsd)} of ${usdText(settings.creditDailyUsd)} today (${decided.credit.source}); new unattended work resumes ${localClock(resumeAt, tz.zone)} ${tz.zone}`
   }
+  // Credit never pauses subscription work (S13, D13): the credit cap gates credit bots only, in
+  // the prompt hook (src/billing-credit.ts creditGate); a credit session does not use `u`.
 
   if (!binding) {
     return {

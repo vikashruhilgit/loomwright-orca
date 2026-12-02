@@ -30,7 +30,7 @@ test('S4 / D11: a fresh under-cap reading: today, both caps and which enforces, 
   )
   assert.ok(v.find({ text: /Recommended: the adaptive cap/ }))
   assert.ok(v.find({ text: 'Usage probe: 9 today, $0.06 notional.' }))
-  assert.ok(v.find({ text: 'Credit cap: suggested $5.00/day (suggested, set your limit); not enforced until set.' }))
+  assert.equal(v.find({ text: /Credit cap: suggested/ }), null) // moved to the billing section (S13)
   assert.equal(v.findAll({ type: 'Callout' }).length, 0)
   await v.unmount()
 })

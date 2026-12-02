@@ -920,7 +920,8 @@ function realBillingDeps(): BillingDeps {
     now: () => Date.now(),
     timers: true,
     hostEnvNames: Object.keys(process.env),
-    userSettingsText: () => readUserSettings(home)
+    userSettingsText: () => readUserSettings(home),
+    projectsDir: `${home}/.claude/projects`
   }
 }
 

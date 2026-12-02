@@ -125,13 +125,13 @@ test('S1: a failed probe while the last good reading is fresh still enforces, an
   assert.match(d.warning ?? '', /last probe failed \(timed out after 90 s\)/)
 })
 
-test('S1: with a credit cap set and spend at the cap, unattended new work pauses on credit; no key, credit is null', () => {
+test('S13: credit never pauses subscription work (workers, runs, subscription bots): the credit cap gates credit bots only', () => {
   const credited = state(0.8, 0.79, { credit: { date: '2026-11-30', spentUsd: 5.01, source: 'admin-api', readAt: '2026-11-30T16:25:00Z', error: null } })
   const d = unattended(credited, { ...SETTINGS, creditDailyUsd: 5 })
-  assert.equal(d.verdict, 'pause')
-  assert.equal(d.binding, 'credit')
-  assert.equal(d.resumeAt, MIDNIGHT_IST) // credit is billed by calendar day
+  assert.equal(d.verdict, 'allow')
+  assert.equal(d.binding, null)
   assert.deepEqual(d.credit, { spentUsd: 5.01, capUsd: 5, source: 'admin-api' })
+  assert.equal(MIDNIGHT_IST > 0, true)
   const noKey = unattended(state(0.8, 0.79, { credit: null }), { ...SETTINGS, creditDailyUsd: 5 })
   assert.equal(noKey.credit, null)
   assert.equal(noKey.verdict, 'allow')

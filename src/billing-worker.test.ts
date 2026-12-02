@@ -1,13 +1,13 @@
 // The sanctioned bot-home writer (requirement S13, owner answers Q1-Q8 and the safe-by-default
 // addition), over TEMP homes and a temp store only: never a real bot home, ~/.claude or store.
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { OrcaWorkerApi } from 'orca/worker'
 import { ALWAYS_ALLOW, BILLING_BACKUP_DIR, BILLING_STATE_FILE, BILLING_WRITES_FILE, billingSettingsFrom, DEFAULT_KEYCHAIN, HELPER_COMMAND, helperArgs, MARKER_NAME, parseBillingState, parseWrites, type KeychainItem } from './billing'
 import { keyPresentWith, runWith, testHelperWith } from './billing-node'
 import { nodeBillingFs } from './billing-node'
-import { reconcileOnce, registerBilling, RETEST_EVERY_MS, sha256, type BillingDeps } from './billing-worker'
+import { automationHashes, estimateCredit, reconcileOnce, refreshCredit, registerBilling, RETEST_EVERY_MS, sha256, type BillingDeps } from './billing-worker'
 
 declare const process: { cwd(): string }
 
@@ -461,4 +461,49 @@ test('S13: a settings change reconciles (the owner\'s settings are a trigger)', 
 test('S13: orca plugin check never mounts the writer (it would reach the real bot homes)', () => {
   const src = readFileSync(`${process.cwd()}/src/worker.ts`, 'utf8')
   assert.match(src, /billing: isPluginHarness\(process\.env\) \? undefined : realBillingDeps\(\)/)
+})
+
+// --- The credit estimate (PR 2) ----------------------------------------------------------------
+
+test('S13 AC7: the estimate per credit bot from its transcripts and subagents, only while on the key today; others not counted', async () => {
+  const w = world()
+  const projects = mkdtempSync(`${tmpdir()}/billing-projects-`)
+  try {
+    const d = deps(w, { projectsDir: projects, now: () => Date.parse('2026-12-02T10:00:00Z') })
+    const slug = (bot: string) => `${projects}/${`${w.bots}/${bot}`.replace(/[^A-Za-z0-9]/g, '-')}`
+    mkdirSync(`${slug('lw-dev')}/sess-1/subagents`, { recursive: true })
+    writeFileSync(`${slug('lw-dev')}/sess-1.jsonl`, readFileSync(`${process.cwd()}/src/fixtures/billing/credit-transcript.jsonl`, 'utf8'))
+    writeFileSync(`${slug('lw-dev')}/sess-1/subagents/agent-1.jsonl`, readFileSync(`${process.cwd()}/src/fixtures/billing/credit-subagent.jsonl`, 'utf8'))
+    mkdirSync(slug('tony'), { recursive: true })
+    writeFileSync(`${slug('tony')}/t.jsonl`, readFileSync(`${process.cwd()}/src/fixtures/billing/credit-transcript.jsonl`, 'utf8'))
+    // Modified at 09:00 on the test's day (the files' real mtime depends on when the test runs).
+    const at = Date.parse('2026-12-02T09:00:00Z') / 1000
+    for (const f of [`${slug('lw-dev')}/sess-1.jsonl`, `${slug('lw-dev')}/sess-1/subagents/agent-1.jsonl`, `${slug('tony')}/t.jsonl`]) utimesSync(f, at, at)
+    // lw-dev on the key from 04:00 (its set); tony never was.
+    writeFileSync(`${w.store}/${BILLING_WRITES_FILE}`, `${JSON.stringify({ v: 1, at: '2026-12-02T04:00:00.000Z', bot: 'lw-dev', action: 'set', actions: ['set'], beforeSha256: null, afterSha256: 'x', reason: 'r', backup: null })}\n`)
+    const budget = { ...(await import('./budget')).DEFAULT_BUDGET_SETTINGS, timezone: 'UTC' }
+    const credit = estimateCredit(d, { bots: ['lw-dev', 'tony', 'studio-dev'], budget })!
+    // msg_b $0.028 + msg_c $0.021 (transcript) + msg_e 1000×0.1 + 1000×0.5 = $0.0006 (subagent).
+    assert.ok(Math.abs(credit.totalUsd - 0.0496) < 1e-9, String(credit.totalUsd))
+    assert.deepEqual(Object.keys(credit.perBot), ['lw-dev'])
+    assert.equal(credit.perBot['lw-dev'].files, 2)
+    assert.equal(credit.perBot['lw-dev'].since, '2026-12-02T04:00:00.000Z')
+    assert.equal(credit.date, '2026-12-02')
+    // Moved back at 05:30, on again at 06:30: msg_c (06:00) no longer counts.
+    writeFileSync(`${w.store}/${BILLING_WRITES_FILE}`, [
+      { at: '2026-12-02T04:00:00.000Z', action: 'set' },
+      { at: '2026-12-02T05:30:00.000Z', action: 'remove' },
+      { at: '2026-12-02T06:30:00.000Z', action: 'set' }
+    ].map((l) => JSON.stringify({ v: 1, bot: 'lw-dev', actions: [l.action], beforeSha256: null, afterSha256: 'x', reason: 'r', backup: null, ...l })).join('\n') + '\n')
+    assert.ok(Math.abs(estimateCredit(d, { bots: ['lw-dev'], budget })!.totalUsd - 0.0286) < 1e-9)
+    // The reconcile carries it into the state file for the hook and the panel.
+    const { state } = await reconcileOnce(d, { ...settings(), test: null, forceTest: false, budget, automationHashes: automationHashes(['  Hourly   sweep ']) })
+    assert.ok(state.credit && state.credit.totalUsd > 0)
+    assert.equal(state.automationHashes.length, 1)
+    assert.equal(state.automationHashes[0], sha256('Hourly sweep'))
+    assert.equal(refreshCredit(d, budget)?.totalUsd, state.credit?.totalUsd)
+  } finally {
+    w.cleanup()
+    rmSync(projects, { recursive: true, force: true })
+  }
 })
