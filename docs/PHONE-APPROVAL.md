@@ -12,20 +12,21 @@ that this is unforgeable rather than guarded, is tracked in
 
 | File | What it does |
 | --- | --- |
-| `src/proposal.ts` | The format (canonical JSON, the hash, the item text) and the one decision: item events + store + pinned devices + clock → outcomes. Pure. |
+| `src/proposal.ts` | The format (canonical JSON, the hash, the item text) and the one decision: item events + store + trusted devices + clock → outcomes. Pure. |
 | `src/proposals-worker.ts` | The worker side: reads items through the `orca` CLI on a timer, applies through the panel's save path, writes `proposals.log`, and handles `proposals.list` / `proposals.decide` / `proposals.pin`. |
 | `cli/src/propose.ts` | `propose`: proposed fields → the item text. Read-only. |
-| `src/pin-request.ts` | The one-time phone pin: the request format, the frozen list, and its decision. Pure. |
-| `cli/src/pin-request.ts` | `pin-request`: the item text for the phone pin request. Read-only. |
+| `src/trusted-devices.ts` | The frozen list and the trust rule: pinned, or frozen and not untrusted. Pure. |
 
 ## Owner decisions (2026-12-01, through Tony)
 
 1. **No budget overrides** in a proposal. None exist per project; the budget settings stay global.
 2. **Any bot, or Tony, may propose.** A proposal alone changes nothing.
 3. **Device pinning waits on the owner.** The mechanism and the panel are built, but **nothing is
-   pinned**. With no pinned device, no item answer is applied (fail closed), and the panel says
-   "no pinned devices: approve in the panel or pin a device". The owner devices seen in item
-   history are listed as "seen as owner, not pinned", to pin with a click.
+   pinned**. With no trusted device, no item answer is applied (fail closed), and the panel says
+   "no trusted devices: approve in the panel or pin a device". The owner devices seen in item
+   history are listed as "seen as owner, not trusted", to pin with a click. *Superseded in part on
+   2026-12-02 (item 58):* devices paired before the cutoff are trusted automatically
+   ([section 3](#3-trusted-devices)).
 4. **Expiry: 24 h** after the proposal is made.
 
 ## 1. Propose (a bot or Tony)
@@ -79,7 +80,7 @@ Every 60 s the worker runs `orca bot list --json`, then `orca bot item list --bo
 | It is the newest proposal for that repo, by Orca's time on the question. | `superseded` |
 | The answering `commented` event has `actor.kind == "owner"` (Orca stamps it). | `ignored: answered by bot …` |
 | Its `data.answers` names the proposal's question. | `ignored: not an answer …` |
-| Its `actor.device` is pinned. | `ignored: no pinned devices: …` or `ignored: device … is not pinned` |
+| Its `actor.device` is trusted ([section 3](#3-trusted-devices)). | `ignored: no trusted devices: …` or `ignored: device … is not trusted …` |
 | The proposal's question is the item's latest question. | `ignored: answers eN, but the item's latest question is eM` |
 | The reply is exactly `Reject` … | `rejected` (nothing written) |
 | … or exactly `Approve <hash>`, where the hash is the one computed from the block. | `ignored: the reply is not …` |
@@ -93,32 +94,34 @@ switch for each named bot. That is `applied`.
 
 Each proposal is decided **at most once**. Its hash is recorded in storage (`phone:closed`) before
 anything is written, so the same answer read again does nothing, and a crash part-way never
-applies it twice. An ignored answer stays ignored, even after its device is pinned later. The item
+applies it twice. An ignored answer stays ignored, even after its device is trusted later. The item
 is left for the bot to close.
 
-## 3. Pinned devices
+## 3. Trusted devices
 
-Pinned devices are kept in the plugin's storage (`phone:pinnedDevices`), which agents may not
-write ([GUARD.md](GUARD.md#settings-files-rule-3)). Only the panel's **Pin** / **Unpin** click
-changes them (`proposals.pin`, refused to agents).
+An owner answer is applied only from a **trusted** device (`src/trusted-devices.ts`). A device is
+trusted when:
 
-Besides the panel there is exactly one other way to pin, once: [the first device from the
-phone](#3a-the-first-device-from-the-phone).
+- **it was paired before 1 Dec**: it is on the [frozen list](#the-frozen-list), and the owner has
+  not untrusted it. Nothing needs pinning for these. The panel shows them as **"trusted (paired
+  before 1 Dec)"** with an **Untrust** button; or
+- **the owner pinned it at the desk**: a device first seen after the cutoff (a new phone, a
+  re-paired client) is trusted only once pinned in the panel.
+
+Pins are kept in `phone:pinnedDevices`. Untrusting a frozen device stores an explicit revocation
+in `phone:untrustedDevices` `{devices: [{device, untrustedAt}]}`. The automatic rule never
+overrides it: the device stays untrusted across restarts, and only a desk **Pin** trusts it again
+(which drops the revocation). Unpinning a frozen device that was pinned also untrusts it, so it
+does not fall back to automatic trust. The revocation is written before the pin is dropped, so a
+crash part-way leaves the device untrusted, never trusted again. All of this lives in the plugin's
+storage, which agents may not write ([GUARD.md](GUARD.md#settings-files-rule-3)). Only the panel's
+**Pin** / **Unpin** / **Untrust** clicks change it (`proposals.pin`, refused to agents).
 
 On its first start the worker reads up to 4 pages of 100 items per bot, at most 300 item reads,
 for owner devices. Each device it finds is stored as seen (`phone:seenDevices`), with the last time
-it answered. **Nothing is pinned by that.** The two devices in history on 2026-12-01 were
-`b3d08790…` and `4766fc77…` (the second answered while the owner was away from the Mac). The panel
-lists both as "seen as owner, not pinned".
-
-## 3a. The first device from the phone
-
-Pinning is a panel click, and the owner may be away from the Mac when the first proposal arrives.
-So, **while no device is pinned**, a bot or Tony may ask on an item "Pin this device for
-Loomwright approvals?", and the owner pins the device they answer from by answering "Pin
-&lt;code&gt;" on it. It works once. As soon as any device is pinned, by phone or at the desk, the
-path is closed for good (`phone:bootstrapPin`). From then on, further pins and every unpin are
-desk-only, in the panel. Unpinning everything does not reopen it.
+it answered. **Seeing a device after the cutoff never trusts it.** The two devices in history on
+2026-12-01 were `b3d08790…` and `4766fc77…` (paired 2026-11-26 and 2026-11-27); both are on the
+frozen list, so both are trusted.
 
 ### Why this is as safe as an approval
 
@@ -126,16 +129,20 @@ Phone approvals already trust Orca's actor stamp `{kind: owner, device}` on an a
 could forge one in two ways:
 
 - **(a) Write Orca's items database** (`bot-items.sqlite`). The guard refuses it, but it matches
-  command text ([GUARD.md](GUARD.md#settings-files-rule-3)). This path defeats an approval exactly
-  as much as it defeats a pin: a forged owner answer from a pinned device approves any proposal.
+  command text ([GUARD.md](GUARD.md#settings-files-rule-3)). This path defeats an approval from any
+  trusted device, pinned or frozen, exactly as much: a forged owner answer from a trusted device
+  approves any proposal.
 - **(b) Pair a new client** (`orca pair`), which answers as the owner. The guard refuses it too.
   A new pairing gets a new device id.
 
-The bootstrap pin accepts only devices on a **frozen list**: owner devices with owner-kind events
+Automatic trust covers only devices on the **frozen list**: owner devices with owner-kind events
 that Orca dated **before 2026-12-01T03:46:09Z**, when PR #29 (phone approval, `cbe051c`) merged.
 Before that moment nothing trusted a device id, so nothing had a reason to forge one. A device
-paired later is never on the list, so (b) is blocked outright. (a) is no weaker than for an
-approval. So a bootstrap pin trusts exactly what an approval trusts, not less.
+paired later is never on the list, so (b) is blocked outright: it needs a desk Pin. (a) is no
+weaker than for an approval from a pinned device. So automatic trust trusts exactly what an
+approval already trusts, not less. This is the same argument that made the one-time phone pin
+(PR #30) safe; that pin only ever let a frozen device pin itself, so trusting the frozen devices
+directly removes a step without widening anything.
 
 ### The frozen list
 
@@ -143,57 +150,21 @@ On the first round after this ships, the worker reads item history at the same d
 first-start scan (4 pages of 100 per bot, at most 300 item reads). From that history it takes
 each device of an owner-kind event Orca dated before the cutoff. It adds each seen device whose last
 answer is before the cutoff. It stores the result once in `phone:bootstrapDevices` `{devices,
-cutoff, frozenAt}`. It is **never rebuilt and never grown**: a device seen later does not join
-it, and the cutoff is fixed in code (`FREEZE_CUTOFF`). An event with no time does not count. On
-2026-12-01 the history held two owner devices, `b3d08790…` and `4766fc77…`, both before the cutoff.
-The list lives in the plugin's `storage.json`, which agents may not write
+cutoff, frozenAt}` (the key name is kept from PR #30). It is **never rebuilt and never grown**: a
+device seen later does not join it, a desk Pin does not add to it, and the cutoff is fixed in code
+(`FREEZE_CUTOFF`). An event with no time does not count. Until it is built, nothing is trusted
+automatically. On 2026-12-02 the freeze yields exactly `4766fc77…` and `b3d08790…`. The list
+lives in the plugin's `storage.json`, which agents may not write
 ([GUARD.md](GUARD.md#settings-files-rule-3)).
 
-### Ask (a bot or Tony)
+### The one-time phone pin is removed
 
-```sh
-node <checkout>/cli/lib/cli/src/pin-request.js > /tmp/pin.txt                     # any frozen device
-node <checkout>/cli/lib/cli/src/pin-request.js --device 4766fc77-… > /tmp/pin.txt  # only that one
-orca bot item set <item> --status needs-you --comment-file /tmp/pin.txt \
-  --ask "Pin this device for Loomwright approvals?" --option "Pin <code>" --option "Cancel"
-```
-
-`pin-request` prints the item text: what answering does, the expiry (24 h), a fenced
-`loomwright-pin-request v1` block holding the canonical JSON `{createdAt, device?, expiresAt,
-nonce}`, and `Code: <sha256 of that JSON, first 12 hex digits>`. The random `nonce` makes each
-request's code new. `--json` prints the code, the request, the question and the command
-instead. It reads `storage.json` only to refuse early: when a device is pinned or the path is
-closed, when the frozen list is built and empty, or when `--device` is not on it. Exit 0 with
-the text, 2 when refused. It writes nothing.
-
-### The worker pins only when all of these hold
-
-| Check | Else |
-| --- | --- |
-| No device is pinned and the path was never closed. | `refused: a device is pinned: …` (every open request) |
-| The block is canonical JSON with those keys, a 16-hex nonce, `expiresAt` within 24 h of `createdAt`. The question is `Pin this device for Loomwright approvals?` with options `Pin <code>` and `Cancel`. `createdAt` is not more than 10 min after Orca's time on the question. | `ignored: <why>` |
-| The answer is owner-kind (Orca's stamp). | `ignored: answered by bot …` |
-| Its `data.answers` names the request's question, and that question is the item's latest. | `ignored: …latest question is eM` |
-| The reply is exactly `Cancel` … | `rejected` (nothing pinned) |
-| … or exactly `Pin <code>`, the code computed from the block. | `ignored: the reply is not …` |
-| It is not past `expiresAt`. | `expired` |
-| The answer carries a device id, and it is the request's `device` when one is named. | `ignored: … a device pins only itself` |
-| The frozen list is built, and the answering device is on it. | `ignored: device … is not on the frozen list …` |
-| The context equals what `pin-request` renders, byte for byte apart from trailing whitespace. | `ignored: the item text differs …` |
-
-Then it pins **that device only**, never the other frozen one. That one pins at the desk; it
-cannot use the phone path, which is now closed. Order matters for a crash: the worker first
-marks the path closed for good, then closes the code, then writes the pin. A crash part-way
-leaves nothing pinned and the path closed, so the owner pins at the desk. It never leaves a
-second phone pin. A closed code is never looked at again, so a replayed answer does nothing,
-even on a copy of the request on another item. If two open requests are answered in the same
-round, the earlier question wins and the rest are refused. An ignored answer stays ignored.
-
-The panel lists frozen devices as "on the frozen list". It shows one line for the phone pin:
-open (with the frozen devices and any request asked), closed, or **"Pinned by phone from
-&lt;device&gt; at &lt;time&gt; (item #n)"**. A device pinned this way says "pinned by phone". The
-audit log gets `seen`, `pinned`, `rejected`, `expired`, `ignored` and `refused` lines with
-`"kind": "pin"`. Their `hash` is the code and their `repo` is empty.
+PR #30 let a frozen device pin itself once by answering a "Pin this device for Loomwright
+approvals?" item. With frozen devices trusted automatically it has no purpose, and left running it
+could re-pin a device the owner had untrusted. So it is **removed**, not left inert: the
+`pin-request` CLI, the request format, the question matching and the worker's pin round are gone.
+A stored `phone:bootstrapPin` value is no longer read or written, and a "Pin &lt;code&gt;" answer
+does nothing. Older `"kind": "pin"` lines in `proposals.log` still render in the panel.
 
 ## 4. Audit log and the panel
 
@@ -205,11 +176,12 @@ once. Only the worker writes the log, and the store folder is refused to agents.
 
 The **Projects** panel's "Proposed setups (phone approval)" card shows:
 
-- the "no pinned devices" warning;
+- the "no trusted devices" warning;
 - each pending proposal (repo, item, bot, expiry, `stale`, the diff), with **Approve &lt;hash&gt;**
   and **Reject**. This is the desk path; the log's actor is `owner-panel`. A stale proposal cannot
   be approved;
-- the owner devices, pinned or seen, with **Pin** / **Unpin**;
+- the owner devices: pinned, "trusted (paired before 1 Dec)", untrusted, or seen, with **Pin**,
+  **Unpin** or **Untrust**;
 - the last 20 log lines, and **Read items now**.
 
 Requests: `proposals.list {refresh?}`, `proposals.decide {hash, approve}` (owner only),
@@ -220,8 +192,8 @@ Requests: `proposals.list {refresh?}`, `proposals.decide {hash, approve}` (owner
 - **This is guarded, not unforgeable.** An agent with a shell, as the same macOS user, could write
   `bot-items.sqlite` or pair a new client. The guard refuses both
   ([GUARD.md](GUARD.md#settings-files-rule-3)). It matches command text, so it is best-effort, like
-  the rest of rule 3. A client paired anyway has a device id the owner never pinned, so its answers
-  are ignored. Signed owner approvals from Orca would close this: #28.
+  the rest of rule 3. A client paired anyway has a new device id, never on the frozen list and never
+  pinned, so its answers are ignored. Signed owner approvals from Orca would close this: #28.
 - **The worker reads items through the `orca` CLI.** No plugin host API exists for items. The read
   was verified on 2026-12-01 under the plugin host's environment, reproduced: `env -i` with `PATH`,
   `HOME`, `TMPDIR`, `SSH_AUTH_SOCK`, `GIT_TERMINAL_PROMPT`, `ELECTRON_RUN_AS_NODE`, with and without
@@ -232,8 +204,8 @@ Requests: `proposals.list {refresh?}`, `proposals.decide {hash, approve}` (owner
   before then, the answer no longer answers the latest question, and it is ignored.
 - **Proposals can create or change a project, and switch receivers.** They cannot remove a project
   (desk only).
-- **The phone pin is one-time and limited to the frozen list.** A device the owner starts using
-  after 2026-12-01T03:46:09Z (a new phone, a re-paired client) can only be pinned at the desk.
-  If the frozen list missed a device (history past the scan depth), it can only be pinned at
-  the desk too. The list is never grown to fix that. The phone pin trusts Orca's actor stamp
-  exactly as an approval does, so it is as forgeable as approvals are through (a), and no more.
+- **Automatic trust is limited to the frozen list.** A device the owner starts using after
+  2026-12-01T03:46:09Z (a new phone, a re-paired client) is trusted only once pinned at the desk.
+  If the frozen list missed a device (history past the scan depth), it needs a desk Pin too. The
+  list is never grown to fix that. Automatic trust relies on Orca's actor stamp exactly as an
+  approval does, so it is as forgeable as approvals are through (a), and no more.

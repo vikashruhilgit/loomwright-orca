@@ -2,23 +2,25 @@
 // bots' items itself through the `orca` CLI, runs the one decision (src/proposal.ts), applies an
 // approved proposal through the panel's own save path, and appends every outcome to
 // `<store>/proposals.log`. No bot is in the write path: a bot can propose and ask, but only an
-// Orca-stamped `owner` answer from a pinned device that names the hash writes anything.
+// Orca-stamped `owner` answer from a trusted device (src/trusted-devices.ts) that names the hash
+// writes anything.
 //
 // Plugin storage (agents are refused writes to the store folder, docs/GUARD.md):
 //  - `phone:pinnedDevices` {devices: [{device, pinnedAt}]}: only the owner's panel click changes it.
-//    Nothing is pinned by default, so no phone answer is applied until the owner pins a device.
+//    Nothing is pinned by default; a device off the frozen list is trusted only once pinned.
 //  - `phone:seenDevices` {devices: {<id>: lastSeenMs}}: every owner device in the items read, for
 //    the panel to offer as "seen as owner, not pinned". Seeing a device never trusts it.
 //  - `phone:closed` {<hash>: {outcome, at}}: proposals settled (applied at most once).
 //  - `phone:logged` {keys: [...]}: audit lines already written, so each is written once.
 //  - `phone:bootstrapDevices` {devices, cutoff, frozenAt}: the owner devices Orca dated before
-//    FREEZE_CUTOFF, built once on the first round after the upgrade and never grown. Only these may
-//    be pinned from the phone (src/pin-request.ts).
-//  - `phone:bootstrapPin` {closed: true, reason, device?, …}: set when the first device is pinned,
-//    by phone or at the desk. From then on the phone pin path is closed for good.
+//    FREEZE_CUTOFF, built once on the first round after the upgrade and never grown. These are
+//    trusted automatically unless untrusted (src/trusted-devices.ts).
+//  - `phone:untrustedDevices` {devices: [{device, untrustedAt}]}: frozen devices the owner untrusted
+//    in the panel. The automatic rule never overrides it; only a desk Pin removes an entry.
+//  - `phone:bootstrapPin` (PR #30's one-time phone pin, superseded): no longer read or written.
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import type { ProjectSaveResult, ProposalDecision, ProposalsView } from './protocol'
-import { BOOTSTRAP_KEY, decidePin, frozenDevices, FREEZE_CUTOFF, FROZEN_KEY, PINNED_KEY, type PinDecision } from './pin-request'
+import { frozenDevices, FREEZE_CUTOFF, FROZEN_KEY, PINNED_KEY, trustedDevices, UNTRUSTED_KEY } from './trusted-devices'
 import {
   FINAL,
   NO_PINNED,
@@ -46,7 +48,7 @@ export const SEEN_KEY = 'phone:seenDevices'
 export const CLOSED_KEY = 'phone:closed'
 export const LOGGED_KEY = 'phone:logged'
 export const HISTORY_KEY = 'phone:historyScanned'
-export { BOOTSTRAP_KEY, FROZEN_KEY, PINNED_KEY }
+export { FROZEN_KEY, PINNED_KEY, UNTRUSTED_KEY }
 const MAX_LOGGED = 3000
 const MAX_CLOSED = 1000
 /** Items read per bot each round (`--all`, newest change first: open ones and those just closed). */
@@ -121,7 +123,6 @@ export function parseItemShow(stdout: string): { number: number; bot: string | n
 export function registerProposals(orca: OrcaWorkerApi, deps: ProposalsDeps, hooks: ApplyHooks): { refresh(): Promise<void>; stop(): void } {
   const cache: Cache = new Map()
   let decision: Decision | null = null
-  let pinDecision: PinDecision | null = null
   let readAt: number | null = null
   let readError: string | null = null
   let timer: ReturnType<typeof setInterval> | null = null
@@ -133,13 +134,26 @@ export function registerProposals(orca: OrcaWorkerApi, deps: ProposalsDeps, hook
     if (hasStorage()) await orca.storage.set(key, value)
   }
 
-  type Pin = { device: string; pinnedAt: string; by?: 'phone' }
+  type Pin = { device: string; pinnedAt: string }
   async function pinned(): Promise<Pin[]> {
     const list = obj(await get(PINNED_KEY)).devices
     return (Array.isArray(list) ? list : [])
       .map((d) => obj(d))
       .filter((d) => typeof d.device === 'string' && DEVICE_RE.test(d.device) && typeof d.pinnedAt === 'string')
-      .map((d) => ({ device: d.device as string, pinnedAt: d.pinnedAt as string, ...(d.by === 'phone' ? { by: 'phone' as const } : {}) }))
+      .map((d) => ({ device: d.device as string, pinnedAt: d.pinnedAt as string }))
+  }
+
+  type Revocation = { device: string; untrustedAt: string }
+  async function untrusted(): Promise<Revocation[]> {
+    const list = obj(await get(UNTRUSTED_KEY)).devices
+    return (Array.isArray(list) ? list : [])
+      .map((d) => obj(d))
+      .filter((d) => typeof d.device === 'string' && DEVICE_RE.test(d.device) && typeof d.untrustedAt === 'string')
+      .map((d) => ({ device: d.device as string, untrustedAt: d.untrustedAt as string }))
+  }
+
+  async function trusted(): Promise<Set<string>> {
+    return trustedDevices({ pinned: (await pinned()).map((p) => p.device), frozen: await frozen(), untrusted: (await untrusted()).map((u) => u.device) })
   }
 
   /** The frozen list, or null while it has not been built. */
@@ -148,18 +162,6 @@ export function registerProposals(orca: OrcaWorkerApi, deps: ProposalsDeps, hook
     if (!raw || typeof raw !== 'object') return null
     const list = obj(raw).devices
     return (Array.isArray(list) ? list : []).filter((d): d is string => typeof d === 'string' && DEVICE_RE.test(d))
-  }
-
-  type Bootstrap = { closed: true; reason: string; device?: string; code?: string; item?: number; question?: string; answer?: string; at: string }
-  async function bootstrap(): Promise<Bootstrap | null> {
-    const raw = obj(await get(BOOTSTRAP_KEY))
-    return raw.closed === true ? (raw as unknown as Bootstrap) : null
-  }
-
-  /** Closes the phone pin path for good (once; the first reason stays). */
-  async function closeBootstrap(value: Omit<Bootstrap, 'closed' | 'at'>): Promise<void> {
-    if (await bootstrap()) return
-    await put(BOOTSTRAP_KEY, { closed: true, ...value, at: new Date(deps.now()).toISOString() } as unknown as JsonValue)
   }
 
   async function seen(): Promise<Record<string, number>> {
@@ -287,37 +289,6 @@ export function registerProposals(orca: OrcaWorkerApi, deps: ProposalsDeps, hook
     return { outcome: 'applied' }
   }
 
-  /** The bootstrap pin (src/pin-request.ts): at most one device, ever, and only while none is pinned. */
-  async function bootstrapRound(items: readonly Item[]): Promise<void> {
-    const pins = await pinned()
-    if (pins.length) await closeBootstrap({ reason: `device ${pins[0].device} pinned` })
-    const closedNow = await closed()
-    const loggedKeys = obj(await get(LOGGED_KEY)).keys
-    const ignoredAnswers = new Set((Array.isArray(loggedKeys) ? (loggedKeys as string[]) : []).filter((k) => /^pin:ignored:\d+:/.test(k)).map((k) => k.slice('pin:ignored:'.length)))
-    const p = decidePin({
-      items,
-      frozen: await frozen(),
-      closedForGood: !!(await bootstrap()),
-      closed: new Set(Object.keys(closedNow).filter((h) => (FINAL as readonly string[]).includes(closedNow[h].outcome) || closedNow[h].outcome === 'applying')),
-      ignoredAnswers,
-      now: deps.now()
-    })
-    for (const s of p.settle) await close(s.hash, s.outcome)
-    await writeLog(p.log)
-    if (p.pin) {
-      const { device, found, answer } = p.pin
-      // Closed for good, and the code closed, before the pin is written: a crash part-way leaves
-      // nothing pinned and the path closed (pin at the desk), never a second phone pin.
-      await closeBootstrap({ reason: 'pinned by phone', device, code: found.code, item: found.item, question: found.question, answer: answer.id })
-      await close(found.code, 'pinned')
-      const rest = (await pinned()).filter((x) => x.device !== device)
-      await put(PINNED_KEY, { devices: [...rest, { device, pinnedAt: new Date(deps.now()).toISOString(), by: 'phone' }] })
-      await writeLog([{ key: `pin:pinned:${found.code}`, outcome: 'pinned', kind: 'pin', repo: '', item: found.item, question: found.question, answer: answer.id, actor: answer.actor ?? null, hash: found.code, fields: [] }])
-      orca.log(`device ${device} pinned by phone (pin request ${found.code}, item #${found.item}); the phone pin path is now closed`)
-    }
-    pinDecision = p
-  }
-
   async function round(): Promise<void> {
     try {
       const unfrozen = hasStorage() && (await frozen()) === null
@@ -328,19 +299,18 @@ export function registerProposals(orca: OrcaWorkerApi, deps: ProposalsDeps, hook
       if (unfrozen) {
         const devices = frozenDevices(items, await seen())
         await put(FROZEN_KEY, { devices, cutoff: FREEZE_CUTOFF, frozenAt: new Date(deps.now()).toISOString() })
-        orca.log(`phone pin: frozen ${devices.length} owner device(s) seen before ${FREEZE_CUTOFF}: ${devices.join(', ') || '(none)'}`)
+        orca.log(`trusted devices: frozen ${devices.length} owner device(s) seen before ${FREEZE_CUTOFF}: ${devices.join(', ') || '(none)'}`)
       }
       await noteDevices(items)
       const found = items.flatMap((item) => proposalsOn(item).found)
       const closedNow = await closed()
-      const pins = await pinned()
       const loggedKeys = obj(await get(LOGGED_KEY)).keys
       const ignoredAnswers = new Set((Array.isArray(loggedKeys) ? (loggedKeys as string[]) : []).filter((k) => /^ignored:\d+:/.test(k)).map((k) => k.slice('ignored:'.length)))
       const d = decide({
         ignoredAnswers,
         items,
         store: await storeFor(found),
-        pinned: new Set(pins.map((p) => p.device)),
+        pinned: await trusted(),
         closed: new Set(Object.keys(closedNow).filter((h) => (FINAL as readonly string[]).includes(closedNow[h].outcome) || closedNow[h].outcome === 'applying')),
         now: deps.now()
       })
@@ -348,7 +318,6 @@ export function registerProposals(orca: OrcaWorkerApi, deps: ProposalsDeps, hook
       await writeLog(d.log)
       for (const { found: f, answer } of d.apply) await apply(f, answer.actor ?? null, answer.id)
       decision = d
-      await bootstrapRound(items)
       readAt = deps.now()
       readError = null
     } catch (error) {
@@ -367,8 +336,9 @@ export function registerProposals(orca: OrcaWorkerApi, deps: ProposalsDeps, hook
     const pins = await pinned()
     const seenAt = await seen()
     const frozenNow = await frozen()
-    const boot = await bootstrap()
-    const ids = [...new Set([...pins.map((p) => p.device), ...Object.keys(seenAt)])].sort()
+    const revoked = await untrusted()
+    const trust = await trusted()
+    const ids = [...new Set([...pins.map((p) => p.device), ...(frozenNow ?? []), ...Object.keys(seenAt)])].sort()
     const closedNow = await closed()
     const file = logFile()
     let log: Record<string, unknown>[] = []
@@ -406,18 +376,13 @@ export function registerProposals(orca: OrcaWorkerApi, deps: ProposalsDeps, hook
           lastSeen: seenAt[device] ? new Date(seenAt[device]).toISOString() : null,
           pinned: !!pin,
           pinnedAt: pin?.pinnedAt ?? null,
-          pinnedBy: pin ? (pin.by ?? 'panel') : null,
-          frozen: !!frozenNow?.includes(device)
+          frozen: !!frozenNow?.includes(device),
+          trusted: trust.has(device),
+          untrustedAt: revoked.find((r) => r.device === device)?.untrustedAt ?? null
         }
       }),
-      phonePin: {
-        state: boot ? 'closed' : frozenNow === null ? 'not-frozen' : 'open',
-        frozen: frozenNow ?? [],
-        cutoff: FREEZE_CUTOFF,
-        byPhone: boot?.device && boot.reason === 'pinned by phone' ? { device: boot.device, at: boot.at, item: boot.item ?? null, code: boot.code ?? null } : null,
-        pending: boot ? [] : (pinDecision?.pending ?? []).filter((f) => !closedNow[f.code]).map((f) => ({ code: f.code, item: f.item, bot: f.bot, expiresAt: f.request.expiresAt, device: f.request.device ?? null }))
-      },
-      notice: pins.length ? null : NO_PINNED,
+      frozen: { built: frozenNow !== null, cutoff: FREEZE_CUTOFF },
+      notice: trust.size ? null : NO_PINNED,
       log,
       logFile: file,
       readAt: readAt ? new Date(readAt).toISOString() : null,
@@ -435,12 +400,19 @@ export function registerProposals(orca: OrcaWorkerApi, deps: ProposalsDeps, hook
     if (!DEVICE_RE.test(device)) throw Object.assign(new Error('device must be an Orca device id'), { code: 'invalid_params' })
     if (typeof input.pinned !== 'boolean') throw Object.assign(new Error('pinned must be true or false'), { code: 'invalid_params' })
     if (!hasStorage()) throw Object.assign(new Error('storage:own is not granted'), { code: 'capability_denied' })
+    const at = new Date(deps.now()).toISOString()
     const current = await pinned()
     const rest = current.filter((p) => p.device !== device)
-    const next = input.pinned ? [...rest, current.find((p) => p.device === device) ?? { device, pinnedAt: new Date(deps.now()).toISOString() }] : rest
+    const next = input.pinned ? [...rest, current.find((p) => p.device === device) ?? { device, pinnedAt: at }] : rest
+    // Untrusting a frozen device stores a revocation the automatic rule never overrides: written
+    // before the pin is dropped, so a crash part-way leaves it untrusted, never trusted again.
+    // Only a desk Pin removes it.
+    const revoked = await untrusted()
+    const others = revoked.filter((r) => r.device !== device)
+    if (!input.pinned && (await frozen())?.includes(device) && others.length === revoked.length) await put(UNTRUSTED_KEY, { devices: [...revoked, { device, untrustedAt: at }] })
     await put(PINNED_KEY, { devices: next })
-    if (input.pinned) await closeBootstrap({ reason: `device ${device} pinned in the panel` })
-    orca.log(`device ${device} ${input.pinned ? 'pinned' : 'unpinned'} by the owner in the panel`)
+    if (input.pinned && others.length !== revoked.length) await put(UNTRUSTED_KEY, { devices: others })
+    orca.log(`device ${device} ${input.pinned ? 'pinned' : 'unpinned / untrusted'} by the owner in the panel`)
     orca.panels.post('proposals.changed', {})
     return view()
   })

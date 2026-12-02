@@ -22,23 +22,21 @@ export default defineCheck({
       'handoff:acceptingReceivers': { receivers: [{ bot: 'pr-merge', since: '2026-12-01T10:00:00.000Z' }] }
     }
   },
-  // Phone approval (docs/PHONE-APPROVAL.md): two owner devices seen in item history, none pinned,
-  // so the panel says no phone answer is applied and offers each device to pin.
-  'owner devices seen, none pinned': {
+  // Phone approval (docs/PHONE-APPROVAL.md): one owner device first seen after the cutoff, not
+  // pinned, so the panel says no phone answer is applied and offers it to pin.
+  'owner device seen, not trusted': {
     storage: {
-      'phone:seenDevices': {
-        devices: { 'b3d08790-0000-4000-8000-000000000000': 1796000000000, '4766fc77-d82c-4723-bb05-55f8812e3f2e': 1796095285032 }
-      }
+      'phone:bootstrapDevices': { devices: [], cutoff: '2026-12-01T03:46:09.000Z', frozenAt: '2026-12-02T10:00:00.000Z' },
+      'phone:seenDevices': { devices: { 'c0ffee00-2222-4333-8444-555555555555': 1796200000000 } }
     }
   },
-  // Bootstrap pin (docs/PHONE-APPROVAL.md "First device from the phone"): the phone pinned itself
-  // by answering a pin request; the path is closed and the panel says so.
-  'first device pinned by phone': {
+  // Trusted devices (docs/PHONE-APPROVAL.md "Which devices are trusted"): both owner devices were
+  // paired before the cutoff, so they are trusted with nothing pinned; the Mac was then untrusted.
+  'devices paired before 1 Dec trusted': {
     storage: {
-      'phone:seenDevices': { devices: { '4766fc77-d82c-4723-bb05-55f8812e3f2e': 1796095285032 } },
+      'phone:seenDevices': { devices: { '4766fc77-d82c-4723-bb05-55f8812e3f2e': 1796095285032, 'b3d08790-0000-4000-8000-000000000000': 1796000000000 } },
       'phone:bootstrapDevices': { devices: ['4766fc77-d82c-4723-bb05-55f8812e3f2e', 'b3d08790-0000-4000-8000-000000000000'], cutoff: '2026-12-01T03:46:09.000Z', frozenAt: '2026-12-02T10:00:00.000Z' },
-      'phone:pinnedDevices': { devices: [{ device: '4766fc77-d82c-4723-bb05-55f8812e3f2e', pinnedAt: '2026-12-02T10:05:00.000Z', by: 'phone' }] },
-      'phone:bootstrapPin': { closed: true, reason: 'pinned by phone', device: '4766fc77-d82c-4723-bb05-55f8812e3f2e', code: 'abcdef012345', item: 70, question: 'e20', answer: 'e21', at: '2026-12-02T10:05:00.000Z' }
+      'phone:untrustedDevices': { devices: [{ device: 'b3d08790-0000-4000-8000-000000000000', untrustedAt: '2026-12-02T10:05:00.000Z' }] }
     }
   },
   'one project set up': {

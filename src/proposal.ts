@@ -36,7 +36,7 @@ export const DEFAULT_EXPIRY_HOURS = 24
 export const MAX_EXPIRY_HOURS = 72
 /** Orca joins a question's prompt and the owner's reply with this in the answer's text. */
 export const ANSWER_ARROW = ' → '
-export const NO_PINNED = 'no pinned devices: approve in the panel or pin a device'
+export const NO_PINNED = 'no trusted devices: approve in the panel or pin a device'
 
 export type Json = string | number | boolean | null | Json[] | { [key: string]: Json }
 export type ProposalAfter = { [K in ProjectField]?: Json } & { acceptingReceivers?: Record<string, boolean> }
@@ -46,10 +46,9 @@ export type Proposal = { repo: string; after: ProposalAfter; beforeHash: string;
 export type Before = { project: Record<string, Json> | null; receivers: Record<string, boolean> }
 export type Change = { field: string; from: string; to: string }
 
-/** `pinned`: a bootstrap pin request (src/pin-request.ts) pinned the answering device. */
-export type Outcome = 'seen' | 'applied' | 'pinned' | 'rejected' | 'expired' | 'superseded' | 'stale' | 'ignored' | 'refused'
-/** Outcomes that close a proposal or a pin request: it is never looked at again. */
-export const FINAL: readonly Outcome[] = ['applied', 'pinned', 'rejected', 'expired', 'superseded', 'stale', 'refused']
+export type Outcome = 'seen' | 'applied' | 'rejected' | 'expired' | 'superseded' | 'stale' | 'ignored' | 'refused'
+/** Outcomes that close a proposal: it is never looked at again. */
+export const FINAL: readonly Outcome[] = ['applied', 'rejected', 'expired', 'superseded', 'stale', 'refused']
 
 const HASH_RE = /^[0-9a-f]{12}$/
 /** How far a proposal's createdAt may run ahead of the question's Orca time. */
@@ -334,8 +333,6 @@ export function proposalsOn(item: Item): { found: Found[]; bad: { item: number; 
 export type LogEntry = {
   key: string
   outcome: Outcome
-  /** `pin`: a bootstrap pin request's line (src/pin-request.ts); absent: a proposal's. */
-  kind?: 'pin'
   why?: string
   repo: string
   item: number
@@ -361,6 +358,7 @@ export type DecideInput = {
   items: readonly Item[]
   /** The store (key → value) as it is now. */
   store: Record<string, unknown>
+  /** The trusted devices (src/trusted-devices.ts): pinned, or frozen and not untrusted. */
   pinned: ReadonlySet<string>
   /** Hashes already closed (FINAL outcomes). */
   closed: ReadonlySet<string>
@@ -446,7 +444,7 @@ export function decide(input: DecideInput): Decision {
         continue
       }
       if (!actor.device || !input.pinned.has(actor.device)) {
-        ignore(input.pinned.size === 0 ? NO_PINNED : `device ${actor.device ?? '(none)'} is not pinned`)
+        ignore(input.pinned.size === 0 ? NO_PINNED : `device ${actor.device ?? '(none)'} is not trusted (not pinned, and not paired before 1 Dec)`)
         continue
       }
       if (latest !== found.question) {
