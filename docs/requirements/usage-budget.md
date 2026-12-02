@@ -876,7 +876,7 @@ MVP status: built ([BUDGET.md](../BUDGET.md)).
 
 **Owner addition (same day): switching is safe by default.** A bot is switched to the key only after
 a **helper test** passes: the worker runs the exact helper command, checks the printed key's shape
-(`sk-ant-api…`, never logged or kept) and makes one tiny authenticated API call (`GET /v1/models?limit=1`,
+(`sk-ant-<kind>[NN]-…`, any kind but admin; never logged or kept) and makes one tiny authenticated API call (`GET /v1/models?limit=1`,
 no tokens). If a switched bot's helper test later fails, the worker removes that bot's `apiKeyHelper`
 (back to the subscription), logs it in `billing-writes.jsonl` and shows it in the panel. Never leave
 a bot failing. This replaces S13's "the worker never runs `security … -w`": the worker runs it only

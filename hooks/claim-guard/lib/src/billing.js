@@ -8,7 +8,7 @@
 // worker's helper test (src/billing-node.ts) checks only its shape and that the API accepts it, and
 // keeps neither. `redactKeys` scrubs any text that is shown or logged, as a second line of defence.
 Object.defineProperty(exports, "__esModule", { value: true });
-exports.ALWAYS_ALLOW = exports.BILLING_SETTING_KEYS = exports.DEFAULT_BILLING_SETTINGS = exports.BILLING_BACKUP_DIR = exports.BILLING_STATE_FILE = exports.BILLING_WRITES_FILE = exports.OVERRIDING_ENV = exports.MARKER_VALUE = exports.MARKER_NAME = exports.HELPER_COMMAND = exports.DEFAULT_KEYCHAIN = void 0;
+exports.REFUSED_KEY_KINDS = exports.ALWAYS_ALLOW = exports.BILLING_SETTING_KEYS = exports.DEFAULT_BILLING_SETTINGS = exports.BILLING_BACKUP_DIR = exports.BILLING_STATE_FILE = exports.BILLING_WRITES_FILE = exports.OVERRIDING_ENV = exports.MARKER_VALUE = exports.MARKER_NAME = exports.HELPER_COMMAND = exports.DEFAULT_KEYCHAIN = void 0;
 exports.helperArgs = helperArgs;
 exports.helperCommand = helperCommand;
 exports.isPluginHelper = isPluginHelper;
@@ -191,10 +191,20 @@ function currentHelper(text) {
     }
 }
 // --- Keys --------------------------------------------------------------------------------------
-/** A standard API key's shape (`sk-ant-api03-…`). An admin key (`sk-ant-admin…`) cannot call the
- *  Messages API, so it is refused here. */
+/** Key kinds that cannot call the Messages API, refused by shape (an admin key manages the
+ *  organisation only). */
+exports.REFUSED_KEY_KINDS = ['admin'];
+/** An API key's shape: `sk-ant-<kind>[NN]-<rest>`, where `<kind>` is 2-16 lowercase letters with an
+ *  optional two-digit version (`api03`, `usr`, …), `<rest>` at least 20 of `[A-Za-z0-9_-]`, and the
+ *  whole at most 512 characters. Not one hard-coded prefix: Anthropic issues more than one kind
+ *  (an `sk-ant-usr…` key is a working API key), and the helper test's live API call is what decides
+ *  whether a key works. Refused here: anything not starting `sk-ant-`, and a known non-Messages kind
+ *  (`REFUSED_KEY_KINDS`, any kind starting with one: `sk-ant-admin01-…`). */
 function isApiKeyShape(text) {
-    return /^sk-ant-api\d{2}-[A-Za-z0-9_-]{20,}$/.test(text);
+    if (text.length > 512)
+        return false;
+    const m = /^sk-ant-([a-z]{2,16})(\d{2})?-[A-Za-z0-9_-]{20,}$/.exec(text);
+    return !!m && !exports.REFUSED_KEY_KINDS.some((kind) => m[1].startsWith(kind));
 }
 /** Any `sk-ant-…` token in `text`, replaced by a fixed placeholder. */
 function redactKeys(text) {
