@@ -1,0 +1,464 @@
+// The sanctioned bot-home writer (requirement S13, owner answers Q1-Q8 and the safe-by-default
+// addition), over TEMP homes and a temp store only: never a real bot home, ~/.claude or store.
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { assert, mockHost, mountWorker, test } from 'orca/testing'
+import type { OrcaWorkerApi } from 'orca/worker'
+import { ALWAYS_ALLOW, BILLING_BACKUP_DIR, BILLING_STATE_FILE, BILLING_WRITES_FILE, billingSettingsFrom, DEFAULT_KEYCHAIN, HELPER_COMMAND, helperArgs, MARKER_NAME, parseBillingState, parseWrites, type KeychainItem } from './billing'
+import { keyPresentWith, runWith, testHelperWith } from './billing-node'
+import { nodeBillingFs } from './billing-node'
+import { reconcileOnce, registerBilling, RETEST_EVERY_MS, sha256, type BillingDeps } from './billing-worker'
+
+declare const process: { cwd(): string }
+
+const LW_DEV = readFileSync(`${process.cwd()}/src/fixtures/billing/lw-dev-settings.local.json`, 'utf8')
+const FAKE_KEY = `sk-ant-api03-${'Z'.repeat(60)}`
+const NOW = Date.parse('2026-12-02T10:00:00Z')
+
+type World = { home: string; bots: string; store: string; cleanup(): void }
+
+/** A temp home: three bots (lw-dev with the fixture env, tony and studio-dev without settings),
+ *  a user ~/.claude/settings.json and a workspace's settings that must never change. */
+function world(): World {
+  const home = mkdtempSync(`${tmpdir()}/billing-home-`)
+  const bots = `${home}/.orca/bots`
+  for (const bot of ['lw-dev', 'tony', 'studio-dev']) {
+    mkdirSync(`${bots}/${bot}/.claude`, { recursive: true })
+    writeFileSync(`${bots}/${bot}/bot.json`, '{}')
+  }
+  mkdirSync(`${bots}/not-a-bot`, { recursive: true }) // no bot.json: never touched
+  writeFileSync(`${bots}/lw-dev/.claude/settings.local.json`, LW_DEV)
+  mkdirSync(`${home}/.claude`, { recursive: true })
+  writeFileSync(`${home}/.claude/settings.json`, '{"hooks":{}}\n')
+  writeFileSync(`${home}/.claude/settings.local.json`, '{}\n')
+  mkdirSync(`${home}/orca/workspaces/repo/.claude`, { recursive: true })
+  writeFileSync(`${home}/orca/workspaces/repo/.claude/settings.local.json`, '{"env":{}}\n')
+  const store = mkdtempSync(`${tmpdir()}/billing-store-`)
+  return { home, bots, store, cleanup: () => [home, store].forEach((d) => rmSync(d, { recursive: true, force: true })) }
+}
+
+type Fake = BillingDeps & { tests: number; key: boolean; result: 'passed' | 'failed' | 'inconclusive'; at: number }
+
+function deps(w: World, over: Partial<BillingDeps> = {}): Fake {
+  const d: Fake = {
+    tests: 0,
+    key: true,
+    result: 'passed',
+    at: NOW,
+    botsDir: w.bots,
+    storeDir: () => w.store,
+    fs: nodeBillingFs(),
+    keyPresent: async () => d.key,
+    testHelper: async () => {
+      d.tests++
+      return { result: d.result, why: `fake ${d.result}` }
+    },
+    now: () => d.at,
+    timers: false,
+    hostEnvNames: ['PATH', 'HOME'],
+    userSettingsText: () => readFileSync(`${w.home}/.claude/settings.json`, 'utf8'),
+    ...over
+  }
+  return d
+}
+
+const settings = (raw: Record<string, unknown> = {}) => ({ settings: billingSettingsFrom(raw).settings, problems: [] as string[] })
+
+async function run(d: Fake, raw: Record<string, unknown> = {}, forceTest = false) {
+  const prev = parseBillingState(d.fs.readText(`${d.storeDir()}/${BILLING_STATE_FILE}`))
+  return reconcileOnce(d, { ...settings(raw), test: prev?.test ?? null, forceTest })
+}
+
+const read = (w: World, bot: string) => {
+  const path = `${w.bots}/${bot}/.claude/settings.local.json`
+  return existsSync(path) ? (JSON.parse(readFileSync(path, 'utf8')) as Record<string, unknown> & { env?: Record<string, string> }) : null
+}
+const log = (w: World) => parseWrites(existsSync(`${w.store}/${BILLING_WRITES_FILE}`) ? readFileSync(`${w.store}/${BILLING_WRITES_FILE}`, 'utf8') : null)
+const untouched = (w: World) => [`${w.home}/.claude/settings.json`, `${w.home}/.claude/settings.local.json`, `${w.home}/orca/workspaces/repo/.claude/settings.local.json`].map((p) => sha256(readFileSync(p, 'utf8')))
+
+test('S13 AC1: no Keychain item: every bot on the subscription, our helper removed, no helper test, the marker added (Q1)', async () => {
+  const w = world()
+  try {
+    writeFileSync(`${w.bots}/tony/.claude/settings.local.json`, JSON.stringify({ apiKeyHelper: HELPER_COMMAND }))
+    const d = deps(w)
+    d.key = false
+    const { state } = await run(d)
+    assert.equal(d.tests, 0)
+    assert.equal(state.keyPresent, false)
+    for (const bot of state.bots) {
+      assert.equal(bot.source, 'subscription')
+      assert.equal(bot.label, 'subscription (no key)')
+      assert.equal(read(w, bot.name)?.apiKeyHelper, undefined)
+      assert.equal(read(w, bot.name)?.env?.[MARKER_NAME], 'bot')
+    }
+    assert.deepEqual(state.bots.map((b) => b.name), ['lw-dev', 'studio-dev', 'tony'])
+    assert.equal(existsSync(`${w.bots}/not-a-bot/.claude`), false)
+    assert.equal(log(w).find((l) => l.bot === 'tony')?.reason, 'no Keychain item: back to the subscription')
+  } finally {
+    w.cleanup()
+  }
+})
+
+test('S13 AC2: the item, defaults, helper test passed: each bot gains exactly the helper (and the marker), every other key kept; a second reconcile writes nothing', async () => {
+  const w = world()
+  try {
+    const d = deps(w)
+    const before = untouched(w)
+    await run(d)
+    assert.equal(d.tests, 1)
+    assert.deepEqual(read(w, 'lw-dev'), {
+      env: { OTEL_RESOURCE_ATTRIBUTES: 'service.name=fixture-bot,team=fixture', [MARKER_NAME]: 'bot' },
+      apiKeyHelper: HELPER_COMMAND
+    })
+    for (const bot of ['tony', 'studio-dev']) assert.deepEqual(read(w, bot), { env: { [MARKER_NAME]: 'bot' }, apiKeyHelper: HELPER_COMMAND })
+    const lines = log(w).length
+    const bytes = readFileSync(`${w.bots}/lw-dev/.claude/settings.local.json`, 'utf8')
+    d.at += 60_000
+    const second = await run(d)
+    assert.equal(second.writes.length, 0)
+    assert.equal(log(w).length, lines)
+    assert.equal(readFileSync(`${w.bots}/lw-dev/.claude/settings.local.json`, 'utf8'), bytes)
+    assert.equal(d.tests, 1) // the last test is still recent
+    // AC4: ~/.claude/settings.json, ~/.claude/settings.local.json and a workspace's settings unchanged.
+    assert.deepEqual(untouched(w), before)
+  } finally {
+    w.cleanup()
+  }
+})
+
+test('S13 AC3: the override moves tony back, the others keep theirs; a different helper is never removed and is reported', async () => {
+  const w = world()
+  try {
+    const d = deps(w)
+    await run(d)
+    writeFileSync(`${w.bots}/studio-dev/.claude/settings.local.json`, JSON.stringify({ apiKeyHelper: '/opt/my-helper.sh', env: { [MARKER_NAME]: 'bot' } }))
+    const { state } = await run(d, { billingBotsOnSubscription: 'tony, studio-dev, ghost' })
+    assert.equal(read(w, 'tony')?.apiKeyHelper, undefined)
+    assert.equal(read(w, 'lw-dev')?.apiKeyHelper, HELPER_COMMAND)
+    assert.equal(read(w, 'studio-dev')?.apiKeyHelper, '/opt/my-helper.sh')
+    const studio = state.bots.find((b) => b.name === 'studio-dev')!
+    assert.equal(studio.helper, 'foreign')
+    assert.match(studio.warnings.join(), /not the plugin's: left alone/)
+    assert.equal(state.bots.find((b) => b.name === 'tony')?.label, 'subscription (override)')
+    assert.ok(state.warnings.some((x) => /"ghost", which is not a bot folder/.test(x)))
+  } finally {
+    w.cleanup()
+  }
+})
+
+test('S13 AC4: every write appends one log line with both hashes, and backs up the file it replaced', async () => {
+  const w = world()
+  try {
+    const d = deps(w)
+    const { writes } = await run(d)
+    assert.equal(writes.length, 3)
+    const lines = log(w)
+    assert.equal(lines.length, 3)
+    const lw = lines.find((l) => l.bot === 'lw-dev')!
+    assert.equal(lw.action, 'set')
+    assert.deepEqual(lw.actions, ['set', 'marker'])
+    assert.equal(lw.beforeSha256, sha256(LW_DEV))
+    assert.equal(lw.afterSha256, sha256(readFileSync(`${w.bots}/lw-dev/.claude/settings.local.json`, 'utf8')))
+    assert.equal(readFileSync(`${w.store}/${lw.backup}`, 'utf8'), LW_DEV)
+    const tony = lines.find((l) => l.bot === 'tony')!
+    assert.equal(tony.beforeSha256, null) // there was no file: nothing to back up
+    assert.equal(tony.backup, null)
+    assert.deepEqual(readdirSync(`${w.store}/${BILLING_BACKUP_DIR}`).length, 1)
+  } finally {
+    w.cleanup()
+  }
+})
+
+test('Owner addition: safe by default: a failed or inconclusive helper test never switches a bot', async () => {
+  for (const result of ['failed', 'inconclusive'] as const) {
+    const w = world()
+    try {
+      const d = deps(w)
+      d.result = result
+      const { state } = await run(d)
+      for (const bot of ['lw-dev', 'tony', 'studio-dev']) assert.equal(read(w, bot)?.apiKeyHelper, undefined, `${result} ${bot}`)
+      assert.ok(state.bots.every((b) => b.source === 'subscription'))
+      assert.match(state.warnings[0], new RegExp(`API key helper test ${result}`))
+    } finally {
+      w.cleanup()
+    }
+  }
+})
+
+test('Owner addition: auto-revert: when a later helper test fails, every switched bot goes back to the subscription, logged and listed', async () => {
+  const w = world()
+  try {
+    const d = deps(w)
+    await run(d)
+    assert.equal(read(w, 'lw-dev')?.apiKeyHelper, HELPER_COMMAND)
+    // An inconclusive re-test keeps the switched bots on the key.
+    d.result = 'inconclusive'
+    d.at += RETEST_EVERY_MS
+    await run(d)
+    assert.equal(read(w, 'lw-dev')?.apiKeyHelper, HELPER_COMMAND)
+    // A failed one reverts them.
+    d.result = 'failed'
+    d.at += RETEST_EVERY_MS
+    const { state, writes } = await run(d)
+    assert.equal(d.tests, 3)
+    for (const bot of ['lw-dev', 'tony', 'studio-dev']) assert.equal(read(w, bot)?.apiKeyHelper, undefined)
+    assert.equal(read(w, 'lw-dev')?.env?.OTEL_RESOURCE_ATTRIBUTES, 'service.name=fixture-bot,team=fixture')
+    assert.equal(writes.length, 3)
+    assert.ok(writes.every((l) => l.action === 'remove' && /^auto-revert: helper test failed \(fake failed\)/.test(l.reason)))
+    assert.deepEqual(state.reverts.map((r) => r.bot).sort(), ['lw-dev', 'studio-dev', 'tony'])
+    assert.equal(state.bots[0].label, 'subscription (helper test failed)')
+    // It comes back once a test passes again (the next re-test).
+    d.result = 'passed'
+    d.at += RETEST_EVERY_MS
+    await run(d)
+    assert.equal(read(w, 'lw-dev')?.apiKeyHelper, HELPER_COMMAND)
+  } finally {
+    w.cleanup()
+  }
+})
+
+test('S13: the key appearing forces a helper test at once; removing it moves every bot back', async () => {
+  const w = world()
+  try {
+    const d = deps(w)
+    d.key = false
+    await run(d)
+    d.key = true
+    d.at += 60_000
+    await run(d, {}, true)
+    assert.equal(d.tests, 1)
+    assert.equal(read(w, 'tony')?.apiKeyHelper, HELPER_COMMAND)
+    d.key = false
+    await run(d)
+    assert.equal(read(w, 'tony')?.apiKeyHelper, undefined)
+  } finally {
+    w.cleanup()
+  }
+})
+
+test('S13: an unparseable settings file is left untouched and reported', async () => {
+  const w = world()
+  try {
+    writeFileSync(`${w.bots}/lw-dev/.claude/settings.local.json`, '{"env": {')
+    const { state } = await run(deps(w))
+    assert.equal(readFileSync(`${w.bots}/lw-dev/.claude/settings.local.json`, 'utf8'), '{"env": {')
+    assert.match(state.bots.find((b) => b.name === 'lw-dev')!.warnings[0], /unparseable/)
+  } finally {
+    w.cleanup()
+  }
+})
+
+test('S13 AC9: an overriding key in a bot env, Orca\'s environment or the user settings env is warned about (names only)', async () => {
+  const w = world()
+  try {
+    writeFileSync(`${w.bots}/tony/.claude/settings.local.json`, JSON.stringify({ env: { ANTHROPIC_API_KEY: FAKE_KEY } }))
+    writeFileSync(`${w.home}/.claude/settings.json`, JSON.stringify({ env: { ANTHROPIC_AUTH_TOKEN: 'x' } }))
+    const { state } = await run(deps(w, { hostEnvNames: ['PATH', 'ANTHROPIC_API_KEY'] }))
+    assert.match(state.bots.find((b) => b.name === 'tony')!.warnings.join(), /ANTHROPIC_API_KEY in its settings env overrides the helper/)
+    assert.ok(state.warnings.some((x) => /ANTHROPIC_API_KEY is set in Orca's environment/.test(x)))
+    assert.ok(state.warnings.some((x) => /ANTHROPIC_AUTH_TOKEN is set in ~\/.claude\/settings.json env/.test(x)))
+    assert.equal(JSON.stringify(state).includes('sk-ant-api03'), false)
+  } finally {
+    w.cleanup()
+  }
+})
+
+// --- The helper test (src/billing-node.ts) -------------------------------------------------------
+
+test('Owner decision: the helper test runs the exact helper argv on the configured item, unattended, failing closed; outcomes', async () => {
+  const K = DEFAULT_KEYCHAIN
+  const calls: { file: string; args: readonly string[]; timeoutMs: number }[] = []
+  const runner = (code: number | null, stdout: string) => async (file: string, args: readonly string[], timeoutMs: number) => {
+    calls.push({ file, args, timeoutMs })
+    return { code, stdout }
+  }
+  const seen: string[] = []
+  const ok = async (key: string) => (seen.push(key), 200)
+  assert.deepEqual(await testHelperWith(runner(0, `${FAKE_KEY}\n`), ok, K), { result: 'passed', item: 'loomwright-studio-api-key/api-key', why: 'the helper printed a key the API accepted (HTTP 200)' })
+  assert.equal(calls[0].file, '/usr/bin/security')
+  assert.deepEqual(calls[0].args, ['find-generic-password', '-s', 'loomwright-studio-api-key', '-a', 'api-key', '-w'])
+  assert.equal(`${calls[0].file} ${calls[0].args.join(' ')}`, HELPER_COMMAND) // the very command Claude Code runs
+  assert.ok(calls[0].timeoutMs <= 5_000) // a hard limit of a few seconds
+  assert.deepEqual(seen, [FAKE_KEY]) // trimmed, and only handed to the call
+  // A timeout (an allow dialog nobody answers) FAILS, in the owner's words.
+  const timedOut = await testHelperWith(runner(null, ''), ok, K)
+  assert.equal(timedOut.result, 'failed')
+  assert.ok(timedOut.why.endsWith(ALWAYS_ALLOW))
+  const denied = await testHelperWith(runner(51, ''), ok, K)
+  assert.ok(denied.result === 'failed' && denied.why.includes(ALWAYS_ALLOW))
+  assert.match((await testHelperWith(runner(44, ''), ok, K)).why, /was not found/)
+  assert.equal((await testHelperWith(runner(0, '\n'), ok, K)).result, 'failed')
+  assert.equal((await testHelperWith(runner(0, `sk-ant-admin01-${'A'.repeat(40)}`), ok, K)).result, 'failed')
+  assert.equal((await testHelperWith(runner(0, 'not a key'), ok, K)).result, 'failed')
+  assert.equal(seen.length, 1) // no API call after any failure above
+  assert.equal((await testHelperWith(runner(0, FAKE_KEY), async () => 401, K)).why, 'the API refused the key (HTTP 401)')
+  assert.equal((await testHelperWith(runner(0, FAKE_KEY), async () => 403, K)).result, 'failed')
+  assert.equal((await testHelperWith(runner(0, FAKE_KEY), async () => 529, K)).result, 'inconclusive')
+  assert.equal(
+    (await testHelperWith(runner(0, FAKE_KEY), async () => {
+      throw new Error(`fetch failed for ${FAKE_KEY}`)
+    }, K)).result,
+    'inconclusive'
+  )
+  // The Keychain check names the item and never asks for the password (no dialog).
+  const kc: (readonly string[])[] = []
+  assert.equal(await keyPresentWith(async (_f, args) => (kc.push(args), { code: 0, stdout: 'attributes' }), K), true)
+  assert.deepEqual(kc[0], ['find-generic-password', '-s', 'loomwright-studio-api-key', '-a', 'api-key'])
+  assert.equal(await keyPresentWith(async () => ({ code: 44, stdout: '' }), K), false)
+  assert.deepEqual(helperArgs({ service: 's', account: 'a' }), ['find-generic-password', '-s', 's', '-a', 'a', '-w'])
+})
+
+test('Owner decision: the real runner kills a helper that hangs (an unanswered dialog) within the hard timeout', async () => {
+  const started = Date.now()
+  const r = await runWith({ PATH: '/usr/bin:/bin' })('/bin/sleep', ['30'], 300)
+  assert.equal(r.code, null)
+  assert.ok(Date.now() - started < 5_000)
+})
+
+test('Owner decision: a failed helper test is logged in billing-writes.jsonl once per distinct failure, even when nothing is written', async () => {
+  const w = world()
+  try {
+    const d = deps(w, { testHelper: async () => ({ result: 'failed', why: `the helper did not finish in 5 s: ${ALWAYS_ALLOW}` }) })
+    await run(d)
+    d.at += RETEST_EVERY_MS
+    await run(d)
+    const events = readFileSync(`${w.store}/${BILLING_WRITES_FILE}`, 'utf8').split('\n').filter((l) => l.includes('"event":"helper-test"')).map((l) => JSON.parse(l) as { result: string; item: string })
+    assert.equal(events.length, 1)
+    assert.equal(events[0].result, 'failed')
+    assert.equal(events[0].item, 'loomwright-studio-api-key/api-key')
+    assert.ok(log(w).every((l) => l.action === 'marker')) // no bot switched
+  } finally {
+    w.cleanup()
+  }
+})
+
+test('Owner decision: the Keychain item is a setting; changing it re-tests and rewrites the plugin\'s helper, never a foreign one', async () => {
+  const w = world()
+  try {
+    const seen: string[] = []
+    const d = deps(w, { keyPresent: async (k) => (seen.push(`${k.service}/${k.account}`), true) })
+    await run(d)
+    assert.equal(read(w, 'tony')?.apiKeyHelper, HELPER_COMMAND)
+    writeFileSync(`${w.bots}/studio-dev/.claude/settings.local.json`, JSON.stringify({ apiKeyHelper: '/opt/my-helper.sh', env: { [MARKER_NAME]: 'bot' } }))
+    d.at += 60_000
+    await run(d, { billingKeychainService: 'other-service', billingKeychainAccount: 'me' })
+    assert.equal(d.tests, 2) // the earlier test was of another item
+    assert.equal(read(w, 'tony')?.apiKeyHelper, '/usr/bin/security find-generic-password -s other-service -a me -w')
+    assert.equal(read(w, 'studio-dev')?.apiKeyHelper, '/opt/my-helper.sh')
+    assert.deepEqual(seen, ['loomwright-studio-api-key/api-key', 'other-service/me'])
+    // A name with shell characters is refused (Claude Code runs the helper in a shell).
+    const bad = billingSettingsFrom({ billingKeychainService: 'x; rm -rf ~' })
+    assert.equal(bad.settings.keychain.service, 'loomwright-studio-api-key')
+    assert.equal(bad.problems.length, 1)
+  } finally {
+    w.cleanup()
+  }
+})
+
+test('S13 AC5: the key never appears in the store, the log, the state, the panel or the worker log (grep sk-ant-)', async () => {
+  const w = world()
+  try {
+    const realTest = (k: KeychainItem) => testHelperWith(async () => ({ code: 0, stdout: `${FAKE_KEY}\n` }), async () => 200, k)
+    const failing = (k: KeychainItem) => testHelperWith(async () => ({ code: 0, stdout: `${FAKE_KEY}\n` }), async () => 401, k)
+    const d = deps(w, { testHelper: realTest })
+    const { worker } = await mounted(d, {})
+    await run(d)
+    d.at += RETEST_EVERY_MS
+    await reconcileOnce({ ...d, testHelper: failing }, { ...settings(), test: parseBillingState(readFileSync(`${w.store}/${BILLING_STATE_FILE}`, 'utf8'))!.test, forceTest: false })
+    const status = await worker.request('billing.status')
+    const texts = [JSON.stringify(status), JSON.stringify(worker.logs)]
+    const walk = (dir: string) => {
+      for (const name of readdirSync(dir)) {
+        const p = `${dir}/${name}`
+        try {
+          texts.push(readFileSync(p, 'utf8'))
+        } catch {
+          walk(p)
+        }
+      }
+    }
+    walk(w.store)
+    walk(w.bots)
+    assert.ok(texts.length > 5)
+    for (const t of texts) assert.equal(t.includes('sk-ant-'), false)
+    await worker.deactivate()
+  } finally {
+    w.cleanup()
+  }
+})
+
+// --- In the worker -----------------------------------------------------------------------------
+
+async function mounted(d: BillingDeps, raw: Record<string, unknown>) {
+  let api: OrcaWorkerApi | null = null
+  const worker = await mountWorker(
+    {
+      default: (orca: OrcaWorkerApi) => {
+        api = orca
+        registerBilling(orca, d)
+      }
+    },
+    { host: mockHost({ settings: raw as never }) }
+  )
+  await new Promise((resolve) => setTimeout(resolve, 30))
+  return { worker, orca: api! }
+}
+
+test('S13 AC6: no request triggers the write: billing.status is the only handler and it never reconciles', async () => {
+  const w = world()
+  try {
+    let keyChecks = 0
+    const d = deps(w, { keyPresent: async () => (keyChecks++, true) })
+    const { worker } = await mounted(d, {})
+    assert.equal(keyChecks, 1) // the start reconcile
+    const lines = log(w).length
+    assert.ok(lines > 0)
+    for (let i = 0; i < 3; i++) {
+      const status = await worker.request('billing.status')
+      assert.equal(status.state?.bots.length, 3)
+    }
+    assert.equal(keyChecks, 1)
+    assert.equal(log(w).length, lines)
+    await worker.deactivate()
+    // The only code paths into the writer: the worker's own start, settings and timer triggers.
+    const src = readFileSync(`${process.cwd()}/src/billing-worker.ts`, 'utf8')
+    const handlers = [...src.matchAll(/panels\.handle\('([^']+)'/g)].map((m) => m[1])
+    assert.deepEqual(handlers, ['billing.status'])
+    const callers = [...src.matchAll(/reconcile\('([^']+)'\)/g)].map((m) => m[1]).sort()
+    assert.deepEqual(callers, ['settings changed', 'start', 'timer'])
+    // No CLI, hook or other module reaches the writer.
+    const grep = (dir: string): string[] =>
+      readdirSync(dir).flatMap((name) => {
+        const p = `${dir}/${name}`
+        if (/\.(ts|tsx|js)$/.test(name)) return /from '[./]*billing-worker'|reconcileOnce\(|registerBilling\(/.test(readFileSync(p, 'utf8')) ? [p.slice(process.cwd().length + 1)] : []
+        return name === 'node_modules' || name.startsWith('.') || /\.\w+$/.test(name) ? [] : grep(p)
+      })
+    const reach = [...grep(`${process.cwd()}/src`), ...grep(`${process.cwd()}/cli`), ...grep(`${process.cwd()}/hooks`)].filter((p) => !p.endsWith('.test.ts')).sort()
+    assert.deepEqual(reach, ['src/billing-node.ts', 'src/billing-worker.ts', 'src/worker.ts'])
+  } finally {
+    w.cleanup()
+  }
+})
+
+test('S13: a settings change reconciles (the owner\'s settings are a trigger)', async () => {
+  const w = world()
+  try {
+    const d = deps(w)
+    const { worker, orca } = await mounted(d, {})
+    assert.equal(read(w, 'tony')?.apiKeyHelper, HELPER_COMMAND)
+    await orca.settings.set('billingBotsOnSubscription', 'tony')
+    await new Promise((resolve) => setTimeout(resolve, 30))
+    assert.equal(read(w, 'tony')?.apiKeyHelper, undefined)
+    const status = await worker.request('billing.status')
+    assert.deepEqual(status.settings.botsOnSubscription, ['tony'])
+    assert.ok(status.writes.some((l) => l.bot === 'tony' && l.action === 'remove'))
+    await worker.deactivate()
+  } finally {
+    w.cleanup()
+  }
+})
+
+test('S13: orca plugin check never mounts the writer (it would reach the real bot homes)', () => {
+  const src = readFileSync(`${process.cwd()}/src/worker.ts`, 'utf8')
+  assert.match(src, /billing: isPluginHarness\(process\.env\) \? undefined : realBillingDeps\(\)/)
+})

@@ -109,6 +109,12 @@ These are read-only to agents in every repo, decided from the tool call alone wi
 | The plugin's store | `<Orca data>/plugins-data/[<source>.]loomwright-orca/` (projects, push approvals, the handoff log, phone approval's [trusted devices](PHONE-APPROVAL.md#3-trusted-devices): the pins, the frozen list of devices paired before 1 Dec, and the untrust revocations in `storage.json`), matched by name under any root: every such folder, not only the live one |
 | The installed guard | `<checkout>/hooks/claim-guard/` of every checkout a `# loomwright-claim-guard` entry in `~/.claude/settings.json` runs, plus the hook's own checkout (`update.sh` and its `updates.log` included), git commands that rewrite such a checkout (`git pull/checkout/reset/stash/merge/rebase/…` in it), and running its scripts any way but one. **The one exception:** exactly `bash <checkout>/hooks/claim-guard/update.sh` ([Updating the installed guard](#updating-the-installed-guard)) |
 
+Bot homes' `~/.orca/bots/<bot>/.claude/settings.local.json` are covered by the first row (any
+`.claude/settings*.json`). Their one writer is the plugin worker's billing reconcile (the
+`apiKeyHelper` and the `LOOMWRIGHT_UNATTENDED` marker, [BUDGET.md](BUDGET.md#billing-source-per-bot-d13)):
+the worker is not an agent, so this rule never sees it, and no request or CLI reaches it. Its log,
+state and backups sit in the store (row four).
+
 `<Orca data>` is `~/Library/Application Support/orca`. Matching ignores case (APFS and NTFS do), expands
 `~` and `$HOME`, resolves paths relative to the cwd (and to any `cd` earlier in the same line), and
 folds `.` and `..`. In the Claude Code hook it also follows symlinks, so writing through a link to a

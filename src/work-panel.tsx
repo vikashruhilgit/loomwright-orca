@@ -26,6 +26,8 @@ import { ago, handoffLine, type BotPresence, type PrWork, type ProjectWork, type
 import type { WorkStatus } from './work-protocol'
 import type { BudgetStatus } from './budget-protocol'
 import { budgetView, importOffer } from './budget-view'
+import type { BillingStatus } from './billing-protocol'
+import { billingView } from './billing-view'
 
 const status = atom<WorkStatus | null>(null)
 const error = atom<string | null>(null)
@@ -33,6 +35,8 @@ const loading = atom(false)
 const budget = atom<BudgetStatus | null>(null)
 const budgetError = atom<string | null>(null)
 const offerHidden = atom(false)
+const billing = atom<BillingStatus | null>(null)
+const billingError = atom<string | null>(null)
 
 function errorText(e: unknown): string {
   return e instanceof Error ? e.message : String(e)
@@ -46,6 +50,12 @@ export async function refresh(force = false): Promise<void> {
     set(budgetError, null)
   } catch (e) {
     set(budgetError, `Could not read the daily budget: ${errorText(e)}`)
+  }
+  try {
+    set(billing, await plugin.request('billing.status', undefined, { timeoutMs: 10_000 }))
+    set(billingError, null)
+  } catch (e) {
+    set(billingError, `Could not read billing per bot: ${errorText(e)}`)
   }
   try {
     set(status, await plugin.request('work.status', force ? { force: true } : undefined, { timeoutMs: 90_000 }))
@@ -121,6 +131,50 @@ function BudgetStrip() {
             Not now
           </Button>
         </Row>
+      ) : null}
+      {view.notes.map((n) => (
+        <Text key={n} muted size="xs">
+          {n}
+        </Text>
+      ))}
+    </Stack>
+  )
+}
+
+/** Billing per bot (docs/BUDGET.md "Billing source per bot"): read-only, one row per bot. */
+function BillingSection() {
+  const s = read(billing)
+  const failed = read(billingError)
+  if (!s) return failed ? <Text muted size="xs">{failed}</Text> : null
+  const view = billingView(s)
+  return (
+    <Stack gap="xs">
+      {view.alerts.map((a) => (
+        <Callout key={a.text} tone={a.tone}>
+          {a.text}
+        </Callout>
+      ))}
+      {view.rows.length ? (
+        <Collapsible title={`Billing per bot: ${view.rows.filter((r) => r.source === 'api-key').length} of ${view.rows.length} on the API key`}>
+          <Stack gap="xs">
+            {view.rows.map((r) => (
+              <Stack key={r.bot} gap="none">
+                <Row gap="xs" wrap>
+                  <Text size="sm">{r.bot}</Text>
+                  <Badge tone={r.source === 'api-key' ? 'accent' : 'neutral'}>{r.source}</Badge>
+                  <Text muted size="xs">
+                    {r.detail}
+                  </Text>
+                </Row>
+                {r.warnings.map((w) => (
+                  <Text key={w} muted size="xs">
+                    {w}
+                  </Text>
+                ))}
+              </Stack>
+            ))}
+          </Stack>
+        </Collapsible>
       ) : null}
       {view.notes.map((n) => (
         <Text key={n} muted size="xs">
@@ -245,6 +299,7 @@ export default function Panel() {
         </Button>
       </Row>
       <BudgetStrip />
+      <BillingSection />
       {failed ? <Callout tone="danger">{failed}</Callout> : null}
       <Warnings list={s?.warnings ?? []} />
       {s?.botsError ? (

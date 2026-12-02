@@ -6,6 +6,7 @@ import { buildProjectWork, claimCandidates, parsePulls, sortWarnings } from './w
 import * as panel from './work-panel'
 import type { WorkStatus } from './work-protocol'
 import { budgetCache, budgetStatus } from './fixtures/budget-status'
+import { billingStatus } from './fixtures/billing-status'
 
 function status(bots = BOTS, log = LOG): WorkStatus {
   const pulls = parsePulls(JSON.stringify(PULLS))
@@ -111,4 +112,18 @@ test("pr-merge's decision and a Loomwright parked pickup render on their PR rows
   assert.ok(view.find({ text: /Handoff log: 12 entries/ }))
   assert.deepEqual(view.errors, [])
   await view.unmount()
+})
+
+test('S13: the billing section: rows per bot under a collapsible, a revert alert, read-only', async () => {
+  const h = mockHost({
+    requests: {
+      'budget.status': () => budgetStatus(budgetCache(0.8, 0.768)),
+      'billing.status': () => ({ ...billingStatus({ reverts: [{ at: new Date(NOW - 60_000).toISOString(), bot: 'lw-dev', why: 'auto-revert: helper test failed (x)' }] }), refreshedAt: NOW }),
+      'work.status': () => status()
+    }
+  })
+  const view = await mount(panel, { host: h })
+  assert.ok(view.find({ type: 'Callout', text: /Bot lw-dev moved back to the subscription/ }))
+  assert.ok(view.find({ type: 'Collapsible', text: /Billing per bot: 1 of 2 on the API key/ }))
+  assert.equal(view.findAll({ type: 'Button' }).length, 1)
 })
