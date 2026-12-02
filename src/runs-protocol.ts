@@ -1,5 +1,20 @@
 // The Runs panel <-> worker contract (kept apart from src/protocol.ts; interfaces merge).
-import type { LaneStatusDoc, LoomwrightInstall } from './loomwright'
+import type { InboxDoc, LaneStatusDoc, LoomwrightInstall, ResourcesDoc, RunListEntry, StatusLineDoc } from './loomwright'
+
+/** One parallel /automate run of a project, as Loomwright reports it. */
+export type RunReport = {
+  /** Its `lane-status --list --json` entry; null when this Loomwright has no `--list` and the run is
+   *  the one plain `lane-status --json` picks (the checkout's newest lane table). */
+  entry: RunListEntry | null
+  /** `lane-status [<run_file>] --json`; null when it could not be run or read, with `laneError`. */
+  lanes: LaneStatusDoc | null
+  laneError?: string
+  /** `--inbox --json` / `--resources --json`; null when this Loomwright has no such JSON form (the
+   *  panel then reads `lanes[].questions` / `machine{}`) or the call failed (`extrasError`). */
+  inbox: InboxDoc | null
+  resources: ResourcesDoc | null
+  extrasError?: string
+}
 
 /** One Loomwright project on this machine: its checkout, and what Loomwright says about it. */
 export type ProjectRuns = {
@@ -9,13 +24,20 @@ export type ProjectRuns = {
   path: string | null
   /** Why it is listed: a `.supervisor/` folder in the checkout, the project setting, or both. */
   source: 'supervisor-dir' | 'setting' | 'both'
-  /** `lane-status --json` run in the checkout (Loomwright picks its newest lane table); null when
-   *  it could not be run or read, with `laneError`. */
-  lanes: LaneStatusDoc | null
-  laneError?: string
-  /** `status-line.sh --root <path>`, verbatim. */
+  /** How the runs were found: `list` = `lane-status --list --json` (running and paused runs only);
+   *  `newest` = an older Loomwright's plain `lane-status --json` (its newest lane table, finished or
+   *  not); null when nothing was run (no checkout) or `--list` failed (`listError`). */
+  discovery: 'list' | 'newest' | null
+  /** Newest `run_started_at` first, null last. */
+  runs: RunReport[]
+  listError?: string
+  /** `status-line.sh --json --root <path>`; null when this Loomwright has none (then `statusLine`). */
+  statusJson: StatusLineDoc | null
+  /** An older Loomwright's plain `status-line.sh --root <path>`, verbatim. */
   statusLine: string | null
   statusError?: string
+  /** The calls this Loomwright has no JSON form of, each answered by the call made before it. */
+  fallbacks: string[]
 }
 
 export type RunsStatus = {
@@ -23,6 +45,8 @@ export type RunsStatus = {
   loomwright: LoomwrightInstall | null
   reason?: string
   projects: ProjectRuns[]
+  /** `Loomwright <version>: update for full run status` when any call fell back; else null. */
+  upgradeNotice: string | null
   refreshedAt: number
   /** Seconds between the panel's refreshes while it is visible (setting `statusRefreshSeconds`). */
   refreshSeconds: number
@@ -30,8 +54,8 @@ export type RunsStatus = {
 
 declare module 'orca' {
   interface PluginRequests {
-    /** Read-only: Loomwright's lane-status and status line for every Loomwright project on this
-     *  machine. Answers from a cache younger than 10 s unless `force`. Never starts or stops a run. */
+    /** Read-only: Loomwright's run status for every Loomwright project on this machine. Answers
+     *  from a cache younger than 10 s unless `force`. Never starts or stops a run. */
     'runs.status': { input: { force?: boolean } | undefined; output: RunsStatus }
   }
 }
