@@ -38,5 +38,4 @@ declare module 'node:os' {
 // Phone approval (src/proposal.ts): the proposal hash.
 declare module 'node:crypto' {
   export function createHash(algorithm: 'sha256'): { update(data: string, encoding: 'utf8'): { digest(encoding: 'hex'): string } }
-  export function randomBytes(size: number): { toString(encoding: 'hex'): string }
 }

@@ -106,7 +106,7 @@ These are read-only to agents in every repo, decided from the tool call alone wi
 | Claude Code settings | `~/.claude/settings.json`, `~/.claude/settings.local.json`, **any** `.claude/settings*.json` (every project's), the managed-settings folder (`/Library/Application Support/ClaudeCode`, `/etc/claude-code`) |
 | Orca's settings | `<Orca data>/profiles/` (holds Orca's live settings: the `settings` document in `profiles/<id>/profile-state.db`, SQLite, plus the pre-migration `orca-data.json`; read on this Mac 2026-11-28), `<Orca data>/orca-profile-index.json(.bak)`, `<Orca data>/plugins-data/plugin-kill-list.json`, `<Orca data>/plugins/plugins.lock.json`, Orca's agent-hook scripts `~/.orca/agent-hooks/` and `<Orca data>/agent-hooks/` (they carry `agent.tool.before` to this plugin) |
 | Orca's items | `<Orca data>/bot-items.sqlite` and its `-wal`, `-shm`, `-journal` files: an owner answer written there directly would pass for one Orca stamped, which [phone approval](PHONE-APPROVAL.md) trusts. Reading is fine (`sqlite3 -readonly`, `orca bot item show`) |
-| The plugin's store | `<Orca data>/plugins-data/[<source>.]loomwright-orca/` (projects, push approvals, the handoff log, phone approval's pinned devices, and the [phone pin](PHONE-APPROVAL.md#3a-the-first-device-from-the-phone)'s frozen device list and closed-for-good flag in `storage.json`), matched by name under any root: every such folder, not only the live one |
+| The plugin's store | `<Orca data>/plugins-data/[<source>.]loomwright-orca/` (projects, push approvals, the handoff log, phone approval's [trusted devices](PHONE-APPROVAL.md#3-trusted-devices): the pins, the frozen list of devices paired before 1 Dec, and the untrust revocations in `storage.json`), matched by name under any root: every such folder, not only the live one |
 | The installed guard | `<checkout>/hooks/claim-guard/` of every checkout a `# loomwright-claim-guard` entry in `~/.claude/settings.json` runs, plus the hook's own checkout (`update.sh` and its `updates.log` included), git commands that rewrite such a checkout (`git pull/checkout/reset/stash/merge/rebase/…` in it), and running its scripts any way but one. **The one exception:** exactly `bash <checkout>/hooks/claim-guard/update.sh` ([Updating the installed guard](#updating-the-installed-guard)) |
 
 `<Orca data>` is `~/Library/Application Support/orca`. Matching ignores case (APFS and NTFS do), expands
@@ -165,8 +165,8 @@ whose target path is protected.
   `proposals.decide|pin` (the owner's panel requests; `proposals.list` and the other reads stay
   allowed), and `orca plugin disable|uninstall loomwright-orca`;
 - `orca pair` (any form but `--help`) and `orca serve reset-identity`. A client paired from a
-  terminal answers items as the owner; phone approval ignores a device the owner has not pinned
-  anyway ([PHONE-APPROVAL.md](PHONE-APPROVAL.md#limits-stated-plainly)).
+  terminal answers items as the owner; phone approval ignores it anyway: its new device id is never on
+  the frozen list, and the owner has not pinned it ([PHONE-APPROVAL.md](PHONE-APPROVAL.md#limits-stated-plainly)).
 
 **Allowed (reads):** `cat`, `jq`, `grep`, `head`, `ls`, `stat`, `shasum`, `diff`, `find` without
 `-delete`/`-exec`, `sqlite3 -readonly`, `cp <protected> <elsewhere>`, a redirect to somewhere else

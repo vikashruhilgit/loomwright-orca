@@ -158,7 +158,7 @@ test('Bots that accept PR handoffs: a list the bots cannot see is shown as a war
   assert.ok(view.find({ text: /The bots cannot see this list \(two installs\), so every handover is refused/ }))
 })
 
-test('Phone approval: no pinned device is a warning; a pending proposal shows its diff; Approve, Pin', async () => {
+test('Phone approval: no trusted device is a warning; a pending proposal shows its diff; Approve, Pin', async () => {
   const PHONE = '4766fc77-d82c-4723-bb05-55f8812e3f2e'
   const decided: { hash: string; approve: boolean }[] = []
   const pins: { device: string; pinned: boolean }[] = []
@@ -175,8 +175,8 @@ test('Phone approval: no pinned device is a warning; a pending proposal shows it
         changes: [{ field: 'mergeRule', from: '(none)', to: 'auto-when-green' }, { field: 'acceptingReceivers.pr-merge', from: 'off', to: 'on' }]
       }
     ],
-    devices: [{ device: PHONE, lastSeen: '2026-11-30T10:00:00.000Z', pinned: false, pinnedAt: null }],
-    notice: 'no pinned devices: approve in the panel or pin a device',
+    devices: [{ device: PHONE, lastSeen: '2026-11-30T10:00:00.000Z', pinned: false, pinnedAt: null, frozen: false, trusted: false, untrustedAt: null }],
+    notice: 'no trusted devices: approve in the panel or pin a device',
     log: [{ at: '2026-12-01T10:00:00.000Z', outcome: 'seen', repo: 'vikashruhilgit/studio-sandbox', item: 60, hash: 'abcdef012345', actor: null }],
     logFile: '/data/plugins-data/local.loomwright-orca/proposals.log',
     readAt: '2026-12-01T10:01:00.000Z'
@@ -195,14 +195,14 @@ test('Phone approval: no pinned device is a warning; a pending proposal shows it
       },
       'proposals.pin': (input: { device: string; pinned: boolean }) => {
         pins.push(input)
-        view = { ...view, notice: null, devices: [{ ...view.devices[0], pinned: true, pinnedAt: '2026-12-01T11:00:00.000Z' }] }
+        view = { ...view, notice: null, devices: [{ ...view.devices[0], pinned: true, pinnedAt: '2026-12-01T11:00:00.000Z', trusted: true }] }
         return view
       }
     }
   })
   const v = await mount(panel, { host: h })
-  assert.ok(v.find({ text: 'no pinned devices: approve in the panel or pin a device' }))
-  assert.ok(v.find({ text: /seen as owner, not pinned/ }))
+  assert.ok(v.find({ text: 'no trusted devices: approve in the panel or pin a device' }))
+  assert.ok(v.find({ text: /seen as owner, not trusted/ }))
   assert.ok(v.find({ text: /mergeRule: \(none\) → auto-when-green\s+acceptingReceivers\.pr-merge: off → on/ }))
   assert.ok(v.find({ text: /Item #60 from Tony · expires 2026-12-02T10:00:00.000Z/ }))
   await v.press({ text: 'Approve abcdef012345' })
@@ -211,20 +211,21 @@ test('Phone approval: no pinned device is a warning; a pending proposal shows it
   await v.press({ text: 'Pin' })
   assert.deepEqual(pins, [{ device: PHONE, pinned: true }])
   assert.ok(v.find({ text: /pinned 2026-12-01T11:00:00.000Z/ }))
-  assert.equal(v.find({ text: 'no pinned devices: approve in the panel or pin a device' }), null)
+  assert.equal(v.find({ text: 'no trusted devices: approve in the panel or pin a device' }), null)
 })
 
-test('Phone pin: open lists the frozen devices and the asked request; after it, "pinned by phone from <device> at <time>"', async () => {
+test('Trusted devices: frozen ones read "trusted (paired before 1 Dec)" with Untrust; an untrusted one offers Pin', async () => {
   const PHONE = '4766fc77-d82c-4723-bb05-55f8812e3f2e'
   const MAC = 'b3d08790-1111-4222-8333-444444444444'
+  const pins: { device: string; pinned: boolean }[] = []
   let view: ProposalsView = {
     pending: [],
     devices: [
-      { device: PHONE, lastSeen: '2026-12-01T03:21:25.032Z', pinned: false, pinnedAt: null, pinnedBy: null, frozen: true },
-      { device: MAC, lastSeen: '2026-11-30T00:53:20.000Z', pinned: false, pinnedAt: null, pinnedBy: null, frozen: true }
+      { device: PHONE, lastSeen: '2026-12-01T03:21:25.032Z', pinned: false, pinnedAt: null, frozen: true, trusted: true, untrustedAt: null },
+      { device: MAC, lastSeen: '2026-11-30T00:53:20.000Z', pinned: false, pinnedAt: null, frozen: true, trusted: true, untrustedAt: null }
     ],
-    phonePin: { state: 'open', frozen: [PHONE, MAC], cutoff: '2026-12-01T03:46:09.000Z', byPhone: null, pending: [{ code: 'abcdef012345', item: 70, bot: 'Tony', expiresAt: '2026-12-03T10:00:00.000Z', device: null }] },
-    notice: 'no pinned devices: approve in the panel or pin a device',
+    frozen: { built: true, cutoff: '2026-12-01T03:46:09.000Z' },
+    notice: null,
     log: [{ at: '2026-12-02T10:00:00.000Z', outcome: 'pinned', kind: 'pin', repo: '', item: 70, hash: 'abcdef012345', actor: { kind: 'owner', device: PHONE } }],
     logFile: '/data/plugins-data/local.loomwright-orca/proposals.log',
     readAt: '2026-12-02T10:01:00.000Z'
@@ -235,21 +236,21 @@ test('Phone pin: open lists the frozen devices and the asked request; after it, 
       'project.list': () => ({ projects: [], storeDir: '/data/plugins-data/local.loomwright-orca' }),
       'project.bots': () => BOTS,
       'receivers.list': (): ReceiverList => ({ receivers: [], mirror: '/m', problems: [] }),
-      'proposals.list': () => view
+      'proposals.list': () => view,
+      'proposals.pin': (input: { device: string; pinned: boolean }) => {
+        pins.push(input)
+        view = { ...view, devices: [{ ...view.devices[0], trusted: false, untrustedAt: '2026-12-02T11:00:00.000Z' }, view.devices[1]] }
+        return view
+      }
     }
   })
   const v = await mount(panel, { host: h })
-  assert.ok(v.find({ text: /Phone pin open, once: a device on the frozen list \(4766fc77, b3d08790\) may pin itself.* Asked: #70 Pin abcdef012345\./ }))
-  assert.ok(v.find({ text: /seen as owner, not pinned · on the frozen list/ }))
+  assert.ok(v.find({ text: /^trusted \(paired before 1 Dec\) · last answered 2026-12-01T03:21:25.032Z$/ }))
+  assert.equal(v.find({ text: 'Pin' }), null, 'both trusted: nothing to pin')
+  // An older log line from the superseded phone pin still renders.
   assert.ok(v.find({ text: /pinned pin #70 abcdef012345 · owner 4766fc77/ }))
-
-  view = {
-    ...view,
-    notice: null,
-    devices: [{ ...view.devices[0], pinned: true, pinnedAt: '2026-12-02T10:00:00.000Z', pinnedBy: 'phone' }, view.devices[1]],
-    phonePin: { ...view.phonePin!, state: 'closed', pending: [], byPhone: { device: PHONE, at: '2026-12-02T10:00:00.000Z', item: 70, code: 'abcdef012345' } }
-  }
-  await v.press({ text: 'Read items now' })
-  assert.ok(v.find({ text: `Pinned by phone from ${PHONE} at 2026-12-02T10:00:00.000Z (item #70). Pins and unpins are desk-only from now on.` }))
-  assert.ok(v.find({ text: /pinned by phone 2026-12-02T10:00:00.000Z/ }))
+  await v.press({ text: 'Untrust' })
+  assert.deepEqual(pins, [{ device: PHONE, pinned: false }])
+  assert.ok(v.find({ text: /untrusted 2026-12-02T11:00:00.000Z · paired before 1 Dec; only a Pin trusts it again/ }))
+  assert.ok(v.find({ text: 'Pin' }))
 })

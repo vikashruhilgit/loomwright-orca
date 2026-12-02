@@ -190,7 +190,7 @@ test('S2 ignored: a bot "Approve <hash>", an unpinned device, no pinned device, 
   const q = question('e10', r.text, r.hash)
   const cases: [string, ItemEvent[], string[], RegExp][] = [
     ['bot', [q, answer('e11', approveLabel(r.hash), null)], [PHONE], /answered by bot .*not the owner/],
-    ['unpinned', [q, answer('e11', approveLabel(r.hash), UNPINNED)], [PHONE], /is not pinned/],
+    ['unpinned', [q, answer('e11', approveLabel(r.hash), UNPINNED)], [PHONE], /is not trusted/],
     ['no pinned device', [q, answer('e11', approveLabel(r.hash), PHONE)], [], new RegExp(NO_PINNED)],
     ['other text', [q, answer('e11', 'Approve', PHONE)], [PHONE], /is not "Approve/],
     ['wrong hash', [q, answer('e11', approveLabel('000000000000'), PHONE)], [PHONE], /is not "Approve/],
