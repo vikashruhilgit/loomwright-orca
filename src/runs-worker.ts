@@ -1,21 +1,40 @@
 // The worker side of the Runs panel: `runs.status`. Read-only. For each Loomwright project on this
-// machine it runs Loomwright's own commands in the project's checkout and returns their output:
+// machine it runs Loomwright's own machine-readable commands in the project's checkout
+// (loomwright docs/result-schemas/lane-status-json.md, status-line-json.md):
 //
-//   bash <lw>/scripts/automate-lanes.sh lane-status --json     (cwd: the checkout)
-//   bash <lw>/scripts/status-line.sh --root <checkout>
+//   bash <lw>/scripts/automate-lanes.sh lane-status --list --json --root <checkout>
+//   bash <lw>/scripts/automate-lanes.sh lane-status <run_file> --json             (each listed run)
+//   bash <lw>/scripts/automate-lanes.sh lane-status <run_file> --inbox --json
+//   bash <lw>/scripts/automate-lanes.sh lane-status <run_file> --resources --json
+//   bash <lw>/scripts/status-line.sh --json --root <checkout>
 //
-// lane-status with no run file reads the checkout's newest lane table, which is Loomwright's own
-// choice of "the" run; without the `--keep-awake` / `--refresh-readiness` flags it writes nothing.
-// A Loomwright project is an Orca git project whose checkout has `.supervisor/`, or a project set
-// up with `loomwright: true` (docs/PROJECTS.md). Nothing here starts, stops or edits a run.
-//
-// Refresh: there is no Loomwright lifecycle event to listen to. The Orca adapter
-// (scripts/adapters/orca/orca-mirror.sh) has no caller in Loomwright 18.1.2 and calls
-// `orca --workspace-status <s>`, which is not an Orca CLI form, so the panel polls (docs/RUNS.md).
+// Feature detection, per call: the installed Loomwright may predate these JSON forms. A call that
+// exits with "unknown flag", or prints anything but its document (text, or no schema_version 1),
+// falls back to the call made before it, and is remembered per Loomwright directory so it is not
+// retried every refresh:
+//   --list         → `lane-status --json` (Loomwright picks the checkout's newest lane table)
+//   --inbox/--resources --json → nothing run; the panel reads `lanes[].questions` / `machine{}`
+//   status-line.sh --json      → `status-line.sh --root <checkout>`, the plain line verbatim
+// A status document without `run_status` (older Loomwright) leaves the panel to work `active` out
+// from lanes and waves, as it did before. Any fallback puts "Loomwright <version>: update for full
+// run status" in the answer once. No field is guessed. None of these flags writes anything; the
+// worker never passes `--keep-awake` or `--refresh-readiness`. A Loomwright project is an Orca git
+// project whose checkout has `.supervisor/`, or a project set up with `loomwright: true`
+// (docs/PROJECTS.md). Nothing here starts, stops or edits a run. The panel polls (docs/RUNS.md).
 import type { OrcaWorkerApi } from 'orca/worker'
-import { findLoomwright, parseLaneStatus, type LoomwrightInstall } from './loomwright'
+import {
+  findLoomwright,
+  hasRunStatus,
+  parseInbox,
+  parseLaneStatus,
+  parseResources,
+  parseRunList,
+  parseStatusLine,
+  sortRuns,
+  type LoomwrightInstall
+} from './loomwright'
 import { isRepo, STORAGE_PREFIX } from './project'
-import type { ProjectRuns, RunsStatus } from './runs-protocol'
+import type { ProjectRuns, RunReport, RunsStatus } from './runs-protocol'
 
 export type RunsDeps = {
   /** Runs `bash <script> <args>` in `cwd`; resolves stdout, rejects on a non-zero exit or timeout. */
@@ -30,6 +49,20 @@ export type RunsDeps = {
 
 const CACHE_MS = 10_000
 const MAX_PROJECTS = 12
+const MAX_RUNS = 8
+
+/** The JSON calls an older Loomwright may lack, by the name the answer's `fallbacks` uses. */
+export const JSON_CALLS = {
+  list: 'lane-status --list --json',
+  runStatus: 'lane-status --json run_status',
+  inbox: 'lane-status --inbox --json',
+  resources: 'lane-status --resources --json',
+  statusLine: 'status-line.sh --json'
+} as const
+type JsonCall = keyof typeof JSON_CALLS
+
+/** An unknown flag (usage error, exit 2): this Loomwright has no such form. */
+const UNKNOWN_FLAG = /unknown flag/i
 const DEFAULT_REFRESH_SECONDS = 60
 const MIN_REFRESH_SECONDS = 30
 
@@ -87,21 +120,82 @@ export function registerRuns(orca: OrcaWorkerApi, deps: RunsDeps): void {
     }
   }
 
-  async function readProject(lw: LoomwrightInstall, path: string): Promise<Pick<ProjectRuns, 'lanes' | 'laneError' | 'statusLine' | 'statusError'>> {
-    const out: Pick<ProjectRuns, 'lanes' | 'laneError' | 'statusLine' | 'statusError'> = { lanes: null, statusLine: null }
+  /** `${lw.dir}|${call}` for every JSON call this Loomwright was seen to lack. */
+  const unsupported = new Set<string>()
+
+  type Tried<T> = { doc: T } | { unsupported: true } | { error: string }
+
+  /** One JSON call: its document, or `unsupported` (unknown flag, not its document), or an error. */
+  async function tryJson<T>(lw: LoomwrightInstall, call: JsonCall, script: string, args: string[], cwd: string, parse: (stdout: string) => T | null): Promise<Tried<T>> {
+    const key = `${lw.dir}|${call}`
+    if (unsupported.has(key)) return { unsupported: true }
+    let stdout: string
     try {
-      const stdout = await deps.runScript(`${lw.dir}/scripts/automate-lanes.sh`, ['lane-status', '--json'], path)
+      stdout = await deps.runScript(script, args, cwd)
+    } catch (error) {
+      const text = errorText(error)
+      if (!UNKNOWN_FLAG.test(text)) return { error: text }
+      unsupported.add(key)
+      return { unsupported: true }
+    }
+    const doc = parse(stdout)
+    if (doc !== null) return { doc }
+    unsupported.add(key)
+    return { unsupported: true }
+  }
+
+  async function readRun(lw: LoomwrightInstall, path: string, runFile: string | null, fallbacks: Set<JsonCall>): Promise<RunReport> {
+    const lanesSh = `${lw.dir}/scripts/automate-lanes.sh`
+    const head = runFile ? ['lane-status', runFile] : ['lane-status']
+    const out: RunReport = { entry: null, lanes: null, inbox: null, resources: null }
+    try {
+      const stdout = await deps.runScript(lanesSh, [...head, '--json'], path)
       out.lanes = parseLaneStatus(stdout)
       if (!out.lanes) out.laneError = `lane-status --json printed no status document: ${stdout.trim().slice(0, 200) || '(nothing)'}`
+      else if (!hasRunStatus(out.lanes)) fallbacks.add('runStatus')
     } catch (error) {
       out.laneError = errorText(error)
     }
-    try {
-      const line = (await deps.runScript(`${lw.dir}/scripts/status-line.sh`, ['--root', path], path)).trim().split('\n')[0]
-      out.statusLine = line || null
-    } catch (error) {
-      out.statusError = errorText(error)
+    const errors: string[] = []
+    const inbox = await tryJson(lw, 'inbox', lanesSh, [...head, '--inbox', '--json'], path, parseInbox)
+    if ('doc' in inbox) out.inbox = inbox.doc
+    else if ('error' in inbox) errors.push(inbox.error)
+    else fallbacks.add('inbox')
+    const resources = await tryJson(lw, 'resources', lanesSh, [...head, '--resources', '--json'], path, parseResources)
+    if ('doc' in resources) out.resources = resources.doc
+    else if ('error' in resources) errors.push(resources.error)
+    else fallbacks.add('resources')
+    if (errors.length) out.extrasError = errors.join('; ')
+    return out
+  }
+
+  async function readProject(lw: LoomwrightInstall, path: string): Promise<Omit<ProjectRuns, 'repo' | 'path' | 'source'>> {
+    const fallbacks = new Set<JsonCall>()
+    const out: Omit<ProjectRuns, 'repo' | 'path' | 'source'> = { discovery: null, runs: [], statusJson: null, statusLine: null, fallbacks: [] }
+    const list = await tryJson(lw, 'list', `${lw.dir}/scripts/automate-lanes.sh`, ['lane-status', '--list', '--json', '--root', path], path, parseRunList)
+    if ('doc' in list) {
+      out.discovery = 'list'
+      for (const entry of sortRuns(list.doc).slice(0, MAX_RUNS)) out.runs.push({ ...(await readRun(lw, path, entry.run_file, fallbacks)), entry })
+    } else if ('error' in list) {
+      out.listError = list.error
+    } else {
+      fallbacks.add('list')
+      out.discovery = 'newest'
+      out.runs.push(await readRun(lw, path, null, fallbacks))
     }
+    const sl = await tryJson(lw, 'statusLine', `${lw.dir}/scripts/status-line.sh`, ['--json', '--root', path], path, parseStatusLine)
+    if ('doc' in sl) out.statusJson = sl.doc
+    else if ('error' in sl) out.statusError = sl.error
+    else {
+      fallbacks.add('statusLine')
+      try {
+        const line = (await deps.runScript(`${lw.dir}/scripts/status-line.sh`, ['--root', path], path)).trim().split('\n')[0]
+        out.statusLine = line || null
+      } catch (error) {
+        out.statusError = errorText(error)
+      }
+    }
+    out.fallbacks = (Object.keys(JSON_CALLS) as JsonCall[]).filter((c) => fallbacks.has(c)).map((c) => JSON_CALLS[c])
     return out
   }
 
@@ -113,6 +207,7 @@ export function registerRuns(orca: OrcaWorkerApi, deps: RunsDeps): void {
         loomwright: null,
         reason: `Loomwright is not installed: no ${deps.searchedAt}/<version>/scripts/automate-lanes.sh. Install the loomwright plugin from the atelier marketplace in Claude Code; this panel never installs it.`,
         projects: [],
+        upgradeNotice: null,
         refreshedAt: deps.now(),
         refreshSeconds: seconds
       }
@@ -130,9 +225,26 @@ export function registerRuns(orca: OrcaWorkerApi, deps: RunsDeps): void {
     }
     for (const repo of flagged) {
       if (seen.has(repo)) continue
-      projects.push({ repo, path: null, source: 'setting', lanes: null, statusLine: null, laneError: 'Orca has no checkout of this repo on this machine' })
+      projects.push({
+        repo,
+        path: null,
+        source: 'setting',
+        discovery: null,
+        runs: [],
+        listError: 'Orca has no checkout of this repo on this machine',
+        statusJson: null,
+        statusLine: null,
+        fallbacks: []
+      })
     }
-    return { loomwright: lw, projects, refreshedAt: deps.now(), refreshSeconds: seconds }
+    const fellBack = projects.some((p) => p.fallbacks.length > 0)
+    return {
+      loomwright: lw,
+      projects,
+      upgradeNotice: fellBack ? `Loomwright ${lw.version}: update for full run status` : null,
+      refreshedAt: deps.now(),
+      refreshSeconds: seconds
+    }
   }
 
   orca.panels.handle('runs.status', async (input) => {

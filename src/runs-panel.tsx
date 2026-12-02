@@ -1,6 +1,7 @@
 // Runs: what Loomwright says its runs are doing, per Loomwright project on this machine. Read-only:
 // every value comes from `runs.status` (src/runs-worker.ts), which runs Loomwright's own
-// `lane-status --json` and `status-line.sh`. Nothing here starts, stops or edits a run.
+// `lane-status --list/--json/--inbox/--resources` and `status-line.sh --json` (or, on an older
+// Loomwright, the calls before them). Nothing here starts, stops or edits a run.
 // Refresh: on open, every `statusRefreshSeconds` (≥ 30) while the panel is visible, and on press.
 import {
   atom,
@@ -21,8 +22,8 @@ import {
   type PanelContext,
   type Tone
 } from 'orca'
-import { machineLine, prLabel, runView, warnings, type LaneView, type Warning } from './loomwright'
-import type { ProjectRuns, RunsStatus } from './runs-protocol'
+import { machineLine, prLabel, runView, statusLineText, warnings, type LaneView, type Warning, type WarningKind } from './loomwright'
+import type { ProjectRuns, RunReport, RunsStatus } from './runs-protocol'
 
 const status = atom<RunsStatus | null>(null)
 const error = atom<string | null>(null)
@@ -70,6 +71,8 @@ export function setup(ctx: PanelContext): () => void {
   return stop
 }
 
+const RUN_TONE: Record<string, Tone> = { running: 'accent', active: 'accent', paused: 'warning', done: 'neutral', finished: 'neutral' }
+
 const STATE_TONE: Record<string, Tone> = {
   running: 'accent',
   merged: 'success',
@@ -88,6 +91,8 @@ const STATE_TONE: Record<string, Tone> = {
 function toneOf(state: string): Tone {
   return STATE_TONE[state] ?? (state === 'created' ? 'neutral' : 'danger')
 }
+
+const KIND_ORDER: WarningKind[] = ['needs-you', 'drain-died', 'stuck', 'rate-limit', 'parked', 'machine']
 
 function WarningBox({ list }: { list: (Warning & { repo: string | null })[] }) {
   if (!list.length) return null
@@ -136,55 +141,75 @@ function Lane({ lane }: { lane: LaneView }) {
   )
 }
 
-function Project({ p }: { p: ProjectRuns }) {
-  const run = p.lanes ? runView(p.lanes) : null
+function Run({ r }: { r: RunReport }) {
+  const run = r.lanes ? runView(r.lanes) : null
   const lanes = run?.lanes ?? []
+  const id = run?.runId ?? r.entry?.parent_run_id ?? null
+  return (
+    <Stack gap="xs">
+      {r.laneError ? <Text tone="warning" size="sm">{`lane-status${id ? ` ${id}` : ''}: ${r.laneError}`}</Text> : null}
+      {r.extrasError ? <Text tone="warning" size="sm">{`lane-status --inbox/--resources: ${r.extrasError}`}</Text> : null}
+      {r.lanes && !run ? (
+        <Text muted size="sm">
+          No lane runs (lane-status found no lane table).
+        </Text>
+      ) : null}
+      {run ? (
+        <Stack gap="xs">
+          <Row gap="xs" wrap>
+            <Text weight="semibold">{run.runId}</Text>
+            <Badge tone={RUN_TONE[run.status] ?? 'neutral'}>{run.status}</Badge>
+            {run.parkReason ? <Text muted size="sm">{run.parkReason}</Text> : null}
+          </Row>
+          {run.startedAt ? <Text muted size="xs">{`started ${run.startedAt}`}</Text> : null}
+          {run.waves.map((w, i) => (
+            <Row key={`wave-${w.wave ?? 'x'}-${i}`} gap="xs" wrap>
+              <Text size="sm">{w.wave !== null ? `Wave ${w.wave}` : 'Wave (hand-built)'}</Text>
+              <PrLink url={w.pr} />
+              <Badge tone={w.state === 'merged' ? 'success' : w.state === 'open' ? 'accent' : 'neutral'}>{w.state}</Badge>
+              {w.lanes.length ? <Text muted size="sm">{w.lanes.join(', ')}</Text> : null}
+            </Row>
+          ))}
+          {run.nextWave ? (
+            <Text muted size="sm">{`Wave ${run.nextWave.wave ?? '?'} not built yet: ${run.nextWave.lanes.join(', ')}`}</Text>
+          ) : null}
+          {run.finished ? (
+            <Collapsible title={`${lanes.length} lane(s), all finished`}>
+              <Stack gap="sm">
+                {lanes.map((lane) => (
+                  <Lane key={lane.lane} lane={lane} />
+                ))}
+              </Stack>
+            </Collapsible>
+          ) : (
+            lanes.map((lane) => <Lane key={lane.lane} lane={lane} />)
+          )}
+        </Stack>
+      ) : null}
+    </Stack>
+  )
+}
+
+function Project({ p }: { p: ProjectRuns }) {
   const title = p.repo ?? p.path ?? 'project'
+  const supervisor = p.statusJson ? statusLineText(p.statusJson) : p.statusLine
   return (
     <Card title={title} description={p.path ?? 'no checkout in Orca'}>
       <Stack gap="sm">
-        {p.statusLine ? (
-          <Text size="sm">{`Supervisor: ${p.statusLine}`}</Text>
+        {supervisor ? (
+          <Text size="sm">{`Supervisor: ${supervisor}`}</Text>
         ) : p.statusError ? (
           <Text tone="warning" size="sm">{`status-line.sh failed: ${p.statusError}`}</Text>
         ) : null}
-        {p.laneError ? <Text tone="warning" size="sm">{`lane-status: ${p.laneError}`}</Text> : null}
-        {p.lanes && !run ? (
+        {p.listError ? <Text tone="warning" size="sm">{`lane-status: ${p.listError}`}</Text> : null}
+        {p.discovery === 'list' && p.runs.length === 0 ? (
           <Text muted size="sm">
-            No lane runs (lane-status found no lane table).
+            No running or paused lane run (lane-status --list).
           </Text>
         ) : null}
-        {run ? (
-          <Stack gap="xs">
-            <Row gap="xs" wrap>
-              <Text weight="semibold">{run.runId}</Text>
-              <Badge tone={run.active ? 'accent' : 'neutral'}>{run.active ? 'active' : 'finished'}</Badge>
-            </Row>
-            {run.startedAt ? <Text muted size="xs">{`started ${run.startedAt}`}</Text> : null}
-            {run.waves.map((w, i) => (
-              <Row key={`wave-${w.wave ?? 'x'}-${i}`} gap="xs" wrap>
-                <Text size="sm">{w.wave !== null ? `Wave ${w.wave}` : 'Wave (hand-built)'}</Text>
-                <PrLink url={w.pr} />
-                <Badge tone={w.state === 'merged' ? 'success' : w.state === 'open' ? 'accent' : 'neutral'}>{w.state}</Badge>
-                {w.lanes.length ? <Text muted size="sm">{w.lanes.join(', ')}</Text> : null}
-              </Row>
-            ))}
-            {run.nextWave ? (
-              <Text muted size="sm">{`Wave ${run.nextWave.wave ?? '?'} not built yet: ${run.nextWave.lanes.join(', ')}`}</Text>
-            ) : null}
-            {run.active ? (
-              lanes.map((lane) => <Lane key={lane.lane} lane={lane} />)
-            ) : (
-              <Collapsible title={`${lanes.length} lane(s), all finished`}>
-                <Stack gap="sm">
-                  {lanes.map((lane) => (
-                    <Lane key={lane.lane} lane={lane} />
-                  ))}
-                </Stack>
-              </Collapsible>
-            )}
-          </Stack>
-        ) : null}
+        {p.runs.map((r, i) => (
+          <Run key={r.entry?.parent_run_id ?? r.lanes?.parent_run_id ?? `run-${i}`} r={r} />
+        ))}
       </Stack>
     </Card>
   )
@@ -194,8 +219,21 @@ export default function Panel() {
   const s = read(status)
   const failed = read(error)
   const busy = read(loading)
-  const all = (s?.projects ?? []).flatMap((p) => warnings(p.lanes, p.statusLine).map((w) => ({ ...w, repo: p.repo })))
-  const machine = machineLine((s?.projects ?? []).find((p) => p.lanes?.machine)?.lanes ?? null)
+  const projects = s?.projects ?? []
+  const unsorted = projects.flatMap((p) => {
+    const runs = p.runs.length ? p.runs : [null]
+    // The Supervisor's line belongs to the project, not a run: read it with the first run only.
+    return runs.flatMap((r, i) =>
+      warnings(r?.lanes ?? null, i === 0 ? p.statusLine : null, { inbox: r?.inbox, resources: r?.resources, statusJson: i === 0 ? p.statusJson : null }).map((w) => ({
+        ...w,
+        repo: p.repo
+      }))
+    )
+  })
+  // Most urgent first across every project and run (a stable sort keeps each kind's own order).
+  const all = [...unsorted].sort((a, b) => KIND_ORDER.indexOf(a.kind) - KIND_ORDER.indexOf(b.kind))
+  const withMachine = projects.flatMap((p) => p.runs).find((r) => r.lanes?.machine)
+  const machine = machineLine(withMachine?.lanes ?? null, withMachine?.resources ?? null)
   return (
     <Stack gap="md">
       <Row justify="between">
@@ -210,13 +248,18 @@ export default function Panel() {
           {s.reason ?? 'Loomwright was not found.'}
         </Callout>
       ) : null}
+      {s?.upgradeNotice ? (
+        <Callout tone="accent" title={s.upgradeNotice}>
+          {`This Loomwright has no machine-readable form of: ${[...new Set(projects.flatMap((p) => p.fallbacks))].join(', ')}. The panel shows what the older calls report instead.`}
+        </Callout>
+      ) : null}
       <WarningBox list={all} />
       {s?.loomwright && s.projects.length === 0 ? (
         <Text muted size="sm">
           No Loomwright project here: no Orca project has a .supervisor/ folder, and none is set up with Loomwright on.
         </Text>
       ) : null}
-      {(s?.projects ?? []).map((p) => (
+      {projects.map((p) => (
         <Project key={p.path ?? p.repo ?? 'x'} p={p} />
       ))}
       {machine ? <Text muted size="xs">{`Machine: ${machine}`}</Text> : null}

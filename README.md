@@ -38,8 +38,8 @@ pauses new unattended agent work at the cap, and the `budget` CLI planners ask b
 | `src/projects-panel.tsx` | "Set up project": read the repo from GitHub, choose the rule, save; set-up projects; bots already serving a repo. |
 | `src/settings-guard.ts` | Refuses agent writes to settings files: Claude Code's, Orca's, the plugin's store, the installed guard (both hooks call it). Pure. [docs/GUARD.md](docs/GUARD.md). |
 | `src/policy.ts`, `src/approvals-fs.ts` | Each set-up project's merge and push policy: merges only by `pr-merge` (or listed holders), no push to the base, optional ask-before-push with one-shot owner approvals. [docs/GUARD.md](docs/GUARD.md). |
-| `src/loomwright.ts` | Finds the installed Loomwright; turns `lane-status --json` into runs, lanes, steps, warnings and the machine line. Pure. |
-| `src/runs-worker.ts`, `src/runs-protocol.ts` | `runs.status`: runs Loomwright's `lane-status --json` and `status-line.sh` in each Loomwright checkout (read-only). [docs/RUNS.md](docs/RUNS.md). |
+| `src/loomwright.ts` | Finds the installed Loomwright; parses its machine-readable run status (`lane-status --list/--json/--inbox/--resources`, `status-line.sh --json`) and turns it into runs, lanes, steps, warnings and the machine line. Pure. |
+| `src/runs-worker.ts`, `src/runs-protocol.ts` | `runs.status`: lists each Loomwright checkout's active runs and reads them with Loomwright's JSON commands (read-only), falling back per call on an older Loomwright. [docs/RUNS.md](docs/RUNS.md). |
 | `src/runs-panel.tsx` | "Runs": warnings first, then each project's run, waves, lanes and steps; refreshes while open. |
 | `src/orca-cli.ts` | The `orca` CLI: `orca bot list --json` from the worker (read-only); the handoff send in `handoff-step`. |
 | `src/work.ts`, `src/work-worker.ts`, `src/work-panel.tsx` | "Work": per set-up project, the dev bot and pr-merge, each open PR's claim (holder, kind, lease left, handed to pr-merge, parked) and its handoff round / last reply, warnings first. Read-only. [docs/WORK.md](docs/WORK.md). |
